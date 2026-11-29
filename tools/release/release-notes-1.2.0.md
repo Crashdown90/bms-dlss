@@ -58,3 +58,4 @@ Extract the zip and run `install.bat`; details are in `README.md`. Over an older
 kept. Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use the mod in multiplayer.
 
 SHA256 of `bms-dlss-1.2.0.zip`: `8a2f9d9a35a33ea6b2e932dd9c0b6a3045d18e5242cb7a6ebdea848b6eb3d773`
+VirusTotal: 0 / 67 (https://www.virustotal.com/gui/file/8a2f9d9a35a33ea6b2e932dd9c0b6a3045d18e5242cb7a6ebdea848b6eb3d773)
