@@ -15,7 +15,7 @@ Download: the Files tab here, or [url=https://github.com/Crashdown90/bms-dlss/re
 [*][b]FSR adaptive[/b] and [b]DLSS-G adaptive[/b] (RTX 50): generate only the frames that are missing to reach the target (up to 4×).
 [*][b]Auto multiplier[/b] (2×–4×): the lowest multiplier that reaches your output frame rate – real frames first.
 [*]Output FPS cap (default: just below your refresh rate, works with G-SYNC / FreeSync), or any target, also above the refresh rate.
-[*]Even frame pacing; frame generation also at a game resolution lower than the monitor (the mod switches the monitor mode while you play).
+[*]Even frame pacing (steadiest on NVIDIA with administrator rights); frame generation also at a game resolution lower than the monitor (start the game with frame generation on; the mod switches the monitor mode while you play).
 [/list]
 [*]Motion vectors for moving objects and the weapon in hand (less ghosting).
 [*]Latency reduction similar to NVIDIA Reflex when the GPU is the bottleneck.
@@ -52,9 +52,12 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [*]Frame generation: a thin halo around the weapon and hands during fast turns.
 [*]DLSS-G uses the driver's own frame generation preset; NVIDIA App / Profile Inspector preset overrides may not apply.
 [*]FSR 3×–6× blends very fast effects (the tau cannon beam may look doubled in generated frames).
-[*]With a target above the refresh rate, the steadiest frame pacing needs administrator rights; without them frames are shown as in 1.1.0.
+[*]The steadier frame pacing needs an NVIDIA GPU and administrator rights ([i][fg] GamePresentPriority[/i]). Without them frames are shown much as in earlier versions (measured only with a target above the refresh rate).
+[*]At a game resolution other than the desktop, frame generation works only if it is on at game start (turned on while playing it starts after a game restart). The screen may go black for up to about a second when the monitor mode switches (Alt+Tab, exit).
+[*]If the game image stays on the screen after Alt+Tab, set [i][present] DxvkFse=0[/i] in bms_dlss.ini and please report it with the logs.
+[*]Tested on one PC only (RTX 5080, 1440p, 165 Hz VRR). Not verified: AMD, Intel and other NVIDIA cards, monitors without VRR, 4K with the adaptive modes, adaptive modes when the game alone runs just below the target (about 75–85 % of it), the monitor mode switch with other resolutions or more monitors, Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen), a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap). Slow PCs were only emulated.
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed. The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may still warn; SHA256 checksums are included.
-[*]SHA256 of bms-dlss-1.2.0.zip: 4ec5ea49122e44dbe17c3bfde981d8c4cbec6d3e517fff167f81ca546d850ae6
+[*]SHA256 of bms-dlss-1.2.0.zip: 8a2f9d9a35a33ea6b2e932dd9c0b6a3045d18e5242cb7a6ebdea848b6eb3d773
 [*]VirusTotal scan of bms-dlss-1.2.0.zip: pending
 [*]Do not use in multiplayer.
 [/list]
@@ -62,18 +65,19 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [size=4][b]Changelog[/b][/size]
 [b]1.2.0[/b]
 [list]
-[*]Steadier frame generation: much more even display intervals with 2×–4× and the adaptive modes (about 1–2 ms more input latency); 5× and 6× trade some real frames for even pacing.
+[*]Steadier frame generation (NVIDIA with administrator rights): much more even display intervals with 2×–4× and the adaptive modes (about 0.5–2.5 ms more input latency); 5× and 6× trade some real frames for even pacing.
 [*]The automatic multiplier and the adaptive modes go up to 4× (5× and 6× stay as a fixed multiplier).
-[*]Frame cap with a fixed multiplier: after a short slowdown of the game itself it usually comes back at once.
+[*]Frame cap with a fixed multiplier: after a short slowdown of the game itself it usually (not always after the game's Esc menu) comes back at once.
 [*]Frame generation at a resolution lower than the monitor (e.g. 1920×1080 on 2560×1440): the mod switches the monitor mode, so every frame is shown instead of a small window with skipped frames. Off: [i][present] FgModeSwitch=0[/i].
 [*]Adaptive modes: fixed getting stuck generating from a low frame rate, a short trial with real frames only when unsure, fewer lock step changes.
-[*]Menu cleanup: Common / Advanced pages, Enter = default, "(recommended)" marks, rewritten help texts. Latency reduction stays on and is recommended. The optional input sync from 1.1.0 ([i][latency] SampleSync[/i]) is no longer in the menu and stays off.
+[*]Menu cleanup: Common / Advanced pages, Enter = default, "(recommended)" marks, rewritten help texts. Latency reduction stays on and is recommended. [i][latency] SampleSync[/i] stays off by default and is not recommended (visible stutter with FSR); if you turned it on in 1.1.0, turn it off in Advanced > Latency or with [i]SampleSync=0[/i].
 [/list]
 [b]1.1.0[/b] (GitHub pre-release)
 [list]
 [*]DLSS-G adaptive (RTX 50), FSR frame generation up to 6×, any output target (also above the refresh rate).
 [*]When to generate: the adaptive modes show real frames only when the game alone is close enough to the target.
 [*]Direct flip without frame generation (FPS above the refresh rate); frame generation can be switched while playing without a frozen image; Alt+Tab shows the desktop in all tested states.
+[*]Optional ini setting [i][latency] SampleSync=1[/i] for lower latency with frame generation (off by default).
 [*]Diagnostic overlay (menu, off by default), self-checks in the log; slow PCs: temporary problems are retried.
 [/list]
 [b]1.0.1[/b]
@@ -97,4 +101,6 @@ Unofficial mod, not affiliated with or endorsed by Crowbar Collective, NVIDIA or
 [size=4][b]Česky[/b][/size]
 Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD FSR[/b] a přidá [b]generování snímků[/b] (DLSS-G až 6× na RTX 50, FSR 2× a 3×–6× na všech kartách s Vulkanem, adaptivní režimy a násobek Auto do 4×). Instalace: rozbal celý zip do složky hry, spusť [b]bms-dlss\install.bat[/b] a hru spouštěj volbou Steamu [b]„DXVK“[/b] („Hrát DXVK“). Ve hře [b]Alt+N[/b] = menu (česky). Klávesa [b]F4[/b] = experimentální úsporný režim (instalace přidá řádek do autoexec.cfg, odinstalace vrátí původní přiřazení F4). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel. Když mod nic nedělá, spouštěj hru volbou „DXVK“; logy [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] jsou v bin\thirdparty\dxvk-windows-x86. Zdrojový kód: [url=https://github.com/Crashdown90/bms-dlss]GitHub[/url]. Podrobnosti v README.md v balíku.
 
-[b]Změny 1.2.0:[/b] výrazně rovnoměrnější Frame Generation (2×–4× a adaptivní režimy), násobek Auto a adaptivní režimy nejvýš 4×, Frame Generation i v nižším rozlišení než monitor (mod přepne režim monitoru, [i][present] FgModeSwitch[/i]), opravy adaptivních režimů (uvíznutí v generování, zkouška jen se skutečnými snímky), uklizené menu (Běžné / Pokročilé, Enter = výchozí, přepsané nápovědy), snížení odezvy zapnuté a doporučené. Obsahuje i změny 1.1.0 (DLSS-G adaptivní, FSR až 6×, libovolný cíl výstupu, spolehlivý Alt+Tab).
+Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce. V nižším rozlišení než monitor spouštěj hru se zapnutou Frame Generation (při přepnutí režimu monitoru může být obrazovka až asi sekundu černá). Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+
+[b]Změny 1.2.0:[/b] výrazně rovnoměrnější Frame Generation (2×–4× a adaptivní režimy, NVIDIA s právy správce), násobek Auto a adaptivní režimy nejvýš 4×, Frame Generation i v nižším rozlišení než monitor (mod přepne režim monitoru, [i][present] FgModeSwitch[/i]), opravy adaptivních režimů (uvíznutí v generování, zkouška jen se skutečnými snímky), uklizené menu (Běžné / Pokročilé, Enter = výchozí, přepsané nápovědy), snížení odezvy zapnuté a doporučené. Obsahuje i změny 1.1.0 (DLSS-G adaptivní, FSR až 6×, libovolný cíl výstupu, spolehlivý Alt+Tab).
