@@ -115,10 +115,11 @@ static uint64_t g_fgLastN;
 static const int kFgMaxInterp = 5;  // DLSS-G 6x = 5 (od v25j; RTX 50, MultiFrameCountMax 5)
 static const int kAfgMaxInterp = 5; // FSR (AFG) az 5 generovanych na skutecny = 6x (v103h; driv 4)
 static const int kFgOut = 4;
-enum { FGO_FREE, FGO_QUEUED, FGO_BUSY };
+enum { FGO_FREE, FGO_QUEUED, FGO_BUSY, FGO_READING };  // READING: zobrazena, proxy jeste cte vystupy (readSeq)
 struct FgOut {
     OwnImg interp[kFgMaxInterp], real;
     int state = FGO_FREE;
+    uint64_t readSeq = 0;  // FGO_READING: volny, az gpSemDone dosahne teto hodnoty
 };
 static FgOut g_fgOut[kFgOut];
 static int g_fgNextOut;
@@ -163,6 +164,7 @@ static bool g_fgFailedM[BMSD_FG_COUNT];
 static std::string g_fgFailWhyM[BMSD_FG_COUNT];
 static uint32_t g_fgCurMode = BMSD_FG_DLSSG;  // rezim, ktery se prave resi (FgFail zapisuje jeho selhani)
 static uint32_t g_fgKeyBbW, g_fgKeyBbH, g_fgKeyW, g_fgKeyH;  // velikosti, pro ktere feature / kontext vznikl
+static VkFormat g_fgKeyFmt;
 // Generator (AMD FSR Frame Generation 2x, ffx API bez swapchainu; kod podle tools/spike_ffg/ffg_eval.cpp)
 static const wchar_t* const kFfgDll = L"amd_fidelityfx_framegeneration_vk.dll";
 static ffxContext g_ffg;                // kontext FSR FG (nullptr = zadny)
@@ -224,10 +226,11 @@ static HANDLE g_ptTimer;
 // stav vlakna presentu (jen z nej)
 static HWND g_ptWnd;
 static VkCommandPool g_ptPool;
-static VkCommandBuffer g_ptCmd[2];
-static VkFence g_ptFence[2];
-static bool g_ptFenceUsed[2];
-static VkSemaphore g_ptAcq[2];
+static const int kPtCmd = 8;  // prikazy kopii pro zobrazeni (predem cela polozka az 6x)
+static VkCommandBuffer g_ptCmd[kPtCmd];
+static VkFence g_ptFence[kPtCmd];
+static bool g_ptFenceUsed[kPtCmd];
+static VkSemaphore g_ptAcq[kPtCmd];
 static int g_ptCmdIdx;
 static VkSurfaceKHR g_ptSurf;
 static VkSwapchainKHR g_ptSc;
@@ -255,6 +258,18 @@ static LONGLONG g_ptLastPresQpc;     // konec posledniho vkQueuePresentKHR (stat
 static LONGLONG g_ptLastCallQpc;     // zacatek posledniho vkQueuePresentKHR (rozvrh: volani presentu trva ~0.5 ms a
                                      // rozvrh podle jeho konce by kazdy snimek o tuto dobu zpozdil)
 static LONGLONG g_ptNextInterpQpc;  // cil pristiho generovaneho snimku (vyrovnani kolisani), 0 = zadny
+// v103k41r: rezerva rozvrhu pevneho nasobku 3x / 4x s primym ctenim, rizena rozdelenim zpozdeni generatoru (abFlags 4096 = vypnuto).
+// Zbytek nerovnomernosti u 3x / 4x: snimek hry obcas odejde o 3-4 ms pozde (~2 % polozek), generator pak skonci pozde a prvni
+// generovany obraz dalsi polozky prijde po dlouhem intervalu (docs/cena-fg-2.md kap. 22). Pro kazdou polozku se meri rezerva =
+// rozvrh prvniho generovaneho obrazu - (generator hotov + predstih); kdyz 0,5. percentil za poslednich ~512 polozek (~6 s) klesne
+// pod 0,05 ms, rozvrh se posouva pozdeji (1,0003 x krok), nad 0,4 ms se vraci (0,999), jinak drzi (1,0). Pojistka: kdyz 10 s
+// zadna polozka pod 0,05 ms neprisla, vraci se i tak (0,999) - latence nezustane nahore, kdyz scena zklidni. Strop: prumerna
+// rezerva nejvys min(4 ms, 1,1 kroku) - latence nejvys o tolik (bez rezervy ~1,5 ms; s ni ~3-3,5 ms).
+static float g_ptSlack[512];
+static int g_ptSlackN, g_ptSlackP, g_ptSlackCnt;
+static double g_ptDec = 0.999, g_ptSlackQ = 0.0, g_ptSlackMean = 0.0;
+static LONGLONG g_ptSlackLowQ;  // posledni polozka s rezervou pod 0,05 ms (QPC)
+static bool g_ptRsvOn;          // rezerva v poslednim volani bezela (log)
 static const ULONGLONG kFgResyncMs = 1500;
 
 // Statistika (vlakno presentu zapisuje pod g_fgStatMx, hlavni vlakno publikuje kazdych ~5 s)
@@ -723,7 +738,7 @@ static void FgPtmPoll() {
 }
 
 static bool FgPtWaitCmds(uint64_t ns) {
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < kPtCmd; ++i)
         if (g_ptFenceUsed[i]) {
             if (vk.vkWaitForFences(g_dev, 1, &g_ptFence[i], VK_TRUE, ns) != VK_SUCCESS) return false;
             vk.vkResetFences(g_dev, 1, &g_ptFence[i]);
@@ -980,6 +995,7 @@ static bool FgPtEnsureSwapchain() {
 static bool g_gpOn;                    // tento beh presentu: zobrazuje proxy (gpEnable pri startu / znovuzapnuti)
 static LONGLONG g_gpShowReal;          // postQpc skutecneho snimku zobrazovane polozky (gpRealQpc, mereni latence proxy)
 static bool g_gpEarly;                 // gpEnable bit 1: zverejnit hned po kopii, gpPostQpc = cilovy cas presentu
+static bool g_gpFirst;                 // dalsi zverejneny obraz je prvni z polozky (priznak 8 pro predstih proxy)
 static LONGLONG g_gpWantQ;             // casne zverejneni: cilovy cas dalsiho presentu podle rozvrhu (0 = hned / strop)
 static HANDLE g_gpGame;                // proces hry (PROCESS_DUP_HANDLE)
 static HANDLE g_gpEv;                  // Local\bms_dlss_<pid>_gpframe
@@ -989,11 +1005,17 @@ static uint64_t g_gpSlotSeq[BMSD_GP_IMAGES];
 static VkSemaphore g_gpSemReady, g_gpSemDone;
 static int32_t g_gpGen;
 static uint64_t g_gpSeq;
+static int g_gpN = 5;  // pouzivana mista kruhu (gpN)
 static bool g_gpFailLogged;
 static PFN_vkGetMemoryWin32HandleKHR g_gpGetMemH;
 static PFN_vkGetSemaphoreWin32HandleKHR g_gpGetSemH;
 static const VkFormat kGpFmt = VK_FORMAT_B8G8R8A8_UNORM;
 static void FgPtSleepUntil(LONGLONG target, bool coarse = false);
+
+static bool g_gpOutExp;    // vystupy generatoru jsou exportovane pro proxy (gpOut)
+static ULONGLONG g_gpOutExpTick;  // kdy
+static bool g_gpOutNoExp;  // export selhal - dal se nezkousi
+static bool g_gpHasImg;  // gpImg existuji (jinak jen semafory, proxy cte vystupy generatoru primo)
 
 static uint64_t GpDup(HANDLE h) {
     HANDLE remote = nullptr;
@@ -1001,6 +1023,14 @@ static uint64_t GpDup(HANDLE h) {
     CloseHandle(h);
     return ok ? (uint64_t)(uintptr_t)remote : 0;
 }
+static uint64_t GpDupKeep(HANDLE h) {  // zdvojit do procesu hry, vlastni si nechat
+    HANDLE remote = nullptr;
+    return DuplicateHandle(GetCurrentProcess(), h, g_gpGame, &remote, 0, FALSE, DUPLICATE_SAME_ACCESS) ? (uint64_t)(uintptr_t)remote : 0;
+}
+static HANDLE g_expH[4][6];  // handle pameti vystupu generatoru (jednou vyzvednute, plati k g_expMem)
+static VkDeviceMemory g_expMem[4][6];
+static HANDLE g_evalH;       // totez pro g_fgSemEval
+static VkSemaphore g_evalHSem;
 static void GpCloseRemote(uint64_t h) {
     if (h && g_gpGame)
         DuplicateHandle(g_gpGame, (HANDLE)(uintptr_t)h, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
@@ -1009,6 +1039,7 @@ static void GpCloseRemote(uint64_t h) {
 // Uvolnit sadu obrazu a semaforu. Proxy drzi vlastni import (pamet zustava platna, dokud ho neuvolni); handle
 // generace, kterou proxy jeste neimportovala, se zavrou v procesu hry. Prace helperu nad obrazy musi byt hotova.
 static void GpDestroy() {
+    for (FgOut& o : g_fgOut) o.readSeq = 0;  // semafor proxy zanikne: cekajici sloty (FGO_READING) pustit
     if (g_ps && g_gpGen && g_ps->gpProxyGeneration != g_gpGen) {
         for (int i = 0; i < BMSD_GP_IMAGES; ++i) GpCloseRemote(g_ps->gpImg[i].handle);
         GpCloseRemote(g_ps->gpSemReadyHandle);
@@ -1024,6 +1055,7 @@ static void GpDestroy() {
         g_gpImg[i] = OwnImg();
         g_gpSlotSeq[i] = 0;
     }
+    g_gpHasImg = false;
     if (g_gpSemReady) fvk.vkDestroySemaphore(g_dev, g_gpSemReady, nullptr);
     if (g_gpSemDone) fvk.vkDestroySemaphore(g_dev, g_gpSemDone, nullptr);
     g_gpSemReady = g_gpSemDone = VK_NULL_HANDLE;
@@ -1039,8 +1071,24 @@ static bool GpFail(const char* fmt, ...) {
     return false;
 }
 
+// Proces hry, event proxy a funkce exportu handle
+static bool GpOpenGame() {
+    if (!g_gpGame) g_gpGame = OpenProcess(PROCESS_DUP_HANDLE, FALSE, g_fgPid);
+    if (!g_gpEv) {
+        wchar_t name[128];
+        swprintf(name, 128, L"Local\\bms_dlss_%lu_gpframe", g_fgPid);
+        g_gpEv = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+    }
+    if (!g_gpGetMemH)
+        g_gpGetMemH = (PFN_vkGetMemoryWin32HandleKHR)vk.vkGetDeviceProcAddr(g_dev, "vkGetMemoryWin32HandleKHR");
+    if (!g_gpGetSemH)
+        g_gpGetSemH = (PFN_vkGetSemaphoreWin32HandleKHR)vk.vkGetDeviceProcAddr(g_dev, "vkGetSemaphoreWin32HandleKHR");
+    return g_gpGame && g_gpEv && g_gpGetMemH && g_gpGetSemH;
+}
+
 // Sada obrazu w x h (BGRA8) a semaforu pro proxy: export, zdvojeni handle do procesu hry, ++gpGeneration.
-static bool GpCreate(uint32_t w, uint32_t h) {
+// images = false: jen semafory (proxy cte vystupy generatoru primo, gpImg netreba - VRAM).
+static bool GpCreate(uint32_t w, uint32_t h, bool images) {
     if (!g_gpGame) {
         g_gpGame = OpenProcess(PROCESS_DUP_HANDLE, FALSE, g_fgPid);
         if (!g_gpGame) return GpFail("proces hry nejde otevrit (chyba %lu)", GetLastError());
@@ -1078,7 +1126,10 @@ static bool GpCreate(uint32_t w, uint32_t h) {
     if (!hr || !hdn) return GpFail("export semaforu");
     const VkExternalMemoryHandleTypeFlagBits ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    for (int i = 0; i < BMSD_GP_IMAGES; ++i) {
+    g_gpHasImg = images;
+    g_gpN = images ? 5 : BMSD_GP_IMAGES;
+    g_ps->gpN = (uint32_t)g_gpN;
+    for (int i = 0; i < g_gpN && images; ++i) {
         OwnImg& o = g_gpImg[i];
         VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
                                                (VkExternalMemoryHandleTypeFlags)ht};
@@ -1124,8 +1175,116 @@ static bool GpCreate(uint32_t w, uint32_t h) {
     g_ps->gpGeneration = ++g_gpGen;
     MemoryBarrier();
     SetEvent(g_gpEv);  // proxy importuje hned (ne az s prvnim snimkem)
-    Log("prezentace: zobrazeni v procesu hry - obrazy %ux%u x%d, generace %d", w, h, BMSD_GP_IMAGES, g_gpGen);
+    Log("prezentace: zobrazeni v procesu hry - obrazy %ux%u x%d, generace %d", w, h, images ? g_gpN : 0, g_gpGen);
     return true;
+}
+
+static bool GpDirect() {
+    return g_ps && g_ps->gpQueue && (g_ps->abFlags & BMSD_GPF_DIRECT) && g_gpEarly && g_gpOutExp && g_ps->gpOutProxyGen == g_ps->gpOutGen;
+}
+// Cela polozka naraz (BMSD_PRESENT_VERSION 13): obrazy polozky se po dokonceni generatoru ohlasi proxy najednou (prime cteni
+// vystupu, nebo kopie do gpImg), zverejneni s casem zobrazeni nasleduje. Proxy je hned zkopiruje do swapchainu: kopie az
+// tesne pred zobrazenim cekala na GPU za rozpracovanym snimkem hry a DLSS (az ~4,5 ms) a rytmus pri plnem GPU padal.
+static struct {
+    VkImage src;
+    uint64_t seq;
+} g_gpPreQ[BMSD_GP_IMAGES];
+static VkQueryPool g_ptQpool;   // ladici casova osa GPU (TlAdd): kopie pro zobrazeni
+static uint64_t g_ptTsSeq[kPtCmd];
+static void TlAdd(char t, uint64_t id, uint64_t a, uint64_t b);
+static int g_gpPreN;
+
+// Kopie src -> gpImg[seq]. wait = false: kdyz obraz nebo prikaz neni volny, vratit 0 hned. Vraci seq (0 = nejde).
+static uint64_t GpBlit(VkImage src, uint32_t sw, uint32_t sh_, bool wait) {
+    const uint64_t seq = g_gpSeq + 1;
+    const int k = (int)(seq % g_gpN);
+    if (g_gpSlotSeq[k] && !wait) {  // kopie predem: jen do volneho obrazu, bez cekani
+        uint64_t dn = 0;
+        if (fvk.vkGetSemaphoreCounterValue(g_dev, g_gpSemDone, &dn) != VK_SUCCESS || dn < g_gpSlotSeq[k]) return 0;
+    } else if (g_gpSlotSeq[k]) {  // proxy musi obraz z minuleho kola precist
+        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &g_gpSemDone, &g_gpSlotSeq[k]};
+        const VkResult wr = fvk.vkWaitSemaphores(g_dev, &wi, 60000000ull);
+        if (wr != VK_SUCCESS) {
+            std::lock_guard<std::mutex> lk(g_fgStatMx);
+            ++g_ptSt.gpBusy;
+            if (!g_gpFailLogged) {
+                g_gpFailLogged = true;
+                Log("prezentace: proxy obraz %llu do 60 ms neprecetla (%s) - snimek vynechan (dal jen pocitano)",
+                    (unsigned long long)g_gpSlotSeq[k], FgVkStr(wr));
+            }
+            return 0;
+        }
+    }
+    const int c = g_ptCmdIdx;
+    if (g_ptFenceUsed[c] && !wait && fvk.vkGetFenceStatus(g_dev, g_ptFence[c]) != VK_SUCCESS) return 0;
+    g_ptCmdIdx = (g_ptCmdIdx + 1) % kPtCmd;
+    if (g_ptFenceUsed[c]) {
+        if (WaitFenceLong(g_ptFence[c], kGpuTimeoutNs, "FG: kopie pro zobrazeni") != VK_SUCCESS)
+            return FgPresFatal("GPU nedobehla (kopie pro zobrazeni)"), 0;
+        vk.vkResetFences(g_dev, 1, &g_ptFence[c]);
+        g_ptFenceUsed[c] = false;
+    }
+    if (g_ptTsSeq[c]) {
+        uint64_t t[2] = {};
+        if (vk.vkGetQueryPoolResults(g_dev, g_ptQpool, c * 2, 2, sizeof t, t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            TlAdd('K', g_ptTsSeq[c], t[0], t[1]);
+        g_ptTsSeq[c] = 0;
+    }
+    const bool tl = g_ps && (g_ps->abFlags & 256u);
+    if (tl && !g_ptQpool) {
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, kPtCmd * 2};
+        vk.vkCreateQueryPool(g_dev, &qi, nullptr, &g_ptQpool);
+    }
+    VkCommandBuffer cmd = g_ptCmd[c];
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                   VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vk.vkResetCommandBuffer(cmd, 0);
+    vk.vkBeginCommandBuffer(cmd, &bi);
+    if (tl && g_ptQpool) {
+        vk.vkCmdResetQueryPool(cmd, g_ptQpool, c * 2, 2);
+        vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g_ptQpool, c * 2);
+        g_ptTsSeq[c] = seq;
+    }
+    const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL, DST = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const uint32_t EXT = VK_QUEUE_FAMILY_EXTERNAL;
+    VkImage dst = g_gpImg[k].img;
+    VkImageMemoryBarrier pre[2] = {
+        g_gpOutExp ? IB(src, COLOR, 0, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN, EXT, g_qf)
+                   : IB(src, COLOR, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN),
+        g_gpFresh[k] ? IB(dst, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, DST)
+                     : IB(dst, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, GEN, DST, EXT, g_qf)};  // prevzeti od proxy
+    PB(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 2, pre);
+    VkImageBlit b = {};
+    b.srcSubresource = {COLOR, 0, 0, 1};
+    b.dstSubresource = {COLOR, 0, 0, 1};
+    b.srcOffsets[1] = {(int32_t)sw, (int32_t)sh_, 1};
+    b.dstOffsets[1] = {(int32_t)g_gpImg[k].w, (int32_t)g_gpImg[k].h, 1};
+    const bool same = sw == g_gpImg[k].w && sh_ == g_gpImg[k].h;
+    vk.vkCmdBlitImage(cmd, src, GEN, dst, DST, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    VkImageMemoryBarrier post = IB(dst, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, DST, GEN, g_qf, EXT);  // predat proxy
+    PB(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1, &post);
+    if (tl && g_ptQpool) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ptQpool, c * 2 + 1);
+    vk.vkEndCommandBuffer(cmd);
+    VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    ti.signalSemaphoreValueCount = 1;
+    ti.pSignalSemaphoreValues = &seq;
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &ti};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &g_gpSemReady;
+    {
+        std::lock_guard<std::mutex> lk(*g_presQMx);
+        const VkResult r = vk.vkQueueSubmit(g_presQueue, 1, &si, g_ptFence[c]);
+        if (r != VK_SUCCESS) return FgPresFatal("vkQueueSubmit (kopie pro zobrazeni) %s", FgVkStr(r)), 0;
+    }
+    g_ptFenceUsed[c] = true;
+    g_gpFresh[k] = false;
+    g_ps->gpQSrc[k] = 0;
+    g_gpSlotSeq[k] = seq;
+    g_gpSeq = seq;
+    return seq;
 }
 
 // Obraz (GENERAL) zverejnit proxy k zobrazeni (misto vlastniho swapchainu). Vraci true, kdyz byl predan.
@@ -1149,74 +1308,34 @@ static bool GpPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool generate
         return false;
     }
     // Velikost obrazu = skutecny snimek (generovane maji stejnou; jina velikost se jen prepocita blitem)
-    if (!g_gpImg[0].img || (!generated && (g_gpImg[0].w != sw || g_gpImg[0].h != sh_))) {
-        if (!GpCreate(sw, sh_)) return false;
+    const bool dir = GpDirect();
+    // prime cteni se teprve chysta (proxy importuje vystupy): obrazy gpImg (VRAM) nevytvaret, par snimku pockat
+    if (!dir && !g_gpHasImg && g_ps && g_ps->gpQueue && (g_ps->abFlags & BMSD_GPF_DIRECT) && g_gpEarly && g_gpOutExp &&
+        GetTickCount64() - g_gpOutExpTick < 3000) {
+        if (!g_gpSemReady) GpCreate(sw, sh_, false);
+        return false;
     }
-    const uint64_t seq = g_gpSeq + 1;
-    const int k = (int)(seq % BMSD_GP_IMAGES);
-    if (g_gpSlotSeq[k]) {  // proxy musi obraz z minuleho kola precist
-        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &g_gpSemDone, &g_gpSlotSeq[k]};
-        const VkResult wr = fvk.vkWaitSemaphores(g_dev, &wi, 60000000ull);
-        if (wr != VK_SUCCESS) {
-            std::lock_guard<std::mutex> lk(g_fgStatMx);
-            ++g_ptSt.gpBusy;
-            if (!g_gpFailLogged) {
-                g_gpFailLogged = true;
-                Log("prezentace: proxy obraz %llu do 60 ms neprecetla (%s) - snimek vynechan (dal jen pocitano)",
-                    (unsigned long long)g_gpSlotSeq[k], FgVkStr(wr));
-            }
-            return false;
+    if (!g_gpSemReady || (!dir && (!g_gpHasImg || (!generated && (g_gpImg[0].w != sw || g_gpImg[0].h != sh_))))) {
+        bool pre = false;
+        for (int i = 0; i < g_gpPreN; ++i) pre = pre || g_gpPreQ[i].src == src;
+        if (!pre && !GpCreate(sw, sh_, !dir)) return false;
+    }
+    uint64_t seq = 0;
+    bool preHit = true;
+    for (int i = 0; i < g_gpPreN && !seq; ++i)  // zkopirovany predem? (drivejsi nezobrazene se preskoci)
+        if (g_gpPreQ[i].src == src) {
+            seq = g_gpPreQ[i].seq;
+            for (int j = i + 1; j < g_gpPreN; ++j) g_gpPreQ[j - i - 1] = g_gpPreQ[j];
+            g_gpPreN -= i + 1;
         }
+    if (!seq) {
+        preHit = false;
+        g_gpPreN = 0;
+        if (!g_gpHasImg) return false;  // prvni obraz po vytvoreni semaforu (kopie predem zacnou dalsi polozkou)
+        seq = GpBlit(src, sw, sh_, true);
+        if (!seq) return false;
     }
-    const int c = g_ptCmdIdx;
-    g_ptCmdIdx ^= 1;
-    if (g_ptFenceUsed[c]) {
-        if (WaitFenceLong(g_ptFence[c], kGpuTimeoutNs, "FG: kopie pro zobrazeni") != VK_SUCCESS)
-            return FgPresFatal("GPU nedobehla (kopie pro zobrazeni)"), false;
-        vk.vkResetFences(g_dev, 1, &g_ptFence[c]);
-        g_ptFenceUsed[c] = false;
-    }
-    VkCommandBuffer cmd = g_ptCmd[c];
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                   VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vk.vkResetCommandBuffer(cmd, 0);
-    vk.vkBeginCommandBuffer(cmd, &bi);
-    const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
-    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL, DST = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    const uint32_t EXT = VK_QUEUE_FAMILY_EXTERNAL;
-    VkImage dst = g_gpImg[k].img;
-    VkImageMemoryBarrier pre[2] = {
-        IB(src, COLOR, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN),
-        g_gpFresh[k] ? IB(dst, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, DST)
-                     : IB(dst, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, GEN, DST, EXT, g_qf)};  // prevzeti od proxy
-    PB(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 2, pre);
-    VkImageBlit b = {};
-    b.srcSubresource = {COLOR, 0, 0, 1};
-    b.dstSubresource = {COLOR, 0, 0, 1};
-    b.srcOffsets[1] = {(int32_t)sw, (int32_t)sh_, 1};
-    b.dstOffsets[1] = {(int32_t)g_gpImg[k].w, (int32_t)g_gpImg[k].h, 1};
-    const bool same = sw == g_gpImg[k].w && sh_ == g_gpImg[k].h;
-    vk.vkCmdBlitImage(cmd, src, GEN, dst, DST, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-    VkImageMemoryBarrier post = IB(dst, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, DST, GEN, g_qf, EXT);  // predat proxy
-    PB(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1, &post);
-    vk.vkEndCommandBuffer(cmd);
-    VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    ti.signalSemaphoreValueCount = 1;
-    ti.pSignalSemaphoreValues = &seq;
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &ti};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &g_gpSemReady;
-    {
-        std::lock_guard<std::mutex> lk(*g_presQMx);
-        const VkResult r = vk.vkQueueSubmit(g_presQueue, 1, &si, g_ptFence[c]);
-        if (r != VK_SUCCESS) return FgPresFatal("vkQueueSubmit (kopie pro zobrazeni) %s", FgVkStr(r)), false;
-    }
-    g_ptFenceUsed[c] = true;
-    g_gpFresh[k] = false;
-    g_gpSlotSeq[k] = seq;
-    g_gpSeq = seq;
+    const int k = (int)(seq % g_gpN);
     // Strop VRR: dva snimky nikdy blize nez nejkratsi interval (jako u vlastniho swapchainu); kopie bezi na GPU uz ted.
     // Casne zverejneni (g_gpEarly): proxy dostane obraz hned a s nim cilovy cas presentu - kopii do swapchainu udela
     // hned (ma na ni celou dobu cekani) a v cilovy cas zavola jen present.
@@ -1228,9 +1347,12 @@ static bool GpPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool generate
     g_gpWantQ = 0;
     auto publish = [&](LONGLONG t, uint32_t fl) {
         if (g_ps->gpQueue) fl |= 4u;
+        if (g_gpFirst) fl |= 8u;
+        g_gpFirst = false;
         g_ps->gpQFlags[k] = fl;
         g_ps->gpQReal[k] = (uint64_t)g_gpShowReal;
         g_ps->gpQPost[k] = (uint64_t)t;
+        g_ps->gpQSeq[k] = seq;
         g_ps->gpFlags = fl;
         g_ps->gpRealQpc = (uint64_t)g_gpShowReal;
         g_ps->gpPostQpc = (uint64_t)t;
@@ -1239,7 +1361,11 @@ static bool GpPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool generate
         SetEvent(g_gpEv);
     };
     if (g_gpEarly) publish(target ? target : FgQpc(), (generated ? 1u : 0u) | 2u);
-    if (target) {
+    // Cela polozka se zverejni naraz i s cilovymi casy (kopie uz jsou odeslane): vlakno je hned volne pro dalsi polozku.
+    // Drive spalo az do posledniho cile, dalsi polozku vyzvedlo az po "hotovo" a jeji kopie sly pozde (6x: 40 % mimo pasmo).
+    if (target && dir && preHit) {
+        minIvWaited = true;
+    } else if (target) {
         FgPtSleepUntil(target, g_gpEarly);  // casne zverejneni: presny cas hlida proxy, tady jen hrube (setri CPU)
         minIvWaited = true;
     }
@@ -1279,7 +1405,7 @@ static bool FgPtPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool genera
     if (g_gpOn) return GpPresentImage(src, sw, sh_, generated, content);
     if (g_ptFailed || !FgPtEnsureSwapchain()) return false;
     const int c = g_ptCmdIdx;
-    g_ptCmdIdx ^= 1;
+    g_ptCmdIdx = (g_ptCmdIdx + 1) % kPtCmd;
     if (g_ptFenceUsed[c]) {
         if (WaitFenceLong(g_ptFence[c], kGpuTimeoutNs, "FG: blit presentu") != VK_SUCCESS)
             return FgPresFatal("GPU nedobehla (blit presentu)"), false;
@@ -1472,6 +1598,57 @@ static void FgPtWaitFor(LONGLONG t) {
     }
 }
 
+// Ohlaseni vsech obrazu polozky proxy (viz g_gpPreQ). Jen kdyz zobrazuje proxy po poradi.
+// Konec polozky: co z ohlasenych obrazu (gpPre) nebylo zverejneno, je zahozene - proxy jejich obrazy swapchainu uvolni. Bez toho
+// by na ne cekala, helper by nemel volne misto pro dalsi a zobrazeni by stalo (r_k15).
+static void GpItemEnd() {
+    g_gpPreN = 0;
+    if (!g_ps || !g_gpOn || !g_gpEv || !g_gpSeq) return;
+    const uint64_t w = (((uint64_t)(uint32_t)g_gpGen & 0xFFFFull) << 48) | (g_gpSeq & 0xFFFFFFFFFFFFull);
+    if (g_ps->gpItemSeq == w) return;
+    MemoryBarrier();
+    InterlockedExchange64((volatile LONG64*)&g_ps->gpItemSeq, (LONG64)w);
+    SetEvent(g_gpEv);
+}
+static uint64_t g_gpDirectLast;  // posledni seq cteny primo z vystupu prave zobrazovane polozky (0 = zadny)
+static void GpPreCopy(const FgItem& it, const FgOut& o) {
+    g_gpPreN = 0;
+    g_gpDirectLast = 0;
+    if (!g_gpOn || !g_gpEarly || !g_ps || !g_ps->gpQueue || !(g_ps->abFlags & BMSD_GPF_BURST) || g_ptFailed || !IsWindow(g_ptWnd)) return;
+    const bool direct = GpDirect();
+    if (!g_gpSemReady || (!direct && (!g_gpHasImg || g_gpImg[0].w != o.real.w || g_gpImg[0].h != o.real.h))) return;  // vytvori GpPresentImage
+    auto one = [&](const OwnImg& im) {
+        if (g_gpPreN >= g_gpN - 1) return false;
+        uint64_t s = 0;
+        if (direct) {  // proxy cte vystup primo, jen misto v kruhu informaci (gpQ*)
+            s = g_gpSeq + 1;
+            const int k = (int)(s % g_gpN);
+            uint64_t dn = 0;
+            if (g_gpSlotSeq[k] && (fvk.vkGetSemaphoreCounterValue(g_dev, g_gpSemDone, &dn) != VK_SUCCESS || dn < g_gpSlotSeq[k]))
+                return false;
+            g_ps->gpQEval[k] = it.seq;
+            g_ps->gpQSrc[k] = 1u + (uint32_t)it.slot * 8u + (&im == &o.real ? 5u : (uint32_t)(&im - o.interp));
+            g_gpSlotSeq[k] = s;
+            g_gpSeq = s;
+            g_gpDirectLast = s;
+        } else {
+            s = GpBlit(im.img, im.w, im.h, false);
+        }
+        if (!s) return false;
+        g_gpPreQ[g_gpPreN].src = im.img;
+        g_gpPreQ[g_gpPreN++].seq = s;
+        return true;
+    };
+    bool ok = true;
+    for (int g = 0; g < it.nInterp && ok; ++g) ok = one(o.interp[g]);
+    if (ok && (!it.fixedTimes || it.showReal)) one(o.real);
+    if (!g_gpPreN) return;
+    MemoryBarrier();
+    InterlockedExchange64((volatile LONG64*)&g_ps->gpPre,
+                          (LONG64)((((uint64_t)(uint32_t)g_gpGen & 0xFFFFull) << 48) | (g_gpSeq & 0xFFFFFFFFFFFFull)));
+    SetEvent(g_gpEv);
+}
+
 static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catchup=2 se urci az tady
     const ULONGLONG nowTick = GetTickCount64();
     g_ptFrameGap = g_ptLastFrameTick && nowTick - g_ptLastFrameTick > 1000 ? nowTick - g_ptLastFrameTick : 0;
@@ -1483,6 +1660,8 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
     uint64_t evNow = 0;
     fvk.vkGetSemaphoreCounterValue(g_dev, g_fgSemEval, &evNow);
     const bool readyBefore = evNow >= it.seq;
+    g_gpPreN = 0;
+    g_gpDirectLast = 0;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &g_fgSemEval, &it.seq};
     const VkResult wr = fvk.vkWaitSemaphores(g_dev, &wi, 250000000ull);
     if (wr != VK_SUCCESS) {
@@ -1516,6 +1695,7 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
         std::lock_guard<std::mutex> lk(g_fgStatMx);
         g_ptSt.done.add(dn);
     }
+    GpPreCopy(it, g_fgOut[it.slot]);  // az po dokonceni generatoru, cela polozka naraz
     const FgOut& o = g_fgOut[it.slot];
     g_gpShowReal = it.content[kFgMaxInterp];
     if (it.fixedTimes) {
@@ -1569,8 +1749,18 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
         behind = ready >= 2;
         g_ptCatchup = ready == 1;
     }
+    if (GpDirect() && g_ptLastCallQpc) {
+        // Polozka se zverejnuje naraz: "pozadu" se nepozna podle fronty, ale podle toho, jak daleko pred "hotovo" uz jsou
+        // naplanovane cile (normalne nejvys krok pred; interval skutecnych snimku se zkratil = dohnat / zahodit generovane)
+        const double ahead = FgMs(tReady, g_ptLastCallQpc) - (double)g_ps->genLeadUs / 1000.0;
+        const double st1 = it.intervalMs / (double)m;
+        g_ptCatchup = ahead > 1.5 * st1;
+        behind = ahead > it.intervalMs + st1;
+    }
     const bool catchup = g_ptCatchup;  // ceka dalsi polozka: krok 60 %, bez vyrovnavaci faze
-    const double step = it.intervalMs / (double)m * (catchup ? 0.6 : 1.0);
+    // abFlags 2048 (pokus P2): dohaneni krokem 0,8 (0,6 lezi pod pasmem 0,75) a prvni obraz vzdy aspon 0,8 kroku po minulem
+    const bool p2 = g_ps && (g_ps->abFlags & 2048u);
+    const double step = it.intervalMs / (double)m * (catchup ? (p2 ? 0.8 : 0.6) : 1.0);
     const LONGLONG stepQ = (LONGLONG)(step * (double)g_qpf.QuadPart / 1000.0);
     if (catchup && it.nInterp > 0 && !behind) {
         std::lock_guard<std::mutex> lk(g_fgStatMx);
@@ -1579,16 +1769,53 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
     if (it.nInterp > 0 && !behind) {
         // Prvni generovany snimek co nejdriv, dalsi generovane a nakonec skutecny vzdy o I/m pozdeji. Kolisani casu
         // "snimek hotov na GPU" by slo primo do intervalu presentu, proto mala vyrovnavaci faze: cil = minuly prvni
+        // (v103k, prime cteni vystupu: 0,999 misto 0,98 - rozvrh drzi nejvetsi kolisani z posledni ~1-2 s; +0,5 ms latence,
+        // obrazu mimo pasmo na tretinu)
         // generovany + 0.98 * I. Snimek hotovy driv na cil pocka (nejdele I/m), pozdni jde hned a fazi posune; cil se
         // o 2 % intervalu za snimek sam vraci k nejdrivejsimu moznemu casu (pridana latence = jen bezne kolisani).
         // Nikdy driv nez 0.9 * I/m po minulem presentu.
         LONGLONG ti = tReady;
-        if (!catchup && g_ptNextInterpQpc > ti && FgMs(ti, g_ptNextInterpQpc) < step) ti = g_ptNextInterpQpc;
+        if (g_ps && g_ps->genLeadUs && !catchup) ti += (LONGLONG)((double)g_ps->genLeadUs * (double)g_qpf.QuadPart / 1e6);
+        const bool rsv = GpDirect() && g_ps && !(g_ps->abFlags & 4096u) && (m == 3 || m == 4);
+        g_ptRsvOn = rsv;
+        if (rsv && !catchup && g_ptNextInterpQpc) {
+            const double sl = FgMs(ti, g_ptNextInterpQpc);
+            if (sl > -50.0 && sl < 50.0) {
+                const LONGLONG nowS = FgQpc();
+                if (sl < 0.05 || !g_ptSlackLowQ) g_ptSlackLowQ = nowS;
+                g_ptSlack[g_ptSlackP] = (float)sl;
+                g_ptSlackP = (g_ptSlackP + 1) % 512;
+                if (g_ptSlackN < 512) ++g_ptSlackN;
+                if (++g_ptSlackCnt % 32 == 0 && g_ptSlackN >= 128) {
+                    static float t[512];
+                    memcpy(t, g_ptSlack, sizeof(float) * g_ptSlackN);
+                    std::sort(t, t + g_ptSlackN);
+                    double s = 0.0;
+                    for (int i = 0; i < g_ptSlackN; ++i) s += t[i];
+                    g_ptSlackQ = t[g_ptSlackN * 5 / 1000];
+                    g_ptSlackMean = s / g_ptSlackN;
+                    const double cap = std::min(4.0, 1.1 * it.intervalMs / (double)m);
+                    const bool calm = nowS - g_ptSlackLowQ > 10 * g_qpf.QuadPart;
+                    // pojistka: ceka dalsi polozka (fronta) - rezervu nezvysovat, at se nezdrzuji sloty vystupu
+                    int qn;
+                    {
+                        std::lock_guard<std::mutex> lq(g_fgMx);
+                        qn = g_fgQn;
+                    }
+                    g_ptDec = g_ptSlackMean > cap || calm ? 0.999 : g_ptSlackQ < 0.05 && qn < 2 ? 1.0003 : g_ptSlackQ > 0.4 ? 0.999 : 1.0;
+                }
+            }
+        }
+        // v103k42r: s rezervou se rozvrh prevezme az do kroku + strop rezervy (driv jen do jednoho kroku - rezerva pak nemohla
+        // prerust krok a po kazdem pozdnim snimku spadla na 0, docs/cena-fg-2.md kap. 24)
+        const double rsvCap = rsv ? std::min(4.0, 1.1 * it.intervalMs / (double)m) : 0.0;
+        if (!catchup && g_ptNextInterpQpc > ti && FgMs(ti, g_ptNextInterpQpc) < step + rsvCap) ti = g_ptNextInterpQpc;
         if (g_ptLastCallQpc) {
-            const LONGLONG minT = g_ptLastCallQpc + (LONGLONG)(0.9 * (double)stepQ);
-            if (minT > ti && FgMs(ti, minT) < step) ti = minT;
+            const LONGLONG minT = g_ptLastCallQpc + (LONGLONG)((p2 ? 0.8 * it.intervalMs / (double)m * (double)g_qpf.QuadPart / 1000.0 : 0.9 * (double)stepQ));
+            if (minT > ti && (p2 || FgMs(ti, minT) < step)) ti = minT;
         }
         FgPtWaitFor(ti);
+        g_gpFirst = true;
         bool all = true;
         for (int g = 0; g < it.nInterp; ++g) {
             if (g) FgPtWaitFor(g_ptLastCallQpc + stepQ);
@@ -1600,7 +1827,7 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
                 break;
             }
             // rozvrh od ZACATKU volani presentu (ne od jeho konce)
-            if (!g) g_ptNextInterpQpc = g_ptLastCallQpc + (LONGLONG)(0.98 * (double)m * (double)stepQ);
+            if (!g) g_ptNextInterpQpc = g_ptLastCallQpc + (LONGLONG)((rsv ? g_ptDec : GpDirect() && !(g_ps->abFlags & 512u) ? 0.999 : 0.98) * (double)m * (double)stepQ);
         }
         if (all) FgPtWaitFor(g_ptLastCallQpc + stepQ);
     } else {
@@ -1666,7 +1893,7 @@ static void FgGpuWatchThread() {
 static void FgPtStop() {
     FgPtDestroySwapchain("zadost proxy / konec");
     FgPtDestroySurface();
-    if (g_gpImg[0].img && FgPtWaitCmds(kGpuTimeoutNs)) GpDestroy();  // zobrazeni v procesu hry: obrazy pryc
+    if (g_gpSemReady && FgPtWaitCmds(kGpuTimeoutNs)) GpDestroy();  // zobrazeni v procesu hry: obrazy pryc
     g_ptStopped = true;
     if (g_ps && g_ps->helperState != BMSD_PST_FAILED) FgSetPresState(BMSD_PST_STOPPED);
 }
@@ -1675,7 +1902,9 @@ static void FgPresentThread() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     std::unique_lock<std::mutex> lk(g_fgMx);
     for (;;) {
-        g_fgCv.wait_for(lk, std::chrono::milliseconds(100),
+        bool reading = false;  // vystupy, ktere proxy jeste cte: uvolnit do 1 ms (jinak by hlavni vlakno nemelo volny slot)
+        for (const FgOut& o : g_fgOut) reading = reading || o.state == FGO_READING;
+        g_fgCv.wait_for(lk, std::chrono::milliseconds(reading ? 1 : 100),
                         [] { return g_fgQuit || g_fgQuiesce || g_fgStopReq || g_fgQn > 0; });
         if (g_fgQuit) break;
         if (g_fgQuiesce) {
@@ -1691,6 +1920,11 @@ static void FgPresentThread() {
             lk.lock();
             continue;
         }
+        for (FgOut& o : g_fgOut)
+            if (o.state == FGO_READING) {
+                uint64_t dn = 0;
+                if (!g_gpSemDone || fvk.vkGetSemaphoreCounterValue(g_dev, g_gpSemDone, &dn) != VK_SUCCESS || dn >= o.readSeq) o.state = FGO_FREE;
+            }
         if (g_fgQn == 0) {
             if (g_fgStopReq) g_fgCv.wait_for(lk, std::chrono::milliseconds(50));
             continue;
@@ -1713,9 +1947,20 @@ static void FgPresentThread() {
         g_ptCatchup = g_fgQn == 1 && s_catchup;
         g_fgOut[it.slot].state = FGO_BUSY;
         lk.unlock();
-        if (!g_ptStopped && !g_ptFailed) FgPtPresentItem(it, behind);
+        if (!g_ptStopped && !g_ptFailed) {
+            FgPtPresentItem(it, behind);
+            GpItemEnd();
+        }
         lk.lock();
-        g_fgOut[it.slot].state = FGO_FREE;
+        // Proxy musi vystupy slotu precist, nez ho dostane hlavni vlakno znovu. Neceka se tu: present v proxy muze jeji vlakno
+        // zdrzet o milisekundy a cekani by zdrzelo i dalsi polozku (zahozene snimky). Uvolni se pri dalsim pruchodu.
+        if (g_gpDirectLast && !g_ptFailed && !g_ptStopped) {
+            g_fgOut[it.slot].state = FGO_READING;
+            g_fgOut[it.slot].readSeq = g_gpDirectLast;
+        } else {
+            g_fgOut[it.slot].state = FGO_FREE;
+        }
+        g_gpDirectLast = 0;
     }
     lk.unlock();
     if (g_ps && !g_ptStopped) FgPtStop();
@@ -1756,7 +2001,10 @@ static bool FgWaitGpuIdle() {
 
 // Uvolni generator (DLSS-G feature nebo kontext FSR FG). Volat jen kdyz GPU nic nezpracovava (FgWaitGpuIdle):
 // ffx rusi sve obrazy a pipeline hned.
-static void FgReleaseFeature(const char* why) {
+// keepDlssg: DLSS-G feature nechat (FG vypnuta / nove obrazy stejne velikosti): jeji vytvoreni trva ~140 ms a po tu dobu
+// helper nedela ani DLSS, takze hra pri zapnuti FG na tak dlouho stala. Nepouzita se uvolni po 30 s (FgKeepTick).
+static ULONGLONG g_fgKeepTick;
+static void FgReleaseFeature(const char* why, bool keepDlssg = false) {
     if (g_afgOk) {  // adaptivni FSR (vlastni AFG): GPU je v klidu (volajici)
         AfgDestroy();
         g_afgOk = false;
@@ -1767,7 +2015,9 @@ static void FgReleaseFeature(const char* why) {
         g_fgSnapWanted = false;
     }
     if (!g_dlssg && !g_ffg) return;
-    if (g_dlssg) {
+    if (g_dlssg && keepDlssg) g_fgKeepTick = GetTickCount64();
+    if (g_dlssg && !keepDlssg) {
+        g_fgKeepTick = 0;
         const NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_ReleaseFeature(g_dlssg);
         Log("FG: DLSS-G feature uvolnena (%s; %s)", why, NgxStr(r).c_str());
         g_dlssg = nullptr;
@@ -2384,7 +2634,124 @@ static void FgDgWatchCollect(int c, LONGLONG now) {
     }
 }
 
+// Vystupni obrazy generatoru cte presenter v procesu hry primo (bez kopie helperu), kdyz zobrazuje proxy: obrazy proto
+// s exportem pameti. Selhani = obycejne obrazy (kopie do gpImg jako driv).
+static bool MakeOutImage(OwnImg& o, VkFormat fmt, VkImageUsageFlags usage, uint32_t w, uint32_t h) {
+    if (!g_gpOn || g_gpOutNoExp) return MakeOwnImage(o, fmt, usage, w, h);
+    const VkExternalMemoryHandleTypeFlagBits ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+                                           (VkExternalMemoryHandleTypeFlags)ht};
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &emi};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vk.vkCreateImage(g_dev, &ci, nullptr, &o.img) != VK_SUCCESS) {
+        o.img = VK_NULL_HANDLE;
+        g_gpOutNoExp = true;
+        return MakeOwnImage(o, fmt, usage, w, h);
+    }
+    VkMemoryRequirements req = {};
+    vk.vkGetImageMemoryRequirements(g_dev, o.img, &req);
+    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, o.img};
+    VkExportMemoryAllocateInfo exp = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded, (VkExternalMemoryHandleTypeFlags)ht};
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exp, req.size, DeviceLocalType(req.memoryTypeBits)};
+    if (ai.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g_dev, &ai, nullptr, &o.mem) != VK_SUCCESS ||
+        vk.vkBindImageMemory(g_dev, o.img, o.mem, 0) != VK_SUCCESS) {
+        DestroyOwn(o);
+        g_gpOutNoExp = true;
+        return MakeOwnImage(o, fmt, usage, w, h);
+    }
+    o.view = MakeView(o.img, fmt, VK_IMAGE_ASPECT_COLOR_BIT);
+    o.w = w;
+    o.h = h;
+    return o.view != VK_NULL_HANDLE;
+}
+
+// Handle vystupnich obrazu a semaforu dokonceni pro proxy (po vytvoreni nebo doplneni obrazu). g_gpOutExp = proxy je muze cist.
+static void FgExportOut(VkImageUsageFlags usage) {
+    g_gpOutExp = false;
+    if (!g_gpOn || g_gpOutNoExp || !g_ps || !g_fgSemEval) return;
+    if (!GpOpenGame()) return;
+    BmsdPresentShared* ps = g_ps;
+    if (ps->gpOutGen && ps->gpOutProxyGen != ps->gpOutGen) {  // minula generace, kterou proxy nevzala
+        for (auto& s : ps->gpOut)
+            for (BmsdImage& b : s) GpCloseRemote(b.handle);
+        GpCloseRemote(ps->gpEvalHandle);
+    }
+    memset(ps->gpOut, 0, sizeof ps->gpOut);
+    ps->gpEvalHandle = 0;
+    bool ok = true;
+    for (int s = 0; s < kFgOut && ok; ++s)
+        for (int i = 0; i < 6 && ok; ++i) {
+            const OwnImg& im = i == 5 ? g_fgOut[s].real : g_fgOut[s].interp[i];
+            if (!im.img) continue;
+            VkMemoryGetWin32HandleInfoKHR hi = {VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, nullptr, im.mem,
+                                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT};
+            // handle se z pameti / semaforu smi vyzvednout jen jednou (Vulkan): schovat a pro kazdou generaci jen zdvojit
+            if (g_expMem[s][i] != im.mem) {
+                if (g_expH[s][i]) CloseHandle(g_expH[s][i]);
+                g_expH[s][i] = nullptr;
+                g_expMem[s][i] = im.mem;
+                ok = g_gpGetMemH(g_dev, &hi, &g_expH[s][i]) == VK_SUCCESS && g_expH[s][i];
+                if (!ok) {
+                    g_expMem[s][i] = VK_NULL_HANDLE;
+                    break;
+                }
+            }
+            VkMemoryRequirements req = {};
+            vk.vkGetImageMemoryRequirements(g_dev, im.img, &req);
+            BmsdImage& b = ps->gpOut[s][i];
+            b.allocSize = req.size;
+            b.format = (int32_t)g_fgFmt;
+            b.usage = usage;
+            b.width = im.w;
+            b.height = im.h;
+            b.handle = GpDupKeep(g_expH[s][i]);
+            ok = b.handle != 0;
+        }
+    if (ok) {
+        VkSemaphoreGetWin32HandleInfoKHR hi = {VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR, nullptr, g_fgSemEval,
+                                               VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT};
+        if (g_evalHSem != g_fgSemEval) {
+            g_evalH = nullptr;
+            g_evalHSem = g_fgSemEval;
+            if (g_gpGetSemH(g_dev, &hi, &g_evalH) != VK_SUCCESS) g_evalH = nullptr;
+        }
+        ok = g_evalH != nullptr;
+        if (ok) ps->gpEvalHandle = GpDupKeep(g_evalH), ok = ps->gpEvalHandle != 0;
+    }
+    if (!ok) {
+        for (auto& s : ps->gpOut)
+            for (BmsdImage& b : s) GpCloseRemote(b.handle), b.handle = 0;
+        GpCloseRemote(ps->gpEvalHandle);
+        ps->gpEvalHandle = 0;
+        Log("prezentace: vystupy generatoru pro proxy nejdou exportovat - kopie do sdilenych obrazu jako driv");
+        g_gpOutNoExp = true;
+        return;
+    }
+    MemoryBarrier();
+    ++ps->gpOutGen;
+    MemoryBarrier();
+    g_gpOutExp = true;
+    g_gpOutExpTick = GetTickCount64();
+    SetEvent(g_gpEv);
+}
+
 static void FgDestroyOut() {
+    g_gpOutExp = false;
+    for (int s = 0; s < 4; ++s)
+        for (int i = 0; i < 6; ++i) {
+            if (g_expH[s][i]) CloseHandle(g_expH[s][i]);
+            g_expH[s][i] = nullptr;
+            g_expMem[s][i] = VK_NULL_HANDLE;
+        }
     FgSharpDestroy();
     FgUiaDestroy();
     FgDgWatchDestroy();
@@ -2462,7 +2829,7 @@ static bool FgImport() {
         FgResume();
         return FgPresFatal("GPU nedobehla pred importem obrazu presentu"), false;
     }
-    FgReleaseFeature("nove obrazy presentu");
+    FgReleaseFeature("nove obrazy presentu", true);
     FgDestroyOut();
     FgDestroyPresImages();
     bool ok = true;
@@ -2512,8 +2879,8 @@ static bool FgImport() {
     else g_fgInterpN = 1;
     BeginInitCmd();
     for (FgOut& o : g_fgOut) {
-        bool made = MakeOwnImage(o.real, g_fgFmt, usage, g_fgBbW, g_fgBbH);
-        for (int g = 0; g < g_fgInterpN && made; ++g) made = MakeOwnImage(o.interp[g], g_fgFmt, usage, g_fgBbW, g_fgBbH);
+        bool made = MakeOutImage(o.real, g_fgFmt, usage, g_fgBbW, g_fgBbH);
+        for (int g = 0; g < g_fgInterpN && made; ++g) made = MakeOutImage(o.interp[g], g_fgFmt, usage, g_fgBbW, g_fgBbH);
         if (!made) {
             ok = false;
             break;
@@ -2533,6 +2900,7 @@ static bool FgImport() {
         FgResume();
         return FgPresFatal("vlastni obrazy presentu %ux%u nejdou vytvorit", g_fgBbW, g_fgBbH), false;
     }
+    FgExportOut(usage);
     g_fgImgOk = true;
     g_fgFresh = true;
     FgSharpCreate();
@@ -2802,7 +3170,7 @@ static bool FgGrowInterp(int want, const char* why) {
         VkImageMemoryBarrier b[kFgMaxInterp];
         int nb = 0;
         for (int g = g_fgInterpN; g < want && ok; ++g) {
-            ok = MakeOwnImage(o.interp[g], g_fgFmt, usage, g_fgBbW, g_fgBbH);
+            ok = MakeOutImage(o.interp[g], g_fgFmt, usage, g_fgBbW, g_fgBbH);
             if (ok)
                 b[nb++] = IB(o.interp[g].img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED,
                              VK_IMAGE_LAYOUT_GENERAL);
@@ -2816,6 +3184,7 @@ static bool FgGrowInterp(int want, const char* why) {
         Log("FG: %s - obrazy interp %d -> %d na vystupni slot (%ux%u, +%.0f MB)", why, g_fgInterpN, want, g_fgBbW,
             g_fgBbH, (double)(want - g_fgInterpN) * kFgOut * g_fgBbW * g_fgBbH * 4.0 / (1024.0 * 1024.0));
         g_fgInterpN = want;
+        FgExportOut(usage);
     } else {  // co vzniklo, zrusit (pocet zustava)
         for (FgOut& o : g_fgOut)
             for (int g = g_fgInterpN; g < want; ++g) DestroyOwn(o.interp[g]);
@@ -2858,8 +3227,15 @@ static bool FgCreateAfg() {
 
 static void FgEnsureFeature(uint32_t mode) {
     if (g_fgFailedM[mode] || !FgAvailFor(mode) || !g_fgImgOk || !g_ownOk) return;
-    if (FgHave(mode) && g_fgKeyBbW == g_fgBbW && g_fgKeyBbH == g_fgBbH && g_fgKeyW == g_w && g_fgKeyH == g_h) {
+    if (FgHave(mode) && g_fgKeyFmt == g_fgFmt && g_fgKeyBbW == g_fgBbW && g_fgKeyBbH == g_fgBbH && g_fgKeyW == g_w && g_fgKeyH == g_h) {
         g_fgSlowFails[mode] = 0;  // generator bezi: predchozi selhani z pomalosti uz nepocitat
+        if (!g_fgSnap[0].mv.img) {  // feature z doby pred vypnutim FG (FgReleaseFeature keepDlssg): jen znovu snapshoty a historie
+            if (!FgCreateSnaps()) return FgFail("obrazy snapshotu MV / hloubky %ux%u nejdou vytvorit", g_w, g_h);
+            g_fgFresh = true;
+            g_fgSnapWanted = true;
+            Log("FG: DLSS-G feature pouzita znovu (FG zapnuta, stejne velikosti)");
+        }
+        g_fgKeepTick = 0;
         return;
     }
     if (g_fgSlowUntil[mode] && GetTickCount64() < g_fgSlowUntil[mode]) return;  // odstup po selhani z pomalosti
@@ -2880,7 +3256,8 @@ static void FgEnsureFeature(uint32_t mode) {
             FgDestroySnaps();
             return;
         }
-        g_fgKeyBbW = g_fgBbW;
+        g_fgKeyFmt = g_fgFmt;
+    g_fgKeyBbW = g_fgBbW;
         g_fgKeyBbH = g_fgBbH;
         g_fgKeyW = g_w;
         g_fgKeyH = g_h;
@@ -2891,7 +3268,8 @@ static void FgEnsureFeature(uint32_t mode) {
     }
     if (mode == BMSD_FG_FSR2X) {
         if (!FgCreateFsr()) return;
-        g_fgKeyBbW = g_fgBbW;
+        g_fgKeyFmt = g_fgFmt;
+    g_fgKeyBbW = g_fgBbW;
         g_fgKeyBbH = g_fgBbH;
         g_fgKeyW = g_w;
         g_fgKeyH = g_h;
@@ -2983,6 +3361,7 @@ static void FgEnsureFeature(uint32_t mode) {
         return FgFail("vytvoreni DLSS-G feature selhalo: %s", NgxStr(r).c_str());
     }
     QueryPerformanceCounter(&t1);
+    g_fgKeyFmt = g_fgFmt;
     g_fgKeyBbW = g_fgBbW;
     g_fgKeyBbH = g_fgBbH;
     g_fgKeyW = g_w;
@@ -3392,6 +3771,34 @@ static void FgCostSample(double ms, uint32_t mode) {
     ps->fgCostCount = g_fcCount;
 }
 
+// Ladici casova osa GPU (priznak 256 planu [debug] AbPlan): surove znacky do bms_dlss_tl_h.csv
+struct TlRec {
+    char t;
+    uint64_t id, a, b;
+};
+static std::vector<TlRec> g_tl;
+static std::mutex g_tlMx;
+static void TlAdd(char t, uint64_t id, uint64_t a, uint64_t b) {
+    if (!g_ps || !(g_ps->abFlags & 256u)) return;
+    std::lock_guard<std::mutex> lk(g_tlMx);
+    if (g_tl.size() < 60000) g_tl.push_back({t, id, a, b});
+}
+static void TlFlush() {
+    if (!g_ps || (g_ps->abFlags & 256u)) return;
+    std::lock_guard<std::mutex> lk(g_tlMx);
+    if (g_tl.empty()) return;
+    static int s_n;
+    wchar_t p[MAX_PATH];
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    wchar_t* sl = wcsrchr(p, L'\\');
+    if (sl) swprintf(sl + 1, 40, L"bms_dlss_tl_h%d.csv", s_n++);
+    if (FILE* f = _wfopen(p, L"w")) {
+        for (const TlRec& r : g_tl) fprintf(f, "%c,%llu,%llu,%llu\n", r.t, (unsigned long long)r.id, (unsigned long long)r.a, (unsigned long long)r.b);
+        fclose(f);
+    }
+    g_tl.clear();
+}
+
 static void FgCollectTs(int c) {
     if (!g_fgTsUsed[c] || !g_fgQpool) return;
     g_fgTsUsed[c] = false;
@@ -3401,6 +3808,7 @@ static void FgCollectTs(int c) {
         return;
     if (t[1] >= t[0]) {
         const double ms = (double)(t[1] - t[0]) * g_tsPeriod * 1e-6;
+        TlAdd('F', g_fgLastN, t[0], t[1]);
         g_fgSt.eval.add(ms);
         if (g_fgTsGen[c] >= 0 && ms < 100.0)  // adaptivni rezimy: cena generatoru na skutecny snimek (vypnuti zbytecneho)
             g_ad.genMsEma = g_ad.genMsEma > 0.0 ? g_ad.genMsEma + 0.05 * (ms - g_ad.genMsEma) : ms;
@@ -3420,6 +3828,7 @@ static void FgCollectTs(int c) {
 static void FgPublishStats(LONGLONG now) {
     BmsdPresentShared* ps = g_ps;
     if (!ps) return;
+    TlFlush();
     if (!g_fgStatQpc) g_fgStatQpc = now;
     const double el = FgMs(g_fgStatQpc, now);
     if (el < 5000.0) return;
@@ -3537,6 +3946,8 @@ static void FgPublishStats(LONGLONG now) {
             el / 1000.0, ivCall.avg(), ivCall.sd(), ivCall.max, minIvMs, minIvWait, ivShort, lat.avg(), lat.sd(), lat.max,
             g_gpOn ? "proces hry (VRR)" : "helper (vlastni swapchain)",
             g_gpOn && gpBusy ? (std::string(", obraz jeste u proxy ") + std::to_string(gpBusy) + " x").c_str() : "");
+        if (g_ptSlackN >= 128 && g_ptRsvOn)
+            Log("FG rezerva rozvrhu: 0,5. percentil %.2f ms, prumer %.2f ms, krok rozvrhu %.4f (polozek %d)", g_ptSlackQ, g_ptSlackMean, g_ptDec, g_ptSlackN);
         if (g_ptmDumpFull && !g_ptmDumpDone) {  // ladeni: CSV casu zobrazeni (vlakno presentu uz do vektoru nepise)
             g_ptmDumpDone = true;
             const std::wstring fn = g_dir + L"\\fg_present_timing.csv";
@@ -3626,7 +4037,7 @@ static void FgFreeAll(const char* why) {
     g_fgFreed = true;
     FgQuiesce();
     if (FgWaitGpuIdle()) {
-        FgReleaseFeature(why);
+        FgReleaseFeature(why, g_fgStopByProxy);
         FgDestroySnaps();
         FgDestroyOut();
         FgDestroyPresImages();
@@ -3915,16 +4326,24 @@ static void FgInit(DWORD pid) {
                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_qf};
     if (vk.vkCreateCommandPool(g_dev, &pci, nullptr, &g_ptPool) != VK_SUCCESS) return Log("prezentace: command pool");
     cai.commandPool = g_ptPool;
-    cai.commandBufferCount = 2;
+    cai.commandBufferCount = kPtCmd;
     if (vk.vkAllocateCommandBuffers(g_dev, &cai, g_ptCmd) != VK_SUCCESS) return Log("prezentace: cmd buffery vlakna");
     VkSemaphoreCreateInfo bsi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < kPtCmd; ++i)
         if (vk.vkCreateFence(g_dev, &fci, nullptr, &g_ptFence[i]) != VK_SUCCESS ||
             vk.vkCreateSemaphore(g_dev, &bsi, nullptr, &g_ptAcq[i]) != VK_SUCCESS)
             return Log("prezentace: fence / semafor vlakna");
     VkSemaphoreTypeCreateInfo sti = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &sti};
-    if (vk.vkCreateSemaphore(g_dev, &sci, nullptr, &g_fgSemEval) != VK_SUCCESS) return Log("prezentace: timeline semafor");
+    VkExportSemaphoreCreateInfo esiEv = {VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, nullptr,
+                                         VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT};
+    sti.pNext = &esiEv;  // proxy na nej ceka pri primem cteni vystupu (gpOut)
+    if (vk.vkCreateSemaphore(g_dev, &sci, nullptr, &g_fgSemEval) != VK_SUCCESS) {
+        sti.pNext = nullptr;
+        g_gpOutNoExp = true;
+        if (vk.vkCreateSemaphore(g_dev, &sci, nullptr, &g_fgSemEval) != VK_SUCCESS) return Log("prezentace: timeline semafor");
+    }
+    sti.pNext = nullptr;
     if (g_tsPeriod > 0.0f) {
         VkQueryPoolCreateInfo qpci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP,
                                       kSlots * 2};
@@ -4145,7 +4564,8 @@ static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LO
                                    bool ok, bool reset, int dgM, bool prevPaired) {
     FgAdaptPlan pl;
     const bool dg = dgM > 0;
-    const int maxN = dg ? std::min(kFgMaxInterp, g_fgInterpN) : kAfgMaxInterp;
+    const int mulLim = ps->adaptMaxMul >= 2 && ps->adaptMaxMul <= 6 ? (int)ps->adaptMaxMul - 1 : kFgMaxInterp;  // [fg] AutoMaxMultiplier
+    const int maxN = std::min(mulLim, dg ? std::min(kFgMaxInterp, g_fgInterpN) : kAfgMaxInterp);
     const char* const nm = dg ? "adaptivni DLSS-G" : "adaptivni FSR (A)";
     pl.content[kFgMaxInterp] = rN;
     const double qms = (double)g_qpf.QuadPart / 1000.0;  // QPC na ms
@@ -4277,7 +4697,12 @@ static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LO
             // Hra s generatorem omezena CPU: odhad muze byt vyssi nez skutecnost - pak se generovani hned znovu zapne
             // (pod dolni hranici) a dalsi vypnuti podle odhadu ceka 5 s, pri opakovani az 60 s.
             const double capR = ps->adaptRealCap ? (double)ps->adaptRealCap : 0.0;
-            double est = g_ad.genMsEma > 0.0 && g_ad.ivEma > g_ad.genMsEma + 1.0 ? 1000.0 / (g_ad.ivEma - g_ad.genMsEma) : 0.0;
+            // v103k: cena generatoru = dolni kvartil 64 vzorku (stejny rezim), ne prumer. Casova znacka generatoru na GPU
+            // zahrnuje i dobu, kdy ho prerusi presenter s prioritou REALTIME (kopie, flip) - chyba je jen kladna, prumer
+            // vychazel 3,5 misto 2,5 ms a odhad "hra by cil stihla bez generovani" 170 misto ~140 FPS (generovani se vyplo
+            // pri 142 / 157). Nizsi cena = nizsi odhad = opatrnejsi vypnuti.
+            const double genC = g_fcN >= 16 && g_fcMode == (uint32_t)(dg ? BMSD_FG_DLSSGADAPT : BMSD_FG_FSRADAPT) && ps->fgCostQ1Ms > 0.0f ? std::min(g_ad.genMsEma, (double)ps->fgCostQ1Ms) : g_ad.genMsEma;
+            double est = genC > 0.0 && g_ad.ivEma > genC + 1.0 ? 1000.0 / (g_ad.ivEma - genC) : 0.0;
             if (capR > 0.0 && est > capR) est = capR;
             g_ad.costEst = est;
             const bool ramped = g_ad.activeSince && now - g_ad.activeSince >= 2 * g_qpf.QuadPart;
@@ -4293,7 +4718,7 @@ static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LO
                     g_ad.costOffAt = now;
                     ++g_ad.costOff;
                     Log("FG: %s - hra by cil stihla i bez generovani (skutecne %.1f FPS, cena generatoru %.2f ms na skutecny "
-                        "snimek, odhad bez nej %.1f FPS, horni hranice %.1f)", nm, realFps, g_ad.genMsEma, est, upper);
+                        "snimek, odhad bez nej %.1f FPS, horni hranice %.1f)", nm, realFps, genC, est, upper);
                 }
             } else {
                 g_ad.costSince = 0;
@@ -4346,7 +4771,8 @@ static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LO
         double maxI = 0.0;
         for (double v : g_ad.ivHist) maxI = std::max(maxI, v);
         maxI = std::min(std::max(maxI, I), 50.0);
-        const double late = g_adLateMs;
+        // skutecne zpozdeni na displeji hlasi proxy (kopie do swapchainu muze cekat na GPU dele, nez slot)
+        const double late = std::max((double)g_adLateMs, (ps->abFlags & BMSD_GPF_LATE) && ps->gpQueue ? (double)ps->gpLateUs / 1000.0 : 0.0);
         g_adLateMs = 0.0;
         g_ad.lateBoost = std::max(g_ad.lateBoost * 0.995, late > 0.25 * P ? std::min(late, 20.0) : 0.0);
         // Nutny posun: slot s obsahem tesne za rN potrebuje dalsi par (rN+1 az za interval I) hotovy na GPU, tedy
@@ -4593,6 +5019,8 @@ static void FgOnPresentMsg(LONGLONG tWake) {
             FgRestart(ps);
         }
     }
+    if (g_fgDead && g_dlssg && g_fgKeepTick && GetTickCount64() - g_fgKeepTick > 30000 && FgWaitGpuIdle())
+        FgReleaseFeature("FG vypnuta pres 30 s");
     if (!ps || g_fgDead) return;
     MemoryBarrier();
     if (ps->stop) {
@@ -4760,6 +5188,18 @@ static void FgOnPresentMsg(LONGLONG tWake) {
 
     // Vystupni slot (kruh; kdyz je vse zabrane, zahodit nejstarsi cekajici polozku)
     int j = -1;
+    for (int spin = 0; spin < 12; ++spin) {  // proxy jeste cte vystupy (FGO_READING) a nic neceka ve fronte: chvili pockat (~3 ms)
+        bool freeSlot = false, reading = false;
+        {
+            std::lock_guard<std::mutex> lk(g_fgMx);
+            for (const FgOut& o : g_fgOut) freeSlot = freeSlot || o.state == FGO_FREE, reading = reading || o.state == FGO_READING;
+            if (g_fgQn > 0) freeSlot = true;  // nejstarsi polozka se zahodi (jako driv)
+        }
+        if (freeSlot || !reading) break;
+        Sleep(0);
+        const LONGLONG t0 = FgQpc();
+        while (FgMs(t0, FgQpc()) < 0.25) YieldProcessor();
+    }
     {
         std::lock_guard<std::mutex> lk(g_fgMx);
         for (int i = 0; i < kFgOut && j < 0; ++i) {
@@ -4958,6 +5398,15 @@ static void FgOnPresentMsg(LONGLONG tWake) {
         IB(g_fgPres[k].img, COLOR, VK_ACCESS_TRANSFER_READ_BIT, 0, GEN, GEN, g_qf, EXT),
         hl ? IB(g_fgHl[k].img, COLOR, VK_ACCESS_SHADER_READ_BIT, 0, GEN, GEN, g_qf, EXT) : VkImageMemoryBarrier{}};
     PB(cmd, ALL, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, hl ? 2 : 1, rel);
+    if (j >= 0 && g_gpOutExp) {  // vystupy predat (cte je proxy, nebo si je vezme zpet kopie helperu)
+        VkImageMemoryBarrier ro[1 + kFgMaxInterp];
+        int nr = 0;
+        const VkAccessFlags wr = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        ro[nr++] = IB(g_fgOut[j].real.img, COLOR, wr, 0, GEN, GEN, g_qf, EXT);
+        for (int g = 0; g < g_fgInterpN; ++g)
+            if (g_fgOut[j].interp[g].img) ro[nr++] = IB(g_fgOut[j].interp[g].img, COLOR, wr, 0, GEN, GEN, g_qf, EXT);
+        PB(cmd, ALL, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, nr, ro);
+    }
     vk.vkEndCommandBuffer(cmd);
 
     const uint64_t seq = ++g_fgSeq;

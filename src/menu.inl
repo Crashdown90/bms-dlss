@@ -56,6 +56,9 @@ static struct MenuCfg {
     bool fpsCounter = false;  // [menu] FpsCounter: ukazatel FPS vpravo nahore (skutecne / zobrazene)
     bool overlayVersions = false;  // [menu] OverlayVersions: pod nim radek s bezicim upscalerem a FG (verze, nasobek)
     bool diag = false;        // [menu] DiagOverlay (v103g): diagnostika plynulosti vpravo nahore (hra, monitor, preskoceno, FG, graf)
+    // [latency] SampleSync (v103k44m2): present.cpp ho cte jen pri startu (g_ssOn / g_ssReg), menu jen meni hodnotu v ini.
+    // sampleSyncStart = hodnota pri startu (proti ni poznamka "plati po restartu"), sampleSync = volba z menu.
+    int sampleSync = 0, sampleSyncStart = 0;
     int testOpenSec = 0;      // [menu] TestOpenSec: tolik sekund po prvnim Present otevrit menu bez klaves
     bool testShot = false;    // [menu] TestShot: po otevreni ulozit backbuffer do bms_dlss_menu_shot_N.bmp
     std::wstring testKeys;    // [menu] TestKeys: up,down,left,right,enter,esc,tab,del,menu,shot,w<ms>
@@ -146,6 +149,7 @@ static void MenuLoadConfig() {
     c.fpsCounter = wcstol(IniStr(L"menu", L"FpsCounter", L"0").c_str(), nullptr, 0) != 0;
     c.overlayVersions = wcstol(IniStr(L"menu", L"OverlayVersions", L"0").c_str(), nullptr, 0) != 0;
     c.diag = wcstol(IniStr(L"menu", L"DiagOverlay", L"0").c_str(), nullptr, 0) != 0;
+    c.sampleSync = c.sampleSyncStart = (int)wcstol(IniStr(L"latency", L"SampleSync", L"0").c_str(), nullptr, 0);
     g_keyBeep = wcstol(IniStr(L"menu", L"Beep", L"1").c_str(), nullptr, 0) != 0;
     c.testOpenSec = std::max(0, (int)wcstol(IniStr(L"menu", L"TestOpenSec", L"0").c_str(), nullptr, 0));
     c.testShot = wcstol(IniStr(L"menu", L"TestShot", L"0").c_str(), nullptr, 0) != 0;
@@ -1123,7 +1127,7 @@ enum ItemKind : uint8_t {
     IK_ACTION,  // Enter neco provede (zachyt snimku)
     IK_INFO     // jen ke cteni (info)
 };
-enum : uint8_t { MIF_HEAVY = 1 };  // zmena = nova DLSS feature v helperu: sipky s odkladem kMenuHeavyMs, Enter hned
+enum : uint8_t { MIF_HEAVY = 1, MIF_NUM = 2 };  // MIF_NUM: ciselna polozka (FPS, %): Enter = vychozi hodnota  // zmena = nova DLSS feature v helperu: sipky s odkladem kMenuHeavyMs, Enter hned
 enum : uint8_t {
     CHF_SOON = 1,   // volba zatim neni k dispozici (pri listovani se preskakuje)
     CHF_NOSAVE = 2  // volba plati jen do restartu, do ini se neuklada (DLSS vypnuto, konstantni hloubka)
@@ -1225,6 +1229,7 @@ struct MenuItem {
     MenuItem Key(const char* k) const { MenuItem r = *this; r.legacyKey = k; return r; }
     MenuItem Osd(int o) const { MenuItem r = *this; r.osd = o; return r; }
     MenuItem Heavy() const { MenuItem r = *this; r.flags |= MIF_HEAVY; return r; }
+    MenuItem Num() const { MenuItem r = *this; r.flags |= MIF_NUM; return r; }
     MenuItem Vis(bool (*f)()) const { MenuItem r = *this; r.visible = f; return r; }
     MenuItem App(bool (*f)(StrId*)) const { MenuItem r = *this; r.applies = f; return r; }
     MenuItem Note(StrId (*f)()) const { MenuItem r = *this; r.note = f; return r; }
@@ -1275,7 +1280,7 @@ static bool DlssRunning() { return Interop_GetMode() == BMSD_MODE_DLAA && Intero
 // (karty bez NGX: "jen NVIDIA RTX" v napovede, UpscalerNote); XeSS se pripravuje.
 static int ChUpscaler(Choice* o, int max) {
     static const int ids[] = {UPS_AUTO, UPS_DLSS, UPS_FSR, UPS_XESS, UPS_OFF};
-    static const StrId lb[] = {S_UPS_AUTO, S_UPS_DLSS, S_UPS_FSR, S_UPS_XESS, S_OFF};
+    static const StrId lb[] = {S_UPS_AUTO_REC, S_UPS_DLSS, S_UPS_FSR, S_UPS_XESS, S_OFF};
     static const char* const ini[] = {"auto", "dlss", "fsr", "xess", "off"};
     int n = 0;
     for (int i = 0; i < 5 && n < max; ++i) {
@@ -1381,7 +1386,7 @@ static void EcoInfo(wchar_t* out, int n) {
 
 // --- Frame Generation (ini [fg] Mode=0|dlssg|fsr2x|fsradaptive|dlssgadaptive, TargetFps). Stav a prepinani: src\present.cpp
 // (Present_Fg*). DLSS-G 2x a FSR 2x generuje hlavni helper; zapnuti i vypnuti plati hned (presenter v helperu se
-// zapne / zastavi za behu, [fg] LiveSwitch). FSR adaptivni zatim "pripravuje se". Jen kdyz zarizeni hry nejde
+// zapne / zastavi za behu, [fg] LiveSwitch). Jen kdyz zarizeni hry nejde
 // presmerovat (VSync ve hre, cela obrazovka v jinem rozliseni, LiveSwitch=0) nebo presenter spadl do zalohy, plati
 // zapnuti az po restartu hry (poznamka).
 enum FgMode { FG_OFF, FG_DLSSG, FG_FSR2X, FG_FSR_ADAPTIVE, FG_DLSSG_ADAPTIVE, FG_COUNT };
@@ -1510,8 +1515,10 @@ static int ChFgTarget(Choice* o, int max) {
     PresentFgInfo fi;
     Present_FgInfo(&fi);
     wchar_t autoTxt[24];
-    if (Present_FgGetTargetFps() == 0 && fi.targetFps) swprintf(autoTxt, 24, L"%ls (%u)", Tr(S_AUTO), fi.targetFps);
-    else swprintf(autoTxt, 24, L"%ls", Tr(S_AUTO));
+    // "auto 158 (doporučeno)": auto z monitoru je doporucena hodnota (vejde se do Choice::txt[24])
+    if (Present_FgGetTargetFps() == 0 && fi.targetFps)
+        swprintf(autoTxt, 24, L"%ls %u (%ls)", Tr(S_AUTO), fi.targetFps, Tr(S_REC));
+    else swprintf(autoTxt, 24, L"%ls (%ls)", Tr(S_AUTO), Tr(S_REC));
     return MenuNumChoices(o, max, Present_FgGetTargetFps(), 20, kFgTargetMax, fi.targetFps ? (int)fi.targetFps : 158, S_NONE,
                           autoTxt);
 }
@@ -1533,8 +1540,8 @@ static int ChFgFill(Choice* o, int max) {
     Present_FgInfo(&fi);
     wchar_t autoTxt[24];
     if (Present_FgGetFillBelow() == 0 && fi.adaptFill > 1.0f)
-        swprintf(autoTxt, 24, L"%ls (%ld)", Tr(S_AUTO), lroundf(fi.adaptFill));
-    else swprintf(autoTxt, 24, L"%ls", Tr(S_AUTO));
+        swprintf(autoTxt, 24, L"%ls %ld (%ls)", Tr(S_AUTO), lroundf(fi.adaptFill), Tr(S_REC));
+    else swprintf(autoTxt, 24, L"%ls (%ls)", Tr(S_AUTO), Tr(S_REC));
     return MenuNumChoices(o, max, Present_FgGetFillBelow(), 20, 1000, fi.adaptFill > 1.0f ? (int)lroundf(fi.adaptFill) : 140,
                           S_NONE, autoTxt);
 }
@@ -1545,10 +1552,11 @@ static void SetFgFill(int id, Src src) {
 static StrId FgAdaptNote() {
     PresentFgInfo fi;
     Present_FgInfo(&fi);
-    return (fi.requested == BMSD_FG_FSRADAPT || fi.requested == BMSD_FG_DLSSGADAPT) && fi.state == BMSD_FGS_ACTIVE &&
-                   !fi.adaptEngaged && Present_FgGetPref() == PREF_ALWAYS  // jinak duvod v radku "Rozhodnuti"
-               ? S_NOTE_FG_ADAPT_IDLE
-               : S_NONE;
+    if (!((fi.requested == BMSD_FG_FSRADAPT || fi.requested == BMSD_FG_DLSSGADAPT) && fi.state == BMSD_FGS_ACTIVE &&
+          !fi.adaptEngaged))
+        return S_NONE;
+    // Vzdy: hra stiha cil; jinak rozhodla preference - duvod v radku "Rozhodnuti" na strance Pokrocile
+    return Present_FgGetPref() == PREF_ALWAYS ? S_NOTE_FG_ADAPT_IDLE : S_NOTE_FG_ADAPT_REAL;
 }
 // Radek "Stav": co helper prave dela (skutecne -> zobrazene FPS a cas generatoru), nebo proc negeneruje
 static void FgStateInfo(wchar_t* out, int n) {
@@ -1664,12 +1672,37 @@ static void FgPrefInfo(wchar_t* out, int n) {
 
 // --- Vykon
 static int ChLatency(Choice* out, int max) {
+    // vychozi a doporucene je zapnuto (adaptivni, [latency] Mode=1)
     const Choice k[] = {ChS(LAT_ADAPTIVE, S_LAT_ADAPTIVE, "1"), ChS(LAT_MEASURE, S_LAT_MEASURE, "2"),
                         ChS(LAT_OFF, S_OFF, "0")};
     return MenuCopyChoices(k, 3, out, max);
 }
 static int GetLatency() { return g_lat.mode; }
 static void SetLatency(int id, Src src) { LatSetMode(id, src); }
+// [latency] SampleSync: 0 vyp (vychozi), 1 zap. Hodnota 2 (pokus, kmita) a jine z ini se nenabizeji, jen zobrazi, aby je
+// menu neprepsalo, dokud je uzivatel sam nezmeni. Za behu se nic nemeni (present.cpp cte klic jen pri startu).
+static int ChSampleSync(Choice* o, int max) {
+    int n = 0;
+    if (n < max) o[n++] = ChS(0, S_OFF, "0");
+    if (n < max) o[n++] = ChS(1, S_ON, "1");
+    const int cur = g_menuCfg.sampleSync;
+    if (cur != 0 && cur != 1 && n < max) {
+        wchar_t t[24];
+        char ini[16];
+        swprintf(t, 24, L"%d (%ls)", cur, Tr(S_SS_EXP));
+        snprintf(ini, sizeof ini, "%d", cur);
+        o[n++] = ChT(cur, t, ini);
+    }
+    return n;
+}
+static void SetSampleSync(int id, Src src) {
+    g_menuCfg.sampleSync = id;
+    Log("menu: synchronizace vstupu s FG ([latency] SampleSync) %d%s - plati po restartu hry (pri startu %d)", id,
+        SrcTag(src), g_menuCfg.sampleSyncStart);
+}
+static StrId SampleSyncNote() {
+    return g_menuCfg.sampleSync != g_menuCfg.sampleSyncStart ? S_NOTE_RESTART_ANY : S_NONE;
+}
 
 // --- Pokrocile: DLSS
 static int ChInput(Choice* o, int max) {
@@ -1750,6 +1783,10 @@ static void SetModEnabled(int id, Src src) { SetBridgeMode(id ? BMSD_MODE_DLAA :
 static bool VisNever() { return false; }
 
 // Polozky. Poradi = poradi v menu. Napoveda v menu_text.inl.
+// v103k44m2 (uzivatel 2026-11-26: jednoduche menu): na strance Bezne jen to, co bezny hrac potrebuje; ladeni, diagnostika
+// a volby, ktere skoro nikdo nemeni, jsou na strance Pokrocile (ini klice ani vychozi hodnoty se nemeni). Pozor:
+// "Vse na vychozi" (MenuResetAdvanced) vraci vsechny polozky stranky Pokrocile.
+// Bezne -> Obraz. kItemsImage[1] = Upscaler (MenuValueText), poradi prvnich dvou nemenit.
 static const MenuItem kItemsImage[] = {
     MI(IK_TOGGLE, S_IT_ENABLED, S_HELP_ENABLED, GetModEnabled, SetModEnabled).Def(1),
     MI(IK_CHOICE, S_IT_UPSCALER, S_HELP_UPSCALER, GetUpscaler, SetUpscaler, ChUpscaler)
@@ -1757,53 +1794,76 @@ static const MenuItem kItemsImage[] = {
     MI(IK_CHOICE, S_IT_OUTSCALE, S_HELP_OUTSCALE, GetOutScale, SetOutScaleId, ChOutScale)
         .Ini("upscale", "OutputScale", "1.0").Def(100).Heavy().Vis(VisDlss).App(AppNotEco).Key("Alt+F3")
         .Osd(OSD_OUTSCALE),  // supersampling jen s DLSS (FSR bezi vzdy 1.0, SyncOutScale)
-    MI(IK_CHOICE, S_IT_PRESET, S_HELP_PRESET, []() { return (int)g_preset; },
-       [](int id, Src s) { SetPreset((unsigned)id, s); }, ChPreset)
-        .Ini("dlaa", "Preset", "0").Def(0).Heavy().Vis(VisDlss).Key("Alt+F9").Osd(OSD_PRESET),
     MI(IK_CHOICE, S_IT_SHARP, S_HELP_SHARP, []() { return (int)lroundf(g_sharpness * 10.0f); },
        [](int id, Src s) { SetSharpness((float)id / 10.0f, s); }, ChSharp)
         .Ini("dlaa", "Sharpness", "0.0").Def(0).Key("Alt+Home").Osd(OSD_SHARP),
+};
+static void MenuResetAdvanced();
+// Pokrocile -> Obraz (prvni sekce stranky: tlacitko "Vse na vychozi" nahore)
+static const MenuItem kItemsImageAdv[] = {
+    MI(IK_ACTION, S_IT_RESETADV, S_HELP_RESETADV).Act(MenuResetAdvanced),
+    MI(IK_CHOICE, S_IT_PRESET, S_HELP_PRESET, []() { return (int)g_preset; },
+       [](int id, Src s) { SetPreset((unsigned)id, s); }, ChPreset)
+        .Ini("dlaa", "Preset", "0").Def(0).Heavy().Vis(VisDlss).Key("Alt+F9").Osd(OSD_PRESET),
     MI(IK_CHOICE, S_IT_MIPBIAS, S_HELP_MIPBIAS, GetMipBias,
        [](int id, Src s) { SetMipBias(id > 0 ? -(float)id / 100.0f : 0.0f, s); }, ChMipBias)
         .Ini("dlaa", "MipBias", "-0.5").Def(50).Vis([]() { return !g_pathB; }).Key("Alt+Del").Osd(OSD_MIPBIAS),
-    MI(IK_CHOICE, S_IT_MIPBIAS_B, S_HELP_MIPBIAS_B, []() { return g_mipBIdx; }, SetMipBiasB, ChMipBiasB)
-        .Def(0).Vis([]() { return g_pathB; }).Key("Alt+Del").Osd(OSD_MIPBIAS_B),
     MI(IK_TOGGLE, S_IT_OBJMV, S_HELP_OBJMV, GetObjMv, SetObjMv)
         .Ini("mv", "ObjectMV", "1").Def(1).Key("Alt+Backspace").Osd(OSD_OBJMV),
 };
+// Pokrocile -> Usporny rezim (cast B, F4)
 static const MenuItem kItemsEco[] = {
     MI(IK_INFO, S_IT_ECO, S_HELP_ECO).Info(EcoInfo),
     MI(IK_TOGGLE, S_IT_LIGHTSB, S_HELP_LIGHTSB, []() { return g_cfg.lightsB ? 1 : 0; },
        [](int id, Src s) { SetLightsB(id != 0, s); })
         .Ini("upscale", "LightsB", "1").Def(1)
         .Note([]() { return g_cfg.lightsB && !o_CreatePS ? S_NOTE_RESTART : S_NONE; }),
+    MI(IK_CHOICE, S_IT_MIPBIAS_B, S_HELP_MIPBIAS_B, []() { return g_mipBIdx; }, SetMipBiasB, ChMipBiasB)
+        .Def(0).Vis([]() { return g_pathB; }).Key("Alt+Del").Osd(OSD_MIPBIAS_B),
 };
+// Bezne -> Frame Generation
 static const MenuItem kItemsFg[] = {
     MI(IK_CHOICE, S_IT_FG_MODE, S_HELP_FG, GetFgMode, SetFgMode, ChFgMode)
         .Ini("fg", "Mode", "0").Def(FG_OFF).Heavy().Osd(OSD_FG).Note(FgModeNote),
     MI(IK_CHOICE, S_IT_FG_MULT, S_HELP_FG_MULT, Present_FgGetMult, SetFgMult, ChFgMult)
         .Ini("fg", "Multiplier", "2").Def(2).Note(FgMultNote).Vis([]() { return !FgAdaptSel(); }),
     MI(IK_CHOICE, S_IT_FG_TARGET, S_HELP_FG_TARGET, Present_FgGetTargetFps, SetFgTarget, ChFgTarget)
-        .Ini("fg", "TargetFps", "0").Def(0).Vis([]() { return !FgAdaptSel(); }),
-    // adaptivni FSR: stejny klic TargetFps jako "Strop FPS", jen jiny popis
+        .Ini("fg", "TargetFps", "0").Def(0).Num().Vis([]() { return !FgAdaptSel(); }),
+    // adaptivni rezimy: stejny klic TargetFps jako strop, jen jiny popis
     MI(IK_CHOICE, S_IT_FG_TARGET_AD, S_HELP_FG_TARGET_AD, Present_FgGetTargetFps, SetFgTarget, ChFgTarget)
-        .Ini("fg", "TargetFps", "0").Def(0).Vis(FgAdaptSel),
-    MI(IK_CHOICE, S_IT_FG_REALCAP, S_HELP_FG_REALCAP, Present_FgGetRealCap, SetFgRealCap, ChFgRealCap)
-        .Ini("fg", "RealCap", "0").Def(0).Vis(FgAdaptSel),
-    MI(IK_CHOICE, S_IT_FG_PREF, S_HELP_FG_PREF, Present_FgGetPref, SetFgPref, ChFgPref)
-        .Ini("fg", "Preference", "balanced").Def(PREF_BAL).Vis(FgAdaptSel),
-    MI(IK_CHOICE, S_IT_FG_PREFFPS, S_HELP_FG_PREFFPS, Present_FgGetPrefPct, SetFgPrefFps, ChFgPrefFps)
-        .Ini("fg", "PreferencePct", "75").Def(75).Vis(VisFgPrefCustom),
-    MI(IK_CHOICE, S_IT_FG_FILL, S_HELP_FG_FILL, Present_FgGetFillBelow, SetFgFill, ChFgFill)
-        .Ini("fg", "FillBelow", "0").Def(0).Vis(VisFgFill),
+        .Ini("fg", "TargetFps", "0").Def(0).Num().Vis(FgAdaptSel),
+    MI(IK_INFO, S_IT_FG_STATE, S_HELP_FG_STATE).Info(FgStateInfo).NoteTxt(FgStateNote).Note(FgAdaptNote),
+};
+// Pokrocile -> Frame Generation
+static const MenuItem kItemsFgMisc[] = {
     MI(IK_TOGGLE, S_IT_FG_MENUPAUSE, S_HELP_FG_MENUPAUSE, []() { return Present_FgGetPauseInMenu() ? 1 : 0; },
        [](int id, Src s) {
            Present_FgSetPauseInMenu(id != 0);
            Log("frame generation: pozastavit v menu %s%s", id ? "zapnuto" : "vypnuto", SrcTag(s));
        })
         .Ini("fg", "PauseInMenu", "0").Def(0),
-    MI(IK_INFO, S_IT_FG_STATE, S_HELP_FG_STATE).Info(FgStateInfo).NoteTxt(FgStateNote).Note(FgAdaptNote),
-    MI(IK_INFO, S_IT_FG_PREFSTATE, S_HELP_FG_PREFSTATE).Info(FgPrefInfo).Vis(FgAdaptSel),
+};
+// Pokrocile -> Adaptivni Frame Generation (jen s adaptivnim rezimem). Kdy generovat: vychozi Auto = vyvazene (75 % cile)
+static const MenuItem kItemsFgAdv[] = {
+    MI(IK_CHOICE, S_IT_FG_PREF, S_HELP_FG_PREF, Present_FgGetPref, SetFgPref, ChFgPref)
+        .Ini("fg", "Preference", "balanced").Def(PREF_BAL),
+    MI(IK_CHOICE, S_IT_FG_PREFFPS, S_HELP_FG_PREFFPS, Present_FgGetPrefPct, SetFgPrefFps, ChFgPrefFps)
+        .Ini("fg", "PreferencePct", "75").Def(75).Num().Vis(VisFgPrefCustom),
+    MI(IK_CHOICE, S_IT_FG_FILL, S_HELP_FG_FILL, Present_FgGetFillBelow, SetFgFill, ChFgFill)
+        .Ini("fg", "FillBelow", "0").Def(0).Num().Vis(VisFgFill),
+    MI(IK_CHOICE, S_IT_FG_REALCAP, S_HELP_FG_REALCAP, Present_FgGetRealCap, SetFgRealCap, ChFgRealCap)
+        .Ini("fg", "RealCap", "0").Def(0).Num(),
+    MI(IK_INFO, S_IT_FG_PREFSTATE, S_HELP_FG_PREFSTATE).Info(FgPrefInfo),
+};
+// Pokrocile -> Odezva: snizeni latence ([latency] Mode, vychozi a doporucene zapnuto) a SampleSync (jen pri startu)
+static const MenuItem kItemsLatency[] = {
+    MI(IK_CHOICE, S_IT_LATENCY, S_HELP_LATENCY, GetLatency, SetLatency, ChLatency)
+        .Ini("latency", "Mode", "1").Def(LAT_ADAPTIVE).Key("Alt+F12").Osd(OSD_LATENCY),
+    MI(IK_CHOICE, S_IT_SAMPLESYNC, S_HELP_SAMPLESYNC, []() { return g_menuCfg.sampleSync; }, SetSampleSync,
+       ChSampleSync)
+        .Ini("latency", "SampleSync", "0").Def(0).Note(SampleSyncNote)
+        // test okem 2026-11-26: s FSR cuka -> v menu jen pro toho, kdo ho ma zapnuty z ini (aby ho slo vypnout)
+        .Vis([]() { return g_menuCfg.sampleSyncStart != 0; }),
 };
 static void MenuSetFpsCounter(int id, Src s) {
     g_menuCfg.fpsCounter = id != 0;
@@ -1852,11 +1912,14 @@ static void MenuReportAction() {
     if (HANDLE t = CreateThread(nullptr, 0, MenuReportThread, nullptr, 0, nullptr)) CloseHandle(t);
 }
 
+// Bezne -> Vykon (hlaseni chyby zustava tady: README ho odkazuje v oddilu Vykon / Performance)
 static const MenuItem kItemsPerf[] = {
-    MI(IK_CHOICE, S_IT_LATENCY, S_HELP_LATENCY, GetLatency, SetLatency, ChLatency)
-        .Ini("latency", "Mode", "1").Def(LAT_ADAPTIVE).Key("Alt+F12").Osd(OSD_LATENCY),
     MI(IK_TOGGLE, S_IT_FPSCOUNTER, S_HELP_FPSCOUNTER, []() { return g_menuCfg.fpsCounter ? 1 : 0; }, MenuSetFpsCounter)
         .Ini("menu", "FpsCounter", "0").Def(0),
+    MI(IK_ACTION, S_IT_REPORT, S_HELP_REPORT).Act(MenuReportAction),
+};
+// Pokrocile -> Diagnostika
+static const MenuItem kItemsDiag[] = {
     MI(IK_TOGGLE, S_IT_OVERLAYVER, S_HELP_OVERLAYVER, []() { return g_menuCfg.overlayVersions ? 1 : 0; },
        MenuSetOverlayVersions)
         .Ini("menu", "OverlayVersions", "0").Def(0),
@@ -1868,14 +1931,12 @@ static const MenuItem kItemsPerf[] = {
     MI(IK_INFO, S_IT_DG_FG, S_HELP_DG).Info([](wchar_t* o, int n) { swprintf(o, n, L"%ls", Tr(S_DG_FG_TXT)); }).Vis(VisDiag),
     MI(IK_INFO, S_IT_DG_OUT, S_HELP_DG).Info([](wchar_t* o, int n) { swprintf(o, n, L"%ls", Tr(S_DG_OUT_TXT)); }).Vis(VisDiag),
     MI(IK_INFO, S_IT_DG_GRAPH, S_HELP_DG).Info([](wchar_t* o, int n) { swprintf(o, n, L"%ls", Tr(S_DG_GRAPH_TXT)); }).Vis(VisDiag),
-    MI(IK_ACTION, S_IT_REPORT, S_HELP_REPORT).Act(MenuReportAction),
 };
-static void MenuResetAdvanced();
+// Pokrocile -> Upscaler - technicke.
 // Vstup DLSS a filtr zmenseni (uzivatel 2026-11-19): pevne 1 = linearni HDR a Catmull-Rom, v menu nejsou (VisNever).
-// Polozky zustavaji skryte: "Vychozi (doporucene)" (MenuResetAdvanced, i skryte polozky stranky) je vraci na 1 a ulozi,
+// Polozky zustavaji skryte: "Vse na vychozi" (MenuResetAdvanced, i skryte polozky stranky) je vraci na 1 a ulozi,
 // OSD ladicich klaves (DebugKeys=1: Alt+Ins, Alt+F1) z nich bere nazev a hodnotu. Klic v ini zustava pro pokrocile.
 static const MenuItem kItemsDlss[] = {
-    MI(IK_ACTION, S_IT_RESETADV, S_HELP_RESETADV).Act(MenuResetAdvanced),
     MI(IK_CHOICE, S_IT_INPUT, S_HELP_INPUT, []() { return (int)EffInputMode(); },
        [](int id, Src s) { SetInputMode((unsigned)id, s); }, ChInput)
         .Ini("dlaa", "InputMode", "1").Def(BMSD_INPUT_HDR).Heavy().Vis(VisNever).Key("Alt+Ins").Osd(OSD_INPUT),
@@ -1957,17 +2018,23 @@ static const MenuItem kItemsMenu[] = {
 #define MENU_N(a) (int)(sizeof a / sizeof a[0])
 static const MenuSection kMenuSections[] = {
     {S_SEC_IMAGE, kItemsImage, MENU_N(kItemsImage), nullptr, PAGE_COMMON},
-    {S_SEC_ECO, kItemsEco, MENU_N(kItemsEco), nullptr, PAGE_COMMON},
     {S_SEC_FG, kItemsFg, MENU_N(kItemsFg), nullptr, PAGE_COMMON},
     {S_SEC_PERF, kItemsPerf, MENU_N(kItemsPerf), nullptr, PAGE_COMMON},
+    {S_SEC_IMAGE, kItemsImageAdv, MENU_N(kItemsImageAdv), nullptr, PAGE_ADVANCED},
+    {S_SEC_FG, kItemsFgMisc, MENU_N(kItemsFgMisc), nullptr, PAGE_ADVANCED},
+    {S_SEC_FG_ADAPT, kItemsFgAdv, MENU_N(kItemsFgAdv), FgAdaptSel, PAGE_ADVANCED},
+    {S_SEC_LATENCY, kItemsLatency, MENU_N(kItemsLatency), nullptr, PAGE_ADVANCED},
+    {S_SEC_ECO, kItemsEco, MENU_N(kItemsEco), nullptr, PAGE_ADVANCED},
     {S_SEC_DLSS, kItemsDlss, MENU_N(kItemsDlss), nullptr, PAGE_ADVANCED},
+    {S_SEC_DIAG, kItemsDiag, MENU_N(kItemsDiag), nullptr, PAGE_ADVANCED},
     {S_SEC_DEBUG, kItemsDebug, MENU_N(kItemsDebug), []() { return g_cfg.debugKeys; }, PAGE_ADVANCED},  // jen [keys] DebugKeys=1
     {S_SEC_MENU, kItemsMenu, MENU_N(kItemsMenu), nullptr, PAGE_ADVANCED},
     {S_SEC_KEYS, kItemsKeys, MENU_N(kItemsKeys), nullptr, PAGE_ADVANCED},
 };
 static const int kMenuMaxItems = 64;  // pocet vsech polozek nejvys (MenuItemIndex)
-static_assert(MENU_N(kItemsImage) + MENU_N(kItemsEco) + MENU_N(kItemsFg) + MENU_N(kItemsPerf) + MENU_N(kItemsDlss) +
-                      MENU_N(kItemsDebug) + MENU_N(kItemsMenu) + MENU_N(kItemsKeys) <=
+static_assert(MENU_N(kItemsImage) + MENU_N(kItemsFg) + MENU_N(kItemsPerf) + MENU_N(kItemsImageAdv) + MENU_N(kItemsFgMisc) +
+                      MENU_N(kItemsFgAdv) + MENU_N(kItemsLatency) + MENU_N(kItemsEco) + MENU_N(kItemsDlss) +
+                      MENU_N(kItemsDiag) + MENU_N(kItemsDebug) + MENU_N(kItemsMenu) + MENU_N(kItemsKeys) <=
                   kMenuMaxItems,
               "kMenuMaxItems");
 
@@ -2476,6 +2543,8 @@ static void MenuKey(UINT vk, bool repeat) {
                 MenuCommitPending();  // Enter = odlozenou zmenu hned
             } else if (it && it->kind == IK_ACTION) {
                 if (it->action && MenuApplies(*it, &why)) it->action();
+            } else if (it && (it->flags & MIF_NUM)) {
+                MenuDefault(it);  // ciselna polozka: Enter = vychozi (jinak sipkami zpet pres stovky hodnot)
             } else {
                 MenuStep(it, +1, true);
             }
@@ -2514,10 +2583,14 @@ static void OsdNotify(int what) {
                       what == OSD_FG_SUBST || what == OSD_FAIL_BRIDGE || what == OSD_SAFESTART || what == OSD_DXVK || what == OSD_REPORT_FAIL;
     if (what == OSD_REPORT && !g_menuCfg.enable) return;
     // "vyzaduje restart" vysvetluje, proc Alt+F9 nic neudelal: ukazat i s [menu] Osd=0, ale jen 2 s
-    if (!g_menuCfg.osd && !warn && what != OSD_FG_RESTART && what != OSD_HINT && what != OSD_REPORT) return;
+    if (!g_menuCfg.osd && !warn && what != OSD_BLIND && what != OSD_FG_RESTART && what != OSD_HINT && what != OSD_REPORT) return;
     g_osd.what = what;
     g_osd.until = GetTickCount64() + (warn || what == OSD_HINT || what == OSD_REPORT ? 6000 : 2000);
     if (warn || what == OSD_HINT || what == OSD_REPORT || what == OSD_RENDER) Log("menu: OSD %d zobrazeno", what);
+}
+
+static void OsdBlindOff() {
+    if (g_osd.what == OSD_BLIND && g_osd.until) g_osd.until = 0;
 }
 
 // Klavesa menu jako text ("Alt+N"), stejne jako v zahlavi menu
@@ -2559,7 +2632,7 @@ static const MenuItem* MenuItemByOsd(int what) {
 // Zkratky pro testovani (uzivatel 2026-11-19; [keys] TestKeys / Pokrocile -> Zkratky pro testovani). Jen vlakno
 // Present (OnFrameEnd), modKey = modifikator klaves modu drzen a hra v popredi. Zmeny jsou Src::KEY: OSD 2 s, do ini se
 // neukladaji (plati do restartu, uklada jen menu). Hacek tytez stisky polyka (MkDecide, TestKeyOwns).
-//   Alt+F9: Frame Generation vyp -> DLSS-G -> DLSS-G adaptivni -> FSR -> FSR adaptivni -> vyp (poradi jako v menu),
+//   Alt+F9: Frame Generation vyp -> DLSS-G -> DLSS-G adaptivni -> FSR -> FSR adaptivni -> vyp (v menu je poradi jine),
 //           nedostupne rezimy se preskakuji (za behu, i kdyz hra
 //           startovala bez FG). Jen kdyz za behu nejde (zarizeni nepresmerovano, zaloha): nic se nemeni, OSD
 //           "vyzaduje restart".
@@ -2949,7 +3022,7 @@ struct MenuMetrics {
         titleH = (int)lroundf((float)p * 2.1f);
         tabH = (int)lroundf((float)p * 1.8f);
         footH = (int)lroundf((float)p * 1.8f);
-        helpLines = 2;
+        helpLines = 3;  // v103k44m2: napoveda rika co, hodnoty, vychozi a dopad (+ poznamka) - 2 radky nestacily
     }
     int Head(int nStatus) const { return pad * 3 / 4 + titleH + tabH + px / 4 + nStatus * lineH + px / 2 + px / 2; }
     int Foot() const { return px / 2 + px / 2 + helpLines * lineH + px / 2 + footH + pad * 3 / 4; }
@@ -3231,8 +3304,12 @@ static void MenuBuild(OvList& L, UINT bbW, UINT bbH, int px) {
                 help += std::wstring(L" ") + MenuW(nt) + L".";
                 col = C.warn;
             }
+            // (v sekci Ladeni to rika jeji nadpis)
+            const MenuSection* selSec = nullptr;
+            for (const MenuLine& l : M.lines)
+                if (l.item == selItem) selSec = l.sec;
             if (!selItem->iniSec && selItem->kind != IK_INFO && selItem->kind != IK_ACTION &&
-                M.page != PAGE_ADVANCED)  // (na strance Pokrocile to rika nadpis sekce Ladeni)
+                !(selSec && selSec->title == S_SEC_DEBUG))
                 help += std::wstring(L" ") + Tr(S_NOTE_NOSAVE);
             // (ladici Alt klavesy plati jen s [keys] DebugKeys=1; Alt+F8 vzdy)
             if (selItem->legacyKey && (g_cfg.debugKeys || !strcmp(selItem->legacyKey, "Alt+F8")))
@@ -3252,8 +3329,12 @@ static void MenuBuild(OvList& L, UINT bbW, UINT bbH, int px) {
             StrId label;
         };
         std::vector<Hint> h;
+        const MenuItem* hs = MenuSelected();
+        const bool numSel = hs && (hs->flags & MIF_NUM);  // ciselna polozka: Enter = vychozi
         if (noHook)
-            h = {{L"I K", S_HINT_SELECT}, {L"J L", S_HINT_VALUE}, {L"O", S_HINT_APPLY}};
+            h = {{L"I K", S_HINT_SELECT}, {L"J L", S_HINT_VALUE}, {L"O", numSel ? S_HINT_DEFAULT : S_HINT_APPLY}};
+        else if (numSel)
+            h = {{L"↑↓", S_HINT_SELECT}, {L"←→", S_HINT_VALUE}, {L"Enter", S_HINT_DEFAULT}, {L"Esc", S_HINT_CLOSE}};
         else
             h = {{L"↑↓", S_HINT_SELECT},
                  {L"←→", S_HINT_VALUE},
@@ -3295,6 +3376,8 @@ static void OsdBuild(OvList& L, UINT w, UINT h, int px, float alpha) {
     } else if (g_osd.what == OSD_HINT) {
         text = g_hintStatus.empty() ? std::wstring(Tr(S_OSD_HINT)) + MenuKeyLabel()
                                     : L"bms-dlss: " + g_hintStatus + L" · " + MenuKeyLabel();
+    } else if (g_osd.what == OSD_BLIND) {
+        text = Present_BlindText();
     } else if (g_osd.what == OSD_RENDER) {
         text = g_osdRender;
     } else if (g_osd.what == OSD_REPORT || g_osd.what == OSD_REPORT_FAIL) {

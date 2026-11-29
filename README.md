@@ -1,4 +1,4 @@
-# bms-dlss 1.1.0 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.2.0 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -13,16 +13,21 @@ wires and grates, and smooth high frame rates. Made by **Crashdown**. Česky ní
   - **FSR** (any card with Vulkan, incl. RTX 20/30, AMD, Intel): 2× (AMD FSR FG) and **3×–6×** (the mod's own
     generator based on FSR 3.1.4). FSR frame generation has not been tested on AMD / Intel GPUs yet – reports welcome.
   - **FSR adaptive** and **DLSS-G adaptive** (DLSS-G adaptive: RTX 50): generate only as many frames as are missing to
-    reach the target.
+    reach the target (at most 4×).
   - **Any output target:** a `TargetFps` number is kept exactly, also above the monitor refresh rate. If it cannot be
-    reached (at most 6×), a whole multiple of the real frame rate is shown.
-  - **When to generate** (`Preference`: balanced, responsiveness, smooth, custom, always): the adaptive modes stop
-    generating when the game alone is close enough to the target.
-  - **Auto multiplier:** picks the lowest multiplier that reaches the output frame rate – real frames have priority.
+    reached (fixed multiplier up to 6×, adaptive up to 4×), a whole multiple of the real frame rate is shown.
+  - **When to generate** (`Preference`: balanced = "Auto (recommended)" in the menu, responsiveness, smooth, custom,
+    always): the adaptive modes stop generating when the game alone is close enough to the target.
+  - **Auto multiplier:** picks the lowest multiplier (2×–4×) that reaches the output frame rate – real frames have
+    priority.
   - Output FPS cap (default: monitor refresh rate minus a small margin, works with G-SYNC / FreeSync).
+  - Even frame pacing: real and generated frames reach the screen at regular intervals.
+  - **Lower game resolution than the monitor** (e.g. 1920×1080 on 2560×1440): with frame generation the mod switches
+    the monitor to the game resolution while you play (temporarily, nothing is saved), so every frame is shown.
 - Motion vectors for moving objects and for the weapon in hand (fewer ghosting trails).
-- Latency reduction similar to NVIDIA Reflex when the GPU is the bottleneck.
-- In-game menu (**Alt+N**), Czech and English, settings are saved to `bms_dlss.ini`.
+- Latency reduction similar to NVIDIA Reflex when the GPU is the bottleneck (on by default, recommended).
+- In-game menu (**Alt+N**), Czech and English: the basics on the Common page, the rest on the Advanced page; Enter sets
+  a number item to its default. Settings are saved to `bms_dlss.ini`.
 - **F4** toggles an experimental power saving mode (lower render resolution, reconstructed by DLSS) – see below.
 
 ## Requirements
@@ -72,8 +77,12 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
   fewer real frames and higher latency – Auto keeps real frames as high as possible.
 - **In-game V-Sync: off** – use the mod's FPS cap with G-SYNC / FreeSync. With V-Sync on (or exclusive fullscreen at a
   resolution other than the desktop) frame generation can only be started with a game restart.
+- **Game resolution lower than the monitor:** start the game with frame generation on. The mod then switches the
+  monitor to the game resolution at the desktop refresh rate and back on Alt+Tab and on exit (`[present]
+  FgModeSwitch=1`, default; `0` = off, the game then stays a small window and many frames are skipped).
+- **Latency reduction:** keep it on (`[latency] Mode=1`, default).
 - **DLSS-G or FSR?** DLSS-G handles fast effects (beams, sparks) better. The mod's FSR generator keeps fences and
-  wire mesh calmer when turning and is the way to 3×–5× on cards without multi frame generation.
+  wire mesh calmer when turning and is the way to 3×–6× on cards without multi frame generation.
 
 ## Troubleshooting
 - **The mod does nothing (no Alt+N menu):** the game was not started with the launch option "DXVK" ("Play DXVK"), or
@@ -95,15 +104,30 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
   frame generation preset may not apply to the mod.
 - FSR frame generation 3×–6× blends very fast effects (e.g. the tau cannon beam can appear doubled in generated
   frames).
+- With a `TargetFps` above the monitor refresh rate, the steadiest frame pacing needs administrator rights
+  (`[fg] GamePresentPriority`); without them frames are shown as in 1.1.0.
 - `d3d9.dll` and `bms_dlss_helper.exe` are not code-signed. The menu hotkeys use a keyboard hook limited to the game
   window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may
   still warn; SHA256 checksums of all files are in `SHA256SUMS.txt`.
 - Tested on one PC only (RTX 5080, 2560×1440, 165 Hz VRR). Not verified: AMD, Intel and other NVIDIA cards, monitors
-  without VRR, 4K with the adaptive modes. Slow PCs were only emulated (fewer CPU cores, paused helper).
+  without VRR, 4K with the adaptive modes, the monitor mode switch with other resolutions or more monitors, a Windows
+  account without administrator rights. Slow PCs were only emulated (fewer CPU cores, paused helper).
 - A game that does not respond (long loading) is minimized late after Alt+Tab; its last image stays until then.
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.2.0**
+- Steadier frame generation: much more even display intervals with 2×–4× and the adaptive modes (about 1–2 ms more
+  input latency); 5× and 6× trade some real frames for even pacing.
+- The automatic multiplier and the adaptive modes go up to 4× (5× and 6× stay as a fixed multiplier).
+- Frame cap with a fixed multiplier: after a short slowdown of the game itself it usually comes back at once.
+- Frame generation at a resolution lower than the monitor: the mod switches the monitor mode, every frame is shown
+  (`[present] FgModeSwitch`).
+- Adaptive modes: fixed getting stuck generating from a low frame rate when the GPU counter failed, a short trial with
+  real frames only when unsure, fewer lock step changes.
+- Menu cleanup (Common / Advanced, Enter = default, "(recommended)", rewritten help texts). Latency reduction stays on
+  and is recommended. `[latency] SampleSync` is no longer in the menu and stays off (visible stutter with FSR).
+
 **1.1.0**
 - DLSS-G adaptive (RTX 50), FSR up to 6×, any output target (`TargetFps`, also above the refresh rate).
 - `Preference`: when the adaptive modes generate frames and when they show real frames only.
@@ -129,9 +153,6 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
 
 **1.0.0** – first release.
 
-## Building from source
-This repository contains the full source code of the mod. How to build it: [BUILDING.md](BUILDING.md).
-
 ## Source code and credits
 - Source code and build instructions: https://github.com/Crashdown90/bms-dlss (`BUILDING.md`).
 - Mod code: MIT License (`LICENSE`), © 2026 Crashdown.
@@ -141,7 +162,7 @@ This repository contains the full source code of the mod. How to build it: [BUIL
 
 ---
 
-# bms-dlss 1.1.0 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.2.0 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -155,12 +176,22 @@ a mříže a plynulé vysoké FPS. Autor: **Crashdown**.
   - **DLSS-G** (NVIDIA RTX 40 a novější): 2×, na RTX 50 až **6×**.
   - **FSR** (všechny karty s Vulkanem, i RTX 20/30, AMD, Intel): 2× (FSR FG od AMD) a **3×–6×** (vlastní generátor
     modu založený na FSR 3.1.4). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel – hlášení vítána.
-  - **FSR adaptivní:** doplní jen tolik snímků, kolik chybí do cíle.
-  - **Násobek Auto:** volí nejnižší násobek, se kterým se dosáhne výstupních FPS – skutečné snímky mají přednost.
+  - **FSR adaptivní** a **DLSS-G adaptivní** (DLSS-G adaptivní: RTX 50): doplní jen tolik snímků, kolik chybí do cíle
+    (nejvýš 4×).
+  - **Libovolný cíl výstupu:** číslo `TargetFps` platí přesně, i nad obnovovací frekvencí monitoru. Když se nedá
+    dosáhnout (pevný násobek až 6×, adaptivní až 4×), zobrazí se celý násobek skutečných FPS.
+  - **Kdy generovat** (`Preference`: balanced = v menu „Auto (doporučeno)“, responsiveness, smooth, custom, always):
+    adaptivní režimy přestanou generovat, když se hra sama dostane dost blízko k cíli.
+  - **Násobek Auto:** volí nejnižší násobek (2×–4×), se kterým se dosáhne výstupních FPS – skutečné snímky mají
+    přednost.
   - Strop výstupních FPS (výchozí: obnovovací frekvence monitoru s malou rezervou, funguje s G-SYNC / FreeSync).
+  - Rovnoměrné snímky: skutečné i generované snímky jdou na obrazovku v pravidelných intervalech.
+  - **Nižší rozlišení hry než monitor** (např. 1920×1080 na 2560×1440): s Frame Generation mod po dobu hraní přepne
+    monitor na rozlišení hry (dočasně, nic se neukládá), takže se zobrazí každý snímek.
 - Pohybové vektory pro pohyblivé objekty a zbraň v ruce (méně duchů).
-- Snížení latence podobné NVIDIA Reflex, když brzdí grafická karta.
-- Menu ve hře (**Alt+N**), česky a anglicky, nastavení se ukládá do `bms_dlss.ini`.
+- Snížení latence podobné NVIDIA Reflex, když brzdí grafická karta (výchozí zapnuto, doporučeno).
+- Menu ve hře (**Alt+N**), česky a anglicky: základ na stránce Běžné, zbytek na stránce Pokročilé; Enter vrátí číselnou
+  položku na výchozí hodnotu. Nastavení se ukládá do `bms_dlss.ini`.
 - **F4** přepíná experimentální úsporný režim (nižší rozlišení renderu dopočítané DLSS) – viz níže.
 
 ## Požadavky
@@ -207,8 +238,12 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
   skutečných snímků a delší odezva – Auto drží skutečné snímky co nejvýš.
 - **V-Sync ve hře: vypnutý** – používej strop FPS modu s G-SYNC / FreeSync. Se zapnutým V-Sync (nebo s výhradní
   celou obrazovkou v jiném rozlišení než plocha) jde Frame Generation zapnout jen s restartem hry.
+- **Rozlišení hry nižší než monitor:** spouštěj hru se zapnutou Frame Generation. Mod pak přepne monitor na rozlišení
+  hry se stejnou frekvencí jako plocha a při Alt+Tabu a na konci ho vrátí (`[present] FgModeSwitch=1`, výchozí;
+  `0` = vypnuto, hra pak zůstane malým oknem a mnoho snímků se nezobrazí).
+- **Snížení odezvy:** nech zapnuté (`[latency] Mode=1`, výchozí).
 - **DLSS-G, nebo FSR?** DLSS-G lépe zvládá rychlé efekty (paprsky, jiskry). Generátor FSR v modu drží ploty a pletivo
-  při otáčení klidnější a na kartách bez více násobného generování je cestou k 3×–5×.
+  při otáčení klidnější a na kartách bez více násobného generování je cestou k 3×–6×.
 
 ## Řešení potíží
 - **Mod nic nedělá (menu Alt+N se neotevře):** hra neběží s volbou spuštění „DXVK“ („Hrát DXVK“), nebo aktualizace
@@ -229,15 +264,30 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
   se na mod nemusí uplatnit.
 - FSR Frame Generation 3×–6× velmi rychlé efekty prolíná (paprsek tau kanónu může být v generovaných snímcích
   dvakrát).
+- S `TargetFps` nad obnovovací frekvencí monitoru potřebují nejrovnoměrnější snímky práva správce
+  (`[fg] GamePresentPriority`); bez nich se snímky zobrazují jako v 1.1.0.
 - `d3d9.dll` a `bms_dlss_helper.exe` nejsou podepsané. Klávesy menu používají háček klávesnice jen pro okno hry a jen
   za jejího běhu (ne pro celý systém). Mod se nepřipojuje k internetu. Některé antiviry přesto mohou varovat;
   kontrolní součty SHA256 všech souborů jsou v `SHA256SUMS.txt`.
 - Testováno jen na jednom PC (RTX 5080, 2560×1440, 165 Hz VRR). Neověřeno: AMD, Intel a jiné karty NVIDIA, monitory bez
-  VRR, 4K s adaptivními režimy. Pomalá PC byla jen napodobena (méně jader CPU, pozastavený helper).
+  VRR, 4K s adaptivními režimy, přepnutí režimu monitoru s jinými rozlišeními nebo s více monitory, účet Windows bez
+  práv správce. Pomalá PC byla jen napodobena (méně jader CPU, pozastavený helper).
 - Hra, která zrovna neodpovídá (dlouhé načítání), se po Alt+Tabu minimalizuje pozdě; do té doby je vidět její obraz.
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.2.0**
+- Rovnoměrnější Frame Generation: výrazně pravidelnější intervaly zobrazení při 2×–4× a v adaptivních režimech (odezva
+  asi o 1–2 ms delší); 5× a 6× dávají přednost rovnoměrnosti před počtem skutečných snímků.
+- Násobek Auto a adaptivní režimy nejvýš 4× (5× a 6× zůstávají jako pevný násobek).
+- Strop FPS s pevným násobkem: po krátkém zpomalení samotné hry se obvykle hned vrátí.
+- Frame Generation v nižším rozlišení než monitor: mod přepne režim monitoru, zobrazí se každý snímek
+  (`[present] FgModeSwitch`).
+- Adaptivní režimy: opraveno uvíznutí v generování z nízkých FPS po selhání čítače GPU, při nejistotě krátká zkouška
+  jen se skutečnými snímky, méně přechodů stupně zámku.
+- Úklid menu (Běžné / Pokročilé, Enter = výchozí, „(doporučeno)“, přepsané nápovědy). Snížení odezvy zůstává zapnuté
+  a doporučené. `[latency] SampleSync` už není v menu a zůstává vypnutý (s FSR viditelně cukal).
+
 **1.1.0**
 - DLSS-G adaptivní (RTX 50), FSR až 6×, libovolný cíl výstupu (`TargetFps`, i nad obnovovací frekvencí).
 - `Preference`: kdy adaptivní režimy generují a kdy zobrazují jen skutečné snímky.

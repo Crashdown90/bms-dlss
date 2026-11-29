@@ -277,6 +277,7 @@ static bool LatReadTs(LatSlot& s) {
         return false;
     }
     s.tsE = e;
+    if (s.begIssued) Tl_Add('G', s.n, b, e);
     if (g_lat.tsTicksPerMs > 0.0) Lc_GpuFrame(s.tSubmit, (double)e / g_lat.tsTicksPerMs, s.tDone);
     if (s.begIssued && e >= b) {
         g_latSt.gpuSum += (double)(e - b) / g_lat.tsTicksPerMs;

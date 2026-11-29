@@ -26,8 +26,16 @@
 //   kurzor viditelny (menu hry, konzole), okno hry neni v popredi, FG pozastavena, snimek delsi nez max(300 ms,
 //   3 x prumer okna) (nacitani), mene nez 5 snimku nebo 0,7 s dat v soucasnem stavu (0,3 s po prepnuti se nepocita).
 //   Zadna doba ani prah neni odvozeny z rychlosti tohoto PC: pocty snimku a FPS jsou z mereni za behu.
-// Bez casu vlaken hry ([debug] GameThreads=0) nebo bez casu GPU (citace jadra grafiky; casove znacky jen bez zamku)
-//   preference nerozhoduje: chova se jako Preference=always (do v103d) a duvod je v logu a v menu.
+// Bez casu vlaken hry ([debug] GameThreads=0) preference nerozhoduje: chova se jako Preference=always (do v103d) a duvod
+//   je v logu a v menu.
+// v103k44m3: cas GPU uz neni podminkou (driv: bez citacu jadra grafiky se zamkem = always, generovani se nevypnulo nikdy):
+//   - jen skutecne: B se meri primo (interval snimku); casove znacky D3D9 plati vzdy (generator nebezi);
+//   - generuje: G z citacu jadra grafiky, jinak z casovych znacek - se zamkem s kG nejvys 0,4 (podil generatoru ve
+//     snimku 0,4-0,8, odhad spis nizko = generuje dele); bez obou se stav drzi;
+//   - zkusebni vypnuti: dokud kG neni naucene (< 2 vzorky), je odhad pri generovani zamerne nizko a hra, ktera by prah
+//     vypnuti stihla, by generovala porad (samonaplnujici: skutecne FPS drzi zamek). Kdyz by hra podle horni meze kG
+//     (engine 1,3, znacky se zamkem 0,8) prah vypnuti stihla, preference po 10 s jednou vypne: jen skutecne pak zmeri
+//     B primo a prepnuti da vzorky kG. Dalsi zkouska nejdriv za 120 s, pak 240 .. 600 s (a cyklus = backoff jako vyse).
 // Radek "FG kdy generovat" (~5 s) za "odhad FG"; samokontroly SC_PREFGEN a SC_PREFFLAP.
 
 // v103f2 (rozhodnuti uzivatele 2026-11-24): prahy v PROCENTECH CILE vystupu F (TargetFps, jinak strop zobrazeni);
@@ -101,6 +109,12 @@ static struct {
     struct { LONGLONG t; uint8_t on, off; } hist[64];
     unsigned hn;
     unsigned kgn;
+    int gsrc = -1;           // v103k44m3: zdroj G: 0 engine GPU, 1 casove znacky, 2 casove znacky se zamkem, -1 nic
+    bool gpuMiss;            // cas GPU v poslednim bloku chybi (log pri zmene)
+    double Bmax;             // horni mez odhadu pri generovani (kG z horni meze) - zkusebni vypnuti
+    LONGLONG probeSince, probeNextQ;
+    double probeHold = 120.0;
+    unsigned nProbe;
     bool cpu, est, gainRule, gainKnown, valid;
     const char* bad = "zatim zadne okno";
     const char* profNote;
@@ -404,6 +418,7 @@ static void FgPrefFrame(LONGLONG now) {
         P.act = act;
         P.actSince = now;
         P.onSince = P.offSince = 0;
+        P.probeSince = 0;
         P.hn = 0;
         P.genAgainstSince = 0;
         P.genAgainstMs = 0.0;
@@ -429,7 +444,10 @@ static void FgPrefFrame(LONGLONG now) {
     const int mi = (w.mode ? (int)w.mode : (int)g_fgMode) == BMSD_FG_DLSSGADAPT ? 1 : 0;
     const bool thr = w.n && w.nT * 10 >= w.n * 8;
     const bool eng = w.n && w.nG * 10 >= w.n * 8 && (!act || w.cm > 0.0);
-    const bool stamps = w.n && w.nGs * 2 >= w.n && (!act || w.ce > 0.0) && !FgLockOn();  // znacky se zamkem +-7 %
+    // v103k44m3: znacky i se zamkem (driv ne: chyba +-7 % - bez citacu pak preference nerozhodovala vubec); ve stavu jen
+    // skutecne generator nebezi a znacky plati presne
+    const bool stamps = w.n && w.nGs * 2 >= w.n && (!act || w.ce > 0.0);
+    const bool stLock = !eng && stamps && act && w.lock != 0;
     const bool gpuOk = eng || stamps;
     const double M = w.nT ? w.sM / w.nT : 0.0, R = w.nT ? w.sR / w.nT : 0.0;
     const double Gr = eng ? w.sGb / w.nG : stamps ? w.sGs / w.nGs : 0.0;
@@ -441,11 +459,15 @@ static void FgPrefFrame(LONGLONG now) {
     // (t8b, TargetFps 138, c 4,56 ms) az 1,27 (kap. 14.3) a s kG 1 byl odhad o 25 % vys (133,9 proti ~107) -> chybne
     // vypnuti v pasmu hystereze. 0,6 = odhad spis nizko = generuje dele (jako do v103d). v103f (S4): naucene kG az od
     // 2 vzorku (fgest.inl FeKgUpdate: 2 -> mensi, od 3 median), do te doby nejvys 0,6.
-    const double kgUse = act && kgn < 2 ? std::min(kg, 0.6) : kg;
+    // v103k44m3: znacky se zamkem bez vzorku kG nejvys 0,4 (dolni okraj podilu generatoru ve snimku 0,4-0,8)
+    const double kgUse = act && kgn < 2 ? std::min(kg, stLock ? 0.4 : 0.6) : kg;
     const double G = Gr - kgUse * cc;
     const bool est = thr && gpuOk && Gr > 0.0 && std::max(G, std::max(M, R)) > 0.5;
     const double Bc = est ? 1000.0 / std::max(G, std::max(M, R)) : 0.0;
     const bool cpu = est && std::max(M, R) > G;
+    // horni mez B pri generovani: kG z horni meze namerenych hodnot (engine 0,66-1,27, znacky se zamkem 0,4-0,8)
+    const double Gmin = Gr - (stLock ? 0.8 : 1.3) * cc, Cmax = std::max(M, R);
+    const double Bmax = est && act ? 1000.0 / std::max(std::max(Gmin, Cmax), 0.5) : 0.0;
     // zdroj odhadu: po 30 platnych oknech rozhodnout (aspon 2/3 s casem vlaken a GPU)
     if (!w.bad) {
         ++P.tries;
@@ -458,12 +480,17 @@ static void FgPrefFrame(LONGLONG now) {
         P.srcWhy = "cas vlaken hry vypnuty ([debug] GameThreads=0)";
     } else if (P.tries >= 30) {
         if (P.thrOk < 20) P.srcWhy = "cas vlaken hry chybi (hacky cekacich funkci / vlakno okna hry)";
-        else if (P.gpuOk < 20) P.srcWhy = FgLockOn() ? "cas GPU chybi (citace jadra grafiky; casove znacky se zamkem nestaci)"
-                                                       : "cas GPU chybi (citace jadra grafiky ani casove znacky)";
         else P.srcWhy = "k dispozici";
+        // v103k44m3: cas GPU neni podminkou (jen skutecne meri B primo, pri generovani bez casu GPU stav drzi); jen do logu
+        const bool miss = P.thrOk >= 20 && P.gpuOk < 20;
+        if (miss != P.gpuMiss)
+            Log("FG kdy generovat: %s", miss ? "cas GPU chybi (citace jadra grafiky ani casove znacky) - jen skutecne meri FPS primo, "
+                                               "pri generovani bez odhadu stav drzi"
+                                             : "cas GPU zase k dispozici");
+        P.gpuMiss = miss;
         // k dispozici hned po prvnim dobrem bloku; chybi az po 3 spatnych blocich v rade (citace GPU se pri startu
         // hry hledaji nekolik sekund) - do te doby plati posledni stav
-        const bool ok = P.thrOk >= 20 && P.gpuOk >= 20;
+        const bool ok = P.thrOk >= 20;
         P.badBlocks = ok ? 0u : P.badBlocks + 1u;
         if (ok) P.src = 1;
         else if (P.badBlocks >= 3) P.src = -1;
@@ -491,6 +518,7 @@ static void FgPrefFrame(LONGLONG now) {
         ++P.nBad;
         P.badLast = w.bad;
         P.onSince = P.offSince = 0;
+        P.probeSince = 0;
         P.hn = 0;
         P.genAgainstSince = 0;
         P.genAgainstMs = 0.0;
@@ -505,6 +533,8 @@ static void FgPrefFrame(LONGLONG now) {
         P.est = est;
         P.cpu = cpu;
         P.Bc = Bc;
+        P.Bmax = Bmax;
+        P.gsrc = eng ? 0 : stamps ? (stLock ? 2 : 1) : -1;
         const double dt = w.sDt / w.n, busy = w.sBusy / w.n;
         P.Bm = dt > 0.0 ? 1000.0 / dt : 0.0;
         // vystup za posledni ~1 s (vzorek 0,8 - 1,5 s stary, jen ze soucasneho stavu)
@@ -628,16 +658,35 @@ static void FgPrefFrame(LONGLONG now) {
             PfHistPush(now, false, o1 || o2 || o3);
             double span = 0.0;
             const double fr = PfHistFrac(now, tst ? 0.3 : 4.0, true, &span);
-            const bool stop = offCond && fr >= 0.8 && span >= (tst ? 0.1 : 3.5) && (double)(now - P.offSince) / (double)q1s >= tOff &&
-                              P.inState >= minSt;
+            const bool stopE = offCond && fr >= 0.8 && span >= (tst ? 0.1 : 3.5) && (double)(now - P.offSince) / (double)q1s >= tOff &&
+                               P.inState >= minSt;
+            // v103k44m3: zkusebni vypnuti (kG nenaucene, odhad zamerne nizko): hra by podle horni meze prah vypnuti stihla
+            // 10 s v kuse, ne v backoffu; jednou za 120 .. 600 s (viz hlavicka)
+            const bool pCond = est && !cpu && kgn < 2 && !(o1 || o2 || o3) && Bmax > pr.nOff && !blocked && !tst && !(g_scTest & 8);
+            if (!pCond) P.probeSince = 0;
+            else if (!P.probeSince) P.probeSince = now;
+            const bool probe = pCond && !stopE && now >= P.probeNextQ && (double)(now - P.probeSince) / (double)q1s >= 10.0 &&
+                               P.inState >= 10.0;
+            const bool stop = stopE || probe;
             if (stop && P.want != 0 && P.gate) {
                 P.offAt = now;
                 ++P.nOffReq;
-                Log("FG kdy generovat: -> jen skutecne (%s): %s - hra bez FG odhad %.1f FPS (%s; M %.2f, R %.2f, G %.2f ms, kG %.2f / "
-                    "%u vzorku, c %.2f), prah vypnuti %.0f, zisk %+.0f %% (aspon %.0f %%), vystup %.1f, cil %.1f; %.1f s ve stavu",
-                    PrefName(pr.mode), o3 ? "hra by cil stihla sama" : o1 ? "hra nad prahem" : "maly zisk", B,
-                    cpu ? "omezeno CPU" : "omezeno GPU", M, R, G, kg, kgn, cc, pr.nOff, P.gain * 100.0, pr.g * 100.0, out, F,
-                    P.inState);
+                if (probe) {
+                    ++P.nProbe;
+                    P.probeNextQ = now + (LONGLONG)(P.probeHold * (double)q1s);
+                    Log("FG kdy generovat: -> jen skutecne (%s): zkusebni vypnuti - kG jeste nenaucene (%u vzorku), hra bez FG odhad "
+                        "%.1f FPS, horni mez %.1f > prah vypnuti %.0f (M %.2f, R %.2f, G %.2f ms (%s), c %.2f); jen skutecne zmeri FPS "
+                        "primo, dalsi zkouska nejdriv za %.0f s; %.1f s ve stavu",
+                        PrefName(pr.mode), kgn, B, Bmax, pr.nOff, M, R, G, eng ? "engine GPU" : stLock ? "znacky se zamkem" : "znacky",
+                        cc, P.probeHold, P.inState);
+                    P.probeHold = std::min(600.0, P.probeHold * 2.0);
+                } else {
+                    Log("FG kdy generovat: -> jen skutecne (%s): %s - hra bez FG odhad %.1f FPS (%s; M %.2f, R %.2f, G %.2f ms, kG %.2f / "
+                        "%u vzorku, c %.2f), prah vypnuti %.0f, zisk %+.0f %% (aspon %.0f %%), vystup %.1f, cil %.1f; %.1f s ve stavu",
+                        PrefName(pr.mode), o3 ? "hra by cil stihla sama" : o1 ? "hra nad prahem" : "maly zisk", B,
+                        cpu ? "omezeno CPU" : "omezeno GPU", M, R, G, kg, kgn, cc, pr.nOff, P.gain * 100.0, pr.g * 100.0, out, F,
+                        P.inState);
+                }
             }
             P.want = stop ? 0 : 1;
             // samokontrola: generuje, ackoli je hra podle odhadu nad prahem vypnuti / stihla by cil (mimo BLOK)
@@ -686,16 +735,18 @@ static void FgPrefLog(double el) {
             cfg.prefMode != PREF_ALWAYS ? "; odhad: " : "", cfg.prefMode != PREF_ALWAYS ? P.srcWhy : "");
     } else {
         Log("FG kdy generovat %.1f s: %s - %s | Preference=%s%s: generovat pod %.0f, vypnout nad %.0f FPS hry (%.0f / %.0f %% cile), zisk aspon %.0f %%, "
-            "cil %.1f | hra bez FG %.1f FPS (%s; zmereno %.1f, odhad %.1f, M %.2f, R %.2f, G %.2f ms, omezeni %s, kG %.2f / %u "
-            "vzorku, c %.2f ms) | s FG: skutecne %.1f, vystup %.1f, zisk %s%+.0f %% | latence navic ~%.0f ms (jen odhad modelu kap. 2.5; "
+            "cil %.1f | hra bez FG %.1f FPS (%s; zmereno %.1f, odhad %.1f, horni mez %.1f, M %.2f, R %.2f, G %.2f ms (%s), omezeni %s, kG %.2f / %u "
+            "vzorku, c %.2f ms; zkusebnich vypnuti %u) | s FG: skutecne %.1f, vystup %.1f, zisk %s%+.0f %% | latence navic ~%.0f ms (jen odhad modelu kap. 2.5; "
             "namereno kap. 16.3) | strop jen skutecne %.1f (k %.2f x moznosti GPU, navrat nejvys %.2f; 0 = bez stropu), presenter preskocil %llu z %llu "
             "(%.2f %%) | %.0f s ve stavu, prepnuti helperu %u (zadosti zap %u / vyp %u; mimo udalosti za 2 min %u), vypnuti podle odhadu %s | okna "
             "neplatna %u z %u%s%s",
             el / 1000.0, st, PfWhyTxt(P.why), PrefName(cfg.prefMode), P.prof != cfg.prefMode ? " (plati balanced)" : "", P.nOn,
             P.nOff, P.F > 0.0 ? 100.0 * P.nOn / P.F : 0.0, P.F > 0.0 ? 100.0 * P.nOff / P.F : 0.0, P.gainRule ? P.g * 100.0 : 0.0,
             P.F, P.B,
-            gen ? "odhad" : fabs(P.B - P.Bm) < 0.05 ? "zmereno" : "odhad schopnosti - limiter drzi hru na cili, nebo RealCap", P.Bm, P.Bc, P.M, P.R, P.G,
-            !P.est ? "nezname" : P.cpu ? "CPU" : "GPU", P.kg, P.kgn, P.c, P.Rh, P.O, gen ? "namereno " : "predpoved ",
+            gen ? "odhad" : fabs(P.B - P.Bm) < 0.05 ? "zmereno" : "odhad schopnosti - limiter drzi hru na cili, nebo RealCap", P.Bm, P.Bc,
+            gen ? P.Bmax : 0.0, P.M, P.R, P.G,
+            P.gsrc == 0 ? "engine GPU" : P.gsrc == 1 ? "znacky" : P.gsrc == 2 ? "znacky se zamkem" : "chybi",
+            !P.est ? "nezname" : P.cpu ? "CPU" : "GPU", P.kg, P.kgn, P.c, P.nProbe, P.Rh, P.O, gen ? "namereno " : "predpoved ",
             P.gainKnown ? P.gain * 100.0 : 0.0, P.dL, P.capFps, P.capK, P.capCeil, (unsigned long long)P.skIntS,
             (unsigned long long)P.skIntP, P.skIntP ? 100.0 * (double)P.skIntS / (double)P.skIntP : 0.0, P.inState, P.nSw, P.nOnReq,
             P.nOffReq, PfSw120(), Qpc() < P.offBlockUntil ? "blokovane (backoff)" : "povolene", P.nBad, P.nEval,

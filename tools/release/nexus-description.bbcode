@@ -2,6 +2,8 @@
 
 Replaces Black Mesa's anti-aliasing with [b]NVIDIA DLSS / DLAA[/b] or [b]AMD FSR[/b] and adds [b]frame generation[/b] (NVIDIA DLSS Frame Generation or FSR). A much cleaner image on fences, wires and grates, and smooth high frame rates on high refresh rate monitors.
 
+Download: the Files tab here, or [url=https://github.com/Crashdown90/bms-dlss/releases]GitHub Releases[/url] (same zip, same SHA256).
+
 [size=4][b]Features[/b][/size]
 [list]
 [*][b]DLAA[/b] (DLSS at native resolution) and [b]DLSS supersampling[/b] (renders larger and scales down, like DLDSR – the cleanest fences). DLSS presets K, L, M.
@@ -9,14 +11,15 @@ Replaces Black Mesa's anti-aliasing with [b]NVIDIA DLSS / DLAA[/b] or [b]AMD FSR
 [*][b]Frame Generation[/b]:
 [list]
 [*][b]DLSS-G[/b] (RTX 40 and newer): 2×, on [b]RTX 50 up to 6×[/b].
-[*][b]FSR[/b] (any card with Vulkan – RTX 20/30, AMD, Intel): 2× and [b]3×–5×[/b] with the mod's own FSR-based generator. Not yet tested on AMD / Intel GPUs – reports welcome.
-[*][b]FSR adaptive[/b]: generates only the frames that are missing to reach the target.
-[*][b]Auto multiplier[/b]: the lowest multiplier that reaches your output frame rate – real frames first.
-[*]Output FPS cap (default: just below your refresh rate, works with G-SYNC / FreeSync).
+[*][b]FSR[/b] (any card with Vulkan – RTX 20/30, AMD, Intel): 2× and [b]3×–6×[/b] with the mod's own FSR-based generator. Not yet tested on AMD / Intel GPUs – reports welcome.
+[*][b]FSR adaptive[/b] and [b]DLSS-G adaptive[/b] (RTX 50): generate only the frames that are missing to reach the target (up to 4×).
+[*][b]Auto multiplier[/b] (2×–4×): the lowest multiplier that reaches your output frame rate – real frames first.
+[*]Output FPS cap (default: just below your refresh rate, works with G-SYNC / FreeSync), or any target, also above the refresh rate.
+[*]Even frame pacing; frame generation also at a game resolution lower than the monitor (the mod switches the monitor mode while you play).
 [/list]
 [*]Motion vectors for moving objects and the weapon in hand (less ghosting).
 [*]Latency reduction similar to NVIDIA Reflex when the GPU is the bottleneck.
-[*]In-game menu ([b]Alt+N[/b]) in English and Czech.
+[*]In-game menu ([b]Alt+N[/b]) in English and Czech, basics on the Common page, the rest on the Advanced page.
 [*][b]F4[/b]: experimental power saving mode (lower render resolution reconstructed by DLSS). The installer adds one line to bms\cfg\autoexec.cfg; a previous F4 binding is restored on uninstall.
 [/list]
 
@@ -48,13 +51,31 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [list]
 [*]Frame generation: a thin halo around the weapon and hands during fast turns.
 [*]DLSS-G uses the driver's own frame generation preset; NVIDIA App / Profile Inspector preset overrides may not apply.
-[*]FSR 3×–5× blends very fast effects (the tau cannon beam may look doubled in generated frames).
+[*]FSR 3×–6× blends very fast effects (the tau cannon beam may look doubled in generated frames).
+[*]With a target above the refresh rate, the steadiest frame pacing needs administrator rights; without them frames are shown as in 1.1.0.
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed. The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may still warn; SHA256 checksums are included.
-[*]SHA256 of bms-dlss-1.0.1.zip: 261cf67fd1b32da79aa69760566671804437912a5a1427d3f67f9ba2dfd53bf9
+[*]SHA256 of bms-dlss-1.2.0.zip: 4ec5ea49122e44dbe17c3bfde981d8c4cbec6d3e517fff167f81ca546d850ae6
+[*]VirusTotal scan of bms-dlss-1.2.0.zip: pending
 [*]Do not use in multiplayer.
 [/list]
 
 [size=4][b]Changelog[/b][/size]
+[b]1.2.0[/b]
+[list]
+[*]Steadier frame generation: much more even display intervals with 2×–4× and the adaptive modes (about 1–2 ms more input latency); 5× and 6× trade some real frames for even pacing.
+[*]The automatic multiplier and the adaptive modes go up to 4× (5× and 6× stay as a fixed multiplier).
+[*]Frame cap with a fixed multiplier: after a short slowdown of the game itself it usually comes back at once.
+[*]Frame generation at a resolution lower than the monitor (e.g. 1920×1080 on 2560×1440): the mod switches the monitor mode, so every frame is shown instead of a small window with skipped frames. Off: [i][present] FgModeSwitch=0[/i].
+[*]Adaptive modes: fixed getting stuck generating from a low frame rate, a short trial with real frames only when unsure, fewer lock step changes.
+[*]Menu cleanup: Common / Advanced pages, Enter = default, "(recommended)" marks, rewritten help texts. Latency reduction stays on and is recommended. The optional input sync from 1.1.0 ([i][latency] SampleSync[/i]) is no longer in the menu and stays off.
+[/list]
+[b]1.1.0[/b] (GitHub pre-release)
+[list]
+[*]DLSS-G adaptive (RTX 50), FSR frame generation up to 6×, any output target (also above the refresh rate).
+[*]When to generate: the adaptive modes show real frames only when the game alone is close enough to the target.
+[*]Direct flip without frame generation (FPS above the refresh rate); frame generation can be switched while playing without a frozen image; Alt+Tab shows the desktop in all tested states.
+[*]Diagnostic overlay (menu, off by default), self-checks in the log; slow PCs: temporary problems are retried.
+[/list]
 [b]1.0.1[/b]
 [list]
 [*]Fixed: after one GPU device loss (driver reset) frame generation was turned off at every following game start.
@@ -74,6 +95,6 @@ Unofficial mod, not affiliated with or endorsed by Crowbar Collective, NVIDIA or
 [line]
 
 [size=4][b]Česky[/b][/size]
-Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD FSR[/b] a přidá [b]generování snímků[/b] (DLSS-G až 6× na RTX 50, FSR 2× a 3×–5× na všech kartách s Vulkanem, násobek Auto). Instalace: rozbal celý zip do složky hry, spusť [b]bms-dlss\install.bat[/b] a hru spouštěj volbou Steamu [b]„DXVK“[/b] („Hrát DXVK“). Ve hře [b]Alt+N[/b] = menu (česky). Klávesa [b]F4[/b] = experimentální úsporný režim (instalace přidá řádek do autoexec.cfg, odinstalace vrátí původní přiřazení F4). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel. Když mod nic nedělá, spouštěj hru volbou „DXVK“; logy [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] jsou v bin\thirdparty\dxvk-windows-x86. Zdrojový kód: [url=https://github.com/Crashdown90/bms-dlss]GitHub[/url]. Podrobnosti v README.md v balíku.
+Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD FSR[/b] a přidá [b]generování snímků[/b] (DLSS-G až 6× na RTX 50, FSR 2× a 3×–6× na všech kartách s Vulkanem, adaptivní režimy a násobek Auto do 4×). Instalace: rozbal celý zip do složky hry, spusť [b]bms-dlss\install.bat[/b] a hru spouštěj volbou Steamu [b]„DXVK“[/b] („Hrát DXVK“). Ve hře [b]Alt+N[/b] = menu (česky). Klávesa [b]F4[/b] = experimentální úsporný režim (instalace přidá řádek do autoexec.cfg, odinstalace vrátí původní přiřazení F4). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel. Když mod nic nedělá, spouštěj hru volbou „DXVK“; logy [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] jsou v bin\thirdparty\dxvk-windows-x86. Zdrojový kód: [url=https://github.com/Crashdown90/bms-dlss]GitHub[/url]. Podrobnosti v README.md v balíku.
 
-[b]Změny 1.0.1:[/b] opravený opakovaný bezpečný start po ztrátě zařízení GPU, odinstalace už nepřepíše novější DXVK, Frame Generation jde po pomalém startu zkusit znovu z menu, instalace funguje s diakritikou v cestě a má srozumitelné hlášky, šablona ini v angličtině, opravy textů menu.
+[b]Změny 1.2.0:[/b] výrazně rovnoměrnější Frame Generation (2×–4× a adaptivní režimy), násobek Auto a adaptivní režimy nejvýš 4×, Frame Generation i v nižším rozlišení než monitor (mod přepne režim monitoru, [i][present] FgModeSwitch[/i]), opravy adaptivních režimů (uvíznutí v generování, zkouška jen se skutečnými snímky), uklizené menu (Běžné / Pokročilé, Enter = výchozí, přepsané nápovědy), snížení odezvy zapnuté a doporučené. Obsahuje i změny 1.1.0 (DLSS-G adaptivní, FSR až 6×, libovolný cíl výstupu, spolehlivý Alt+Tab).

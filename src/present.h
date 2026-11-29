@@ -17,6 +17,14 @@ void Present_AfterCreate(void* token, HRESULT hr, IDirect3DDevice9* dev);
 bool Present_PrepareReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp);  // true = pp upraveno
 void Present_BeforeReset(IDirect3DDevice9* dev);
 void Present_AfterReset(IDirect3DDevice9* dev, HRESULT hr);
+// [present] FgModeSwitch (src/modeswitch.inl): mod prepnul rezim monitoru pro hru na cele obrazovce v jinem rozliseni nez
+// plocha. OnDeviceRelease = posledni Release zarizeni hry (hacek jen s prepnutym rezimem), Shutdown = DLL_PROCESS_DETACH,
+// CrashRestore = filtr neosetrenych vyjimek (bez logu; true = rezim vracen, *res = vysledek ChangeDisplaySettingsEx).
+void Present_OnDeviceRelease(IDirect3DDevice9* dev);
+void Present_Shutdown(bool procExit);
+bool Present_CrashRestore(long* res);
+// proxy.cpp: hacek Release zarizeni (vtable[2]) - jen kdyz mod rezim monitoru prepina
+void Proxy_HookDeviceRelease(IDirect3DDevice9* dev);
 // Nejvnejsi Present / PresentEx / SwapChain::Present kazdeho zarizeni: u hlavniho predani snimku helperu (nebo
 // zalozni cesta). Vraci hDestWindowOverride, se kterym ma proxy zavolat DXVK. caller = navratova adresa (log, kudy
 // vola Steam overlay), ourHook = nas hook Present (kontrola vtable[17]).
@@ -32,11 +40,13 @@ void Present_AfterPresent(IDirect3DDevice9* dev, bool isMain);
 // nejblizsim Present, [fg] LiveSwitch); jen kdyz zarizeni hry neni presmerovane, plati po restartu hry.
 int Present_FgGetMode();
 void Present_FgSetMode(int mode);
+void Tl_Add(char t, uint64_t id, uint64_t a, uint64_t b);  // ladici casova osa GPU (abplan.inl)
 // Prepinani FG je zive: cesta presenteru v hlavnim helperu existuje (zarizeni presmerovane) a neni v zaloze.
 bool Present_FgPresenterActive();
 bool Present_FgRetryable();  // zaloha z casoveho limitu startu: vyp / zap FG = novy pokus
 // Frame Generation presla za behu do zalohy (jednou true, pak false): proxy ukaze OSD
 int Present_TakeFallbackNote();  // 0 = nic, 1 = FG selhala, 2 = jen casovy limit startu (jde znovu)
+const wchar_t* Present_BlindText();  // slepy test plynulosti: radek na obrazovku, prazdny = nic
 int Present_TakeFgSubstNote();   // 0 = nic, jinak 1 + nahradni rezim za nedostupny DLSS-G adaptivni (jednou)
 // Bezpecny start: pred Present_LoadConfig - duvod (minule spusteni skoncilo chybou), "" = ne. SafeStartHit = FG
 // pro tento start vypnuta

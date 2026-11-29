@@ -18,7 +18,8 @@
 //    hlasi helper (gpRealQpc = postQpc skutecneho snimku, BMSD_PRESENT_VERSION 10).
 //  - parovani: snimek f nese vstup z pumpy se znackou f - d. Hloubka d se zjistuje za behu: osamely vstup mysi
 //    (4 pumpy pred nim bez mysi, kamera v klidu) -> prvni snimek s otocenim kamery; bez techto vzorku d = 2 pri
-//    kresleni na jinem vlakne nez pumpa, jinak 1 (radek pise "predpoklad").
+//    kresleni na jinem vlakne nez pumpa, jinak 1 (radek pise "predpoklad"); od v103k44 se bez skoku hloubka odvodi
+//    z cekani hlavniho vlakna na render po snimcich (radek pise "odvozeno", aspon 20 snimku).
 // Radek "latence vstupu" jednou za ~5 s; [debug] LatChainCsv=1: zaznamy snimku, pump a slotu do bms_dlss_latchain.csv.
 
 static const int kLcN = 4096;
@@ -87,14 +88,30 @@ static bool LcPumpGet(uint32_t id, LcPump& o) {
 // znacka uvolneni prichazela bud az behem spanku (a ta sama pumpa ji po spanku odebrala a spala podruhe), nebo vubec
 // -> dvojice snimku tesne po sobe a mezera 2 intervaly, 59 misto 78 FPS. Zaloha: kdyz pumpa nezacala do 100 ms,
 // znacka neni odebrana do 100 ms (nacitani, modalni smycka) nebo hacek pumpy chybi, spi vlakno renderu jako driv.
+// Meze podle periody limiteru T (v103k41): strop spanku v pumpe 3 x T, nejmene 50 ms a nejvys 250 ms (konec slotu je
+// po pojistce naskoku ve FgLimiter nejvys 3 periody dopredu; v beznem behu spi pumpa az ~1,5 x T), starsi zverejneni nez
+// max(100 ms, 2,5 x T) se nespi a stejne okno plati pro zacatek pumpy a odber znacky (SsReady). Pevnych 50 / 100 ms
+// nestacilo pri dlouhe periode (nizky strop, 60 Hz s velkym nasobkem, pomale PC): zbytek slotu nikdo nedospal, hra bezela
+// nad stropem a mrizka utikala dopredu. Nad 200 ms periody spi vlakno renderu (zaloha). Bez periody (regulator) 50 / 100 ms.
 static struct {
     volatile LONG seq;
     uint32_t n;     // poradi zverejneni (jen s obsahem)
     LONGLONG q;     // cas zverejneni
     LONGLONG abs;   // konec slotu limiteru (0 = bez)
     LONGLONG dly;   // zpozdeni regulatoru v QPC (0 = bez)
+    LONGLONG per;   // perioda limiteru v QPC (0 = bez, jen regulator)
 } g_ssPub;
-static LONGLONG g_ssAbsF, g_ssDlyF;  // vlakno renderu: co zverejnit se znackou tohoto snimku
+static LONGLONG g_ssAbsF, g_ssDlyF, g_ssPerF;  // vlakno renderu: co zverejnit se znackou tohoto snimku
+static LONGLONG g_ssPerQ;                      // vlakno renderu: posledni perioda limiteru se SampleSync (0 = bez)
+static volatile LONG g_ssNClip;                // spanku v pumpe oriznutych stropem (hlavni vlakno zapisuje)
+static unsigned g_ssLongPer;                   // snimku se zalohou kvuli periode nad 200 ms (vlakno renderu)
+static const double kSsMaxPerMs = 200.0;       // nad touto periodou spi vlakno renderu (zaloha)
+// Mez stari zverejneni / okna pumpy a znacky: max(100 ms, 2,5 x perioda)
+static LONGLONG SsAgeQ(LONGLONG per) { return std::max(g_qpf.QuadPart / 10, per * 5 / 2); }
+// Strop spanku v pumpe: 3 x perioda v mezich 50-250 ms; bez periody (regulator) 50 ms
+static LONGLONG SsCapQ(LONGLONG per) {
+    return std::min(std::max(per * 3, g_qpf.QuadPart / 20), g_qpf.QuadPart / 4);
+}
 static HANDLE g_ssTimer;             // jen hlavni vlakno
 static volatile LONGLONG g_ssLoopQ;  // posledni zacatek pumpy zprav (hlavni vlakno, pred spankem)
 static volatile LONGLONG g_ssSlCum, g_ssSlStart;  // soucet spanku v pumpe (QPC); zacatek probihajiciho (0 = nespi)
@@ -106,11 +123,24 @@ static volatile LONGLONG g_ssSumQ, g_ssLimSleptQ, g_ssErrSumQ, g_ssMaxQ;
 static unsigned g_ssFallback, g_ssFallbackLog, g_ssUsed;
 static bool g_ssWasReady;
 
-static void SsSetAbs(LONGLONG t) { g_ssAbsF = t; }
+static bool SsIsOn() { return g_ssOn; }
+// D8 (present.cpp SelfCheck): SampleSync do konce behu vypnout. Pumpa pak nespi (SsPump), zverejneni ani SsReady
+// nebezi a limiter spi po Present; nedokonceny spanek v pumpe dobehne sam.
+static void SsAutoOff() {
+    g_ssOn = false;
+    g_ssReg = false;
+    g_ssAbsF = g_ssDlyF = g_ssPerF = 0;
+    g_ssPerQ = 0;
+}
+static void SsSetAbs(LONGLONG t, LONGLONG per) {
+    g_ssAbsF = t;
+    g_ssPerF = per;
+}
 static void SsSetDelayMs(double ms) { g_ssDlyF = ms > 0.0 ? (LONGLONG)(ms * (double)g_qpf.QuadPart / 1000.0) : 0; }
 
 // Vlakno renderu, tesne pred odeslanim znacky snimku
 static void SsCommit() {
+    g_ssPerQ = g_ssAbsF ? g_ssPerF : 0;
     if (!g_ssAbsF && !g_ssDlyF) return;
     InterlockedIncrement(&g_ssPub.seq);
     MemoryBarrier();
@@ -118,10 +148,11 @@ static void SsCommit() {
     g_ssPub.q = Qpc();
     g_ssPub.abs = g_ssAbsF;
     g_ssPub.dly = g_ssDlyF;
+    g_ssPub.per = g_ssAbsF ? g_ssPerF : 0;
     MemoryBarrier();
     InterlockedIncrement(&g_ssPub.seq);
     ++g_ssUsed;
-    g_ssAbsF = g_ssDlyF = 0;
+    g_ssAbsF = g_ssDlyF = g_ssPerF = 0;
 }
 
 static void SsSleepUntil(LONGLONG target) {
@@ -152,24 +183,29 @@ static void SsSleepUntil(LONGLONG target) {
 // zverejneni; vraci cas po spanku
 static LONGLONG SsPump(LONGLONG t) {
     static uint32_t s_done;
-    if (!g_ssOn) return t;
+    if (!g_ssPumpOn) return t;
     InterlockedExchange64(&g_ssLoopQ, t);
     const LONG a = g_ssPub.seq;
     MemoryBarrier();
     const uint32_t pn = g_ssPub.n;
-    const LONGLONG pq = g_ssPub.q, abs = g_ssPub.abs, dly = g_ssPub.dly;
+    const LONGLONG pq = g_ssPub.q, abs = g_ssPub.abs, dly = g_ssPub.dly, per = g_ssPub.per;
     MemoryBarrier();
-    const LONGLONG q50 = g_qpf.QuadPart / 20;
     if (a != g_ssPub.seq || (a & 1) || pn == s_done) return t;
     s_done = pn;
-    if (t - pq > 2 * q50 || (!abs && !dly)) return t;  // zverejneni starsi nez 100 ms (pauza, nacitani): nespat
+    // zverejneni starsi nez max(100 ms, 2,5 x perioda) (pauza, nacitani): nespat
+    if (t - pq > SsAgeQ(per) || (!abs && !dly)) return t;
     LONGLONG end = dly ? t + dly : 0;
     if (abs) {
         const bool late = t >= abs;
         if (late) InterlockedIncrement(&g_ssNLate);
         end = std::max(end, abs);
+        if ((g_scTest & 8) && per > 0) end = std::max(end, t + per * 5 / 4);  // [debug] SelfCheckTest bit 8: hra pod stropem
     }
-    if (end > t + q50) end = t + q50;
+    const LONGLONG cap = SsCapQ(per);
+    if (end > t + cap) {
+        end = t + cap;
+        InterlockedIncrement(&g_ssNClip);
+    }
     if (end <= t) return t;
     InterlockedExchange64(&g_ssSlStart, t);
     SsSleepUntil(end);
@@ -421,7 +457,27 @@ static void LcAnalyze(double el) {
         if (g_lc.hist[k] > g_lc.hist[hb]) hb = (unsigned)k;
     }
     const bool twoThreads = g_lcPumpTid && (DWORD)g_lcPumpTid != g_lcRendTid;
-    const uint32_t dep = hn >= 5 && hb ? hb : twoThreads ? 2u : 1u;
+    // v103k44: bez dost skoku kamery (< 5) se hloubka odvodi z cekani hlavniho vlakna po snimcich: kdyz hlavni vlakno po
+    // pumpe f-1 na render necekalo, pumpa prisla pred zacatkem kresleni snimku f a render mezi uvolnenim f-1 a kreslenim f
+    // zahalel, kresli f vstup z pumpy f-1 (d = 1, typicky SampleSync); kdyz po pumpe f-1 na render cekalo, vstup ceka
+    // o interval dele (d = 2). Driv se bez skoku predpokladalo d = 2 a latence se SampleSync vychazela o celou periodu
+    // horsi (docs/vyzkum-impulse-2.md kap. 12.1).
+    unsigned dv1 = 0, dv2 = 0;
+    if (twoThreads) {
+        for (uint32_t f = lo > 2 ? lo : 2; f <= hi; ++f) {
+            const LcFrame& r = g_lcF[f % kLcN];
+            const LcFrame& pr = g_lcF[(f - 1) % kLcN];
+            LcPump p1;
+            if (r.id != f || !r.first || !LcPumpGet(f - 1, p1) || !p1.t || Ms(p1.t, r.first) > 250.0) continue;
+            const double w = p1.waitA && p1.waitB > p1.waitA ? Ms(p1.waitA, p1.waitB) : 0.0;
+            const double idle = pr.id == f - 1 && pr.rel && r.first >= pr.rel ? Ms(pr.rel, r.first) : -1.0;
+            if (w > 0.3) ++dv2;
+            else if (p1.t <= r.first && idle > 0.3) ++dv1;
+        }
+    }
+    const bool depMeas = hn >= 5 && hb;
+    const bool depDer = !depMeas && dv1 + dv2 >= 20;
+    const uint32_t dep = depMeas ? hb : depDer ? (dv1 > dv2 ? 1u : 2u) : twoThreads ? 2u : 1u;
     // histogram jen z posledniho obdobi: hloubka se meni s rezimem (SampleSync: d = 1, kdyz pumpa spi; d = 2, kdyz
     // hlavni vlakno zase ceka na render, napr. bez generovani nad cilem)
     if (hn > 40)
@@ -470,13 +526,17 @@ static void LcAnalyze(double el) {
     char fg[200] = "";
     if (nFg)
         snprintf(fg, sizeof fg, ", skutecny snimek (plna odezva) %.2f / %.2f", sDispFull.avg(), sDispFull.pct(0.95));
+    char dsrc[80];
+    if (depMeas) snprintf(dsrc, sizeof dsrc, "zmereno; odvozeno by bylo d=1/2: %u/%u", dv1, dv2);
+    else if (depDer) snprintf(dsrc, sizeof dsrc, "odvozeno z cekani hlavniho vlakna, d=1/2: %u/%u", dv1, dv2);
+    else snprintf(dsrc, sizeof dsrc, "predpoklad");
     Log("latence vstupu %.1f s (jen mereni): snimku %u, hloubka fronty d = %u (%s; skok kamery d=1/2/3/4: %s), "
         "kresleni %s | od odberu vstupu (pumpa zprav) prum / p95: -> zacatek kresleni %.2f / %.2f, -> Present %.2f / %.2f, "
         "-> zobrazeni %.2f / %.2f ms%s (%s) | Present -> zobrazeni %.2f / %.2f ms | stari vstupu pri odberu ~%.2f ms (pul "
         "intervalu pump) | hlavni vlakno po odberu: prace %.2f, ceka na render %.2f (p95 %.2f), probuzeni -> pumpa %.3f ms | "
         "render: necinnost po uvolneni snimku %.2f ms | pump se znackou %ld (%.2f na snimek), znacek ztraceno %u, bez "
         "parovani %u, bez zobrazeni %u",
-        el / 1000.0, nF, dep, hn >= 5 && hb ? "zmereno" : "predpoklad", hs,
+        el / 1000.0, nF, dep, dsrc, hs,
         twoThreads ? "na jinem vlakne nez pumpa" : "na vlakne pumpy", sStart.avg(), sStart.pct(0.95), sPres.avg(),
         sPres.pct(0.95), sDisp.avg(), sDisp.pct(0.95), fg,
         nFg ? (nDispTs ? "presenter FG, prvni slot s obsahem, konec kopie na GPU" : "presenter FG, prvni slot, navrat presentu")
@@ -516,20 +576,27 @@ static void LcAnalyze(double el) {
     }
 }
 
-// Vlakno renderu: lze tento snimek spat v pumpe? Pumpa na vlakne okna hry bezi (zacatek pumpy do 100 ms; hlavni vlakno
-// muze prave spat pred odberem znacky) a znacky se odebiraji (nevyrizena nejvys 100 ms).
-static bool SsReady() {
-    if (!g_ssOn || !g_lcOn || !g_lcMsg || !g_lc.tid || !g_gtPeekHooked) return false;
-    const LONGLONG now = Qpc(), q100 = g_qpf.QuadPart / 10;
-    const bool ok = (DWORD)g_lcPumpTid == g_lc.tid && now - InterlockedCompareExchange64(&g_ssLoopQ, 0, 0) < q100 &&
-                    (g_lcMarkOut == 0 || now - g_lc.markQ < q100);
+// Vlakno renderu: lze tento snimek spat v pumpe? Pumpa na vlakne okna hry bezi (zacatek pumpy do max(100 ms, 2,5 x
+// perioda); hlavni vlakno muze prave spat pred odberem znacky) a znacky se odebiraji (nevyrizena nejvys stejne dlouho).
+// per = perioda limiteru v QPC (0 = regulator bez periody). Perioda nad 200 ms: zaloha (spanek po Present).
+static bool SsReady(LONGLONG per) {
+    if (!g_ssPumpOn || !g_lcOn || !g_lcMsg || !g_lc.tid || !g_gtPeekHooked) return false;
+    const LONGLONG now = Qpc(), win = SsAgeQ(per);
+    const bool longPer = per > 0 && (double)per * 1000.0 / (double)g_qpf.QuadPart > kSsMaxPerMs;
+    const bool ok = !longPer && (DWORD)g_lcPumpTid == g_lc.tid &&
+                    now - InterlockedCompareExchange64(&g_ssLoopQ, 0, 0) < win &&
+                    (g_lcMarkOut == 0 || now - g_lc.markQ < win);
     if (ok != g_ssWasReady) {
         g_ssWasReady = ok;
         if (++g_ssFallbackLog <= 20 || g_ssFallbackLog % 100 == 0)
-            Log("latence: SampleSync %s", ok ? "spi v pumpe zprav (pred odberem vstupu)"
-                                            : "- znacka pumpy neodebrana, spanek po Present (zaloha)");
+            Log("latence: SampleSync %s", ok        ? "spi v pumpe zprav (pred odberem vstupu)"
+                                          : longPer ? "- perioda limiteru nad 200 ms, spanek po Present (zaloha)"
+                                                    : "- znacka pumpy neodebrana, spanek po Present (zaloha)");
     }
-    if (!ok) ++g_ssFallback;
+    if (!ok) {
+        ++g_ssFallback;
+        if (longPer) ++g_ssLongPer;
+    }
     return ok;
 }
 // Vlakno renderu, uvolneni snimku (konec H_Present po vsech spancich proxy): znacka pro pumpu, radek do logu
@@ -555,10 +622,11 @@ static void LcRelease() {
         g_lc.tidQ = now;
         g_lc.tid = GetWindowThreadProcessId(g_gameWnd, nullptr);
     }
-    if (g_ssOn) SsCommit();  // pred znackou: co ma pumpa se znackou tohoto snimku prospat
+    if (g_ssPumpOn) SsCommit();  // pred znackou: co ma pumpa se znackou tohoto snimku prospat
     if (g_lc.tid) {
         const bool out = g_lcMarkOut != 0;
-        if (!out || now - g_lc.markQ > g_qpf.QuadPart / 4) {
+        // nevyrizena znacka se posila znovu po max(250 ms, 2,5 x perioda limiteru): se SampleSync pumpa pred odberem spi
+        if (!out || now - g_lc.markQ > std::max(g_qpf.QuadPart / 4, g_ssPerQ * 5 / 2)) {
             if (out) ++g_lc.lost;
             if (PostThreadMessageW(g_lc.tid, g_lcMsg, (WPARAM)g_lcFid, 0)) {
                 InterlockedExchange(&g_lcMarkOut, 1);
@@ -570,8 +638,12 @@ static void LcRelease() {
     if (el >= 5000.0) {
         g_lc.logQ = now;
         LcAnalyze(el);
-        if (g_ssOn) {
+        if (g_ssPumpOn) {
             static LONG s_nl, s_nt;  // g_ssNLim / g_ssNLate se nenuluji (cte je i FgLimiter jako rozdil)
+            static unsigned s_ahead;  // g_limAheadN (present.cpp) se nenuluje
+            const unsigned ahead = g_limAheadN - s_ahead;
+            s_ahead += ahead;
+            const LONG clip = InterlockedExchange(&g_ssNClip, 0);
             const LONG n = InterlockedExchange(&g_ssNSleep, 0), nr = InterlockedExchange(&g_ssNReg, 0),
                        nl = g_ssNLim - s_nl, nt = g_ssNLate - s_nt;
             s_nl += nl;
@@ -583,10 +655,11 @@ static void LcRelease() {
             Log("latence: SampleSync %.1f s: spanek v pumpe zprav %ld x (limiter FG %ld, regulator %ld), prum %.2f / max %.2f "
                 "ms, odchylka probuzeni %.3f ms, slot limiteru nestihnut %ld, zverejneno %u snimku, zaloha (spanek po "
                 "Present) %u snimku | PeekMessageA hlavniho vlakna %ld x (zacatku pumpy %ld, z inputsystem.dll %ld), jinych "
-                "vlaken %ld",
+                "vlaken %ld | perioda limiteru %.2f ms, spanek oriznut stropem %ld x, zaloha pro periodu nad 200 ms %u, novy "
+                "slot z pojistky naskoku %u",
                 el / 1000.0, n, nl, nr, n ? sum / n : 0.0, mx, n ? err / n : 0.0, nt, g_ssUsed, g_ssFallback,
-                pk0 + pk1, pk3, pk0, pk2);
-            g_ssUsed = g_ssFallback = 0;
+                pk0 + pk1, pk3, pk0, pk2, LcQms(g_ssPerQ), clip, g_ssLongPer, ahead);
+            g_ssUsed = g_ssFallback = g_ssLongPer = 0;
         }
     }
 }

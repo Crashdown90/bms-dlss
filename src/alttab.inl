@@ -178,17 +178,22 @@ void AtTick() {
     s_icon = icon;
     if (!lost) g_atLostAt = 0;
     else if (!g_atLostAt) g_atLostAt = now;
+    // [present] FgModeSwitch (modeswitch.inl): hra mimo popredi / minimalizovana -> rezim monitoru modu zpet (pred
+    // posouzenim "hra se neminimalizovala": okno hry pak monitor v puvodnim rezimu nepokryva)
+    MsTick(lost, icon, g_atLostAt, now);
     // Pri nacitani se hra po Alt+Tabu neminimalizuje a kresli dal: flip by drzel jeji obraz pres okno v popredi. Po 250 ms
     // presenter i DXVK swapchain znovu bez flipu (mimo popredi = kompozice), po navratu zase s flipem.
     const LONG top = lost && !icon && fw && now - g_atLostAt >= 250 && IsWindowVisible(g_gameWnd) && AtCovers() &&
                      MonitorFromWindow(fw, MONITOR_DEFAULTTONULL) == MonitorFromWindow(g_gameWnd, MONITOR_DEFAULTTONULL);
     if (InterlockedExchange(&g_atLostTop, top) != top && top)
         Log("alt+tab: hra se neminimalizovala - zobrazeni zatim bez flipu");
-    // Hra, ktera se po ztrate popredi jinak minimalizuje, zustala nahore (vzacne): minimalizovat ji, jednou za ztratu popredi
+    // Hra, ktera se po ztrate popredi jinak minimalizuje, zustala nahore (vzacne): minimalizovat ji, jednou za ztratu popredi.
+    // Totez po navratu rezimu monitoru modu (hra chce celou obrazovku, jeji okno je nad plochou jine aplikace).
     static bool s_mins, s_forced;
+    const bool msTop = lost && !icon && g_msLostRestore && IsWindowVisible(g_gameWnd);
     if (icon) s_mins = true;
-    if (!top) s_forced = false;
-    if (top && s_mins && !s_forced && now - g_atLostAt >= 700) {
+    if (!top && !msTop) s_forced = false;
+    if (((top && s_mins) || msTop) && !s_forced && now - g_atLostAt >= 700) {
         s_forced = true;
         ShowWindowAsync(g_gameWnd, SW_MINIMIZE);
         Log("alt+tab: hra se ani po 0,7 s neminimalizovala - minimalizuji");

@@ -38,6 +38,7 @@ typedef NTSTATUS(APIENTRY* PFN_GtKmtClose)(const D3DKMT_CLOSEADAPTER*);
 typedef NTSTATUS(APIENTRY* PFN_GtKmtQuery)(const D3DKMT_QUERYSTATISTICS*);
 static PFN_GtKmtQuery g_gtKmtQuery;
 static HANDLE g_gtHelperProc;  // proces helperu (jen pro prehled uzlu)
+static HANDLE g_gtGameProc;    // v103k44m3: vlastni handle procesu hry, kdyz dotaz s GetCurrentProcess() selze (nullptr = pseudo-handle)
 
 // Cas behu uzlu GPU (ms od startu; < 0 = chyba). q = pracovni struktura volajiciho vlakna (~800 B). proc = null:
 // vsechny procesy (D3DKMT_QUERYSTATISTICS_NODE), jinak jen dany proces (PROCESS_NODE).
@@ -131,7 +132,7 @@ static void GtGpuList(double el) {
     for (LONG i = 0; i < nn; ++i) {
         double pct[3] = {0, 0, 0};
         for (int w = 0; w < 3; ++w) {
-            const double v = GtNodeMs(q, i, w == 0 ? nullptr : w == 1 ? GetCurrentProcess() : hp);
+            const double v = GtNodeMs(q, i, w == 0 ? nullptr : w == 1 ? (g_gtGameProc ? g_gtGameProc : GetCurrentProcess()) : hp);
             if (v < 0.0 || (w == 2 && !hp)) {
                 pct[w] = -1.0;
                 continue;
@@ -290,6 +291,7 @@ static BOOL WINAPI Gt_SwitchToThread() {
 // SampleSync; na jinych vlaknech jen preda volani.
 static LONGLONG SsPump(LONGLONG t);
 bool g_ssOn;   // [latency] SampleSync 1 nebo 2
+bool g_ssPumpOn;  // spanek v pumpe zprav vubec (SampleSync 1 / 2 nebo [present] NoFgCap, v103k44): hacek pumpy, zverejneni
 bool g_ssReg;  // [latency] SampleSync=2: i regulator latence (bez FG) spi v pumpe - pokus, kmita (docs kap. 12)
 static uintptr_t g_gtInLo, g_gtInHi;  // rozsah inputsystem.dll
 static volatile LONG g_gtPeekN[4];    // volani na hlavnim vlakne: z inputsystem.dll, jinde; jine vlakno; zacatky pumpy
@@ -366,7 +368,7 @@ static int GtPatchModule(HMODULE m, bool input) {
             auto ibn = (const IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
             for (const GtFn& f : kGtFns) {
                 if (f.user32 != u || strcmp((const char*)ibn->Name, f.name) != 0) continue;
-                if (f.input && !g_ssOn) break;
+                if (f.input && !g_ssPumpOn) break;
                 if ((void*)(uintptr_t)addrs->u1.Function == f.hook) break;
                 DWORD old = 0;
                 if (!VirtualProtect(&addrs->u1.Function, sizeof addrs->u1.Function, PAGE_READWRITE, &old)) break;
@@ -613,7 +615,41 @@ static void GtFrame(LONGLONG now, GtSample* o) {
     const LONG node = g_gtNode;
     if (node >= 0) {  // hra + helper na uzlu (globalni citac uzlu 3D ovladac NVIDIA nevraci)
         static D3DKMT_QUERYSTATISTICS q;
-        const double a = GtNodeMs(q, node, GetCurrentProcess());
+        double a = GtNodeMs(q, node, g_gtGameProc ? g_gtGameProc : GetCurrentProcess());
+        if (g_gpuFailTest & 1) a = -1.0;  // [debug] GpuFailTest bit 0: citac procesu hry selhava (test zalozni cesty)
+        // v103k44m3: dotaz na proces hry po case selhava trvale (hra 19:11:48 a 24 testovacich behu: sloupec "hra" -1 do
+        // konce behu) - bez casu GPU pak preference nerozhodovala. Stejne jako u helperu: novy handle procesu hry
+        // (OpenProcess podle PID, jinak DuplicateHandle pseudo-handle), nejvys jednou za 2 s; stav dotazu do logu
+        if (a < 0.0) {
+            static ULONGLONG s_gpRetry;
+            static unsigned s_gpFails, s_gpLogged;
+            const LONG st = g_gtKmtLast;
+            ++s_gpFails;
+            const ULONGLONG t = GetTickCount64();
+            if (t >= s_gpRetry) {
+                s_gpRetry = t + 2000;
+                HANDLE h2 = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+                if (!h2 && !DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &h2, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                    h2 = nullptr;
+                const double a2 = h2 && !(g_gpuFailTest & 1) ? GtNodeMs(q, node, h2) : -1.0;
+                if (s_gpLogged < 5) {
+                    ++s_gpLogged;
+                    Log("vlakna hry: citac GPU procesu hry na uzlu %ld selhal (NTSTATUS 0x%08lX, %u x) - novy handle procesu %s%s",
+                        node, (unsigned long)st, s_gpFails, h2 ? "otevren" : "nejde otevrit",
+                        a2 >= 0.0 ? ", citac zase jde" : h2 ? " (citac dal nejde, zkusi se znovu za 2 s)" : "");
+                }
+                if (a2 >= 0.0) {
+                    HANDLE old = g_gtGameProc;
+                    g_gtGameProc = h2;  // stary handle nezavirat: vlakno mereni ho muze prave pouzivat (nejvys par handlu za beh)
+                    (void)old;
+                    a = a2;
+                    s_gpFails = 0;
+                    g_gt.nodeMs = -1.0;  // prvni rozdil s novym handlem zahodit
+                } else if (h2) {
+                    CloseHandle(h2);
+                }
+            }
+        }
         double b = hp ? GtNodeMs(q, node, hp) : -1.0;
         if (hp && b < 0.0) {
             const LONG st = g_gtKmtLast;

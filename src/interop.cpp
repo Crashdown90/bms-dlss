@@ -41,6 +41,8 @@
 #include "dxvk_interop.h"  // ID3D9VkInteropTexture, ID3D9VkInteropDevice (DXVK v3.1.1)
 #include "interop.h"
 
+void Tl_Add(char t, uint64_t id, uint64_t a, uint64_t b);  // present.cpp (ladici casova osa GPU)
+
 namespace {
 
 #define VK_DEV_FUNCS(X)                                                                                         \
@@ -1488,6 +1490,8 @@ static bool SceneEnd(const SceneEndInfo& in) {
                 VK_SUCCESS &&
             t[1] >= t[0] && t[2] >= t[1] && t[3] >= t[2]) {
             g_stGpuA.add((double)(t[1] - t[0]) * g_tsMs);
+            Tl_Add('A', g_frameValue, t[0], t[1]);
+            Tl_Add('B', g_frameValue, t[2], t[3]);
             g_stGpuAB.add((double)(t[2] - t[1]) * g_tsMs);
             g_stGpuB.add((double)(t[3] - t[2]) * g_tsMs);
         }

@@ -586,6 +586,19 @@ static PFN_ResetEx o_ResetEx;
 static PFN_VBLock o_VBLock;
 static PFN_IBLock o_IBLock;
 
+// Release zarizeni (vtable[2]): jen kdyz mod prepnul rezim monitoru ([present] FgModeSwitch, src/modeswitch.inl) -
+// posledni Release hry = rezim monitoru zpet. Jinak se nehookuje (beze zmeny proti driv).
+typedef ULONG(STDMETHODCALLTYPE* PFN_DevRelease)(IDirect3DDevice9*);
+static PFN_DevRelease o_DevRelease;
+static ULONG STDMETHODCALLTYPE H_DevRelease(IDirect3DDevice9* d) {
+    const ULONG r = o_DevRelease(d);
+    if (!r) Present_OnDeviceRelease(d);  // (jen porovnani adresy, zarizeni uz muze byt pryc)
+    return r;
+}
+void Proxy_HookDeviceRelease(IDirect3DDevice9* d) {
+    if (d) HookVtbl(d, 2, (PFN_DevRelease)H_DevRelease, o_DevRelease, "Device::Release");
+}
+
 // ---------------------------------------------------------------------------
 // Informace o vertex shaderech z CTAB
 // ---------------------------------------------------------------------------
@@ -1775,6 +1788,7 @@ enum OsdWhat {
     OSD_FAIL_BRIDGE, // most (DLSS / FSR) se za behu vypnul chybou
     OSD_SAFESTART,   // minule spusteni skoncilo chybou GPU / padem: FG pro tento start vypnuta ([fg] SafeStart)
     OSD_DXVK,        // DXVK hry chybi nebo ma neznamou verzi
+    OSD_BLIND,       // slepy test plynulosti ([debug] BlindTest)
     OSD_RENDER,      // zmena renderu za behu (mat_viewportscale, F4 usporny rezim): text v g_osdRender
     OSD_REPORT,      // menu: hlaseni chyby ulozeno
     OSD_REPORT_FAIL, // menu: hlaseni chyby nejde ulozit
@@ -1782,6 +1796,7 @@ enum OsdWhat {
     OSD_COUNT
 };
 static void OsdNotify(int what);  // src\menu.inl
+static void OsdBlindOff();
 static wchar_t g_osdRender[96];   // text OSD_RENDER
 static bool g_osdFgRetry;         // OSD_FAIL_FG: jen casovy limit startu - FG jde zkusit znovu (vyp / zap v menu)
 static inline void SrcNotify(Src src, int what) {
@@ -2390,6 +2405,8 @@ static void FailNotesFrameEnd() {
         OsdNotify(OSD_FAIL_FG);
     }
     if (Present_TakeFgSubstNote()) OsdNotify(OSD_FG_SUBST);
+    if (Present_BlindText()[0]) OsdNotify(OSD_BLIND);
+    else OsdBlindOff();
     if (Interop_TakeFailNote()) OsdNotify(OSD_FAIL_BRIDGE);
     if (const int r = g_reportDone.exchange(0)) OsdNotify(r);
     // Upozorneni pri startu: az po nacteni okna hry (~300 snimku), DXVK pred bezpecnym startem
@@ -5068,6 +5085,14 @@ static LONG WINAPI CrashUef(EXCEPTION_POINTERS* ep) {
         CrashWrite(g_crashBuf);
         InterlockedExchange(&g_crashBusy, 0);
     }
+    // Rezim monitoru, ktery prepnul mod ([present] FgModeSwitch), zpet na plochu (CDS_FULLSCREEN nezarucuje navrat pri
+    // konci procesu)
+    long rr = 0;
+    if (Present_CrashRestore(&rr)) {
+        char b[128];
+        snprintf(b, sizeof b, "PAD: rezim monitoru modu vracen na plochu (ChangeDisplaySettingsEx %ld)", rr);
+        CrashWrite(b);
+    }
     return g_prevUef ? g_prevUef(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -5314,6 +5339,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     } else if (reason == DLL_PROCESS_DETACH) {
         g_procExiting = reserved != nullptr;
         Log("konec, snimku: %llu", (unsigned long long)g_frame);
+        Present_Shutdown(reserved != nullptr);  // rezim monitoru modu ([present] FgModeSwitch) zpet, pokud jeste plati
         MenuShutdown(reserved != nullptr);  // hacky klavesnice ukazuji do teto DLL (reserved != 0: konec procesu)
         CrashLogRemove();
         std::unique_lock<std::mutex> lk(g_logMx, std::defer_lock);

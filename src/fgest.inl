@@ -224,14 +224,17 @@ static void FeFinish(LONGLONG now) {
     S.pend = false;
     const LONGLONG q1s = g_qpf.QuadPart, q03 = q1s * 3 / 10;
     const bool off = S.from == FE_GEN;  // vypnuti generovani (jinak zapnuti)
+    // v103k44m3: po zapnuti generovani okno 1,0-2,0 s (driv 0,3-1,3 s): zlomkovy zamek se zapoji ~0,3-0,5 s po zapnuti,
+    // okno "generuje" pak melo vzdy zmenu stupne a vzorek kG z zapnuti nebyl nikdy (prepnuti 17, platnych 0)
+    const LONGLONG aA = S.to == FE_GEN ? S.t0 + q1s : S.t0 + q03;
     const FeWin wb = FeWindow(true, S.t0 - q1s - q03, S.t0 - q03, S.from);
-    const FeWin wa = FeWindow(false, S.t0 + q03, S.t0 + q1s + q03, S.to);
+    const FeWin wa = FeWindow(false, aA, aA + q1s, S.to);
     const FeWin& g = off ? wb : wa;
     const FeWin& r = off ? wa : wb;
     const int mi = g.mode == BMSD_FG_DLSSGADAPT ? 1 : 0;
     const double qms = (double)q1s / 1000.0;
     const double durB = wb.n ? (double)(S.t0 - q03 - wb.first) / qms : 0.0;
-    const double durA = wa.n ? (double)(wa.last - (S.t0 + q03)) / qms : 0.0;
+    const double durA = wa.n ? (double)(wa.last - aA) / qms : 0.0;
     // platnost: okna pokryta, stav beze zmeny, bez pauzy, okno hry v popredi, stupen zamku beze zmeny
     const char* bad = nullptr;
     if (wb.n < 15 || durB < 950.0 || !wb.stOk) bad = "kratky stav pred prepnutim";
@@ -373,6 +376,7 @@ static void FgEstFrame(LONGLONG now, LONGLONG sleptQ) {
         S.fore = ScForeground();
         CURSORINFO ci = {sizeof ci};
         S.curVis = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);  // hra kurzor skryva, menu hry a konzole ne
+        if (S.curVis || g_menuOpenNow) g_qualEvQ = now;
     }
     float c = 0.0f, ce = 0.0f, cm = 0.0f;
     if (g_sh && g_sh->fgCostCount && FgIsAdapt((int)g_sh->fgCostMode)) {
@@ -398,7 +402,7 @@ static void FgEstFrame(LONGLONG now, LONGLONG sleptQ) {
     f.rc = ts.rendCpu;
     f.wr = ts.wRend;
     f.ws = ts.sleep;
-    f.gs = gsOk ? S.gsv : 0.0f;
+    f.gs = gsOk && !(g_gpuFailTest & 2) ? S.gsv : 0.0f;  // [debug] GpuFailTest bit 1: casove znacky chybi
     f.gsNew = gsq != f0Seq ? 1 : 0;
     f.gb = ts.gpuBusy;
     f.grd = (uint8_t)((g_rgBg || g_rgProt ? 1u : 0u) | (g_menuOpenNow ? 2u : 0u) | (S.curVis ? 4u : 0u));
@@ -443,7 +447,7 @@ static void FgEstFrame(LONGLONG now, LONGLONG sleptQ) {
         S.stSince = now;
     }
     S.why = why;
-    if (S.pend && now - S.t0 >= q1s * 13 / 10) FeFinish(now);
+    if (S.pend && now - S.t0 >= (S.to == FE_GEN ? q1s * 20 / 10 : q1s * 13 / 10)) FeFinish(now);
     FgPrefFrame(now);
 }
 
@@ -508,9 +512,11 @@ static void FgEstLog(double el) {
                          base0 > 0.0 && outFps > 0.0 ? (outFps / base0 - 1.0) * 100.0 : 0.0);
             }
             snprintf(body, sizeof body,
-                     "omezeni %s (GPU hotovo %.2f ms, snimek bez spanku %.2f ms, interval %.2f ms) | bez FG odhad: hra omezena "
+                     "omezeni %s (GPU hotovo %.2f ms, snimek bez spanku %.2f ms, interval %.2f ms) | bez FG odhad%s: hra omezena "
                      "GPU %.1f FPS, omezena CPU %.1f FPS -> %.1f (dnesni odhad helperu %.1f) | zisk: vystup %.1f / bez FG %.1f = %+.0f %% | %s",
-                     cpu ? "CPU" : "GPU", gd, busy, dt, bG, bC, b, dnes, outFps, base,
+                     cpu ? "CPU" : "GPU", gd, busy, dt,
+                     // v103k44m3: se zamkem limiter spi a snimek bez spanku je jen prace vlakna renderu (319-926 FPS) - jen 0b
+                     g_adLockWord ? " (krok 0, se zamkem neplatny - plati 0b)" : "", bG, bC, b, dnes, outFps, base,
                      base > 0.0 && outFps > 0.0 ? (outFps / base - 1.0) * 100.0 : 0.0, b0);
         } else if (st == FE_REAL && S.n[FE_REAL]) {
             const double dt = S.sDt[FE_REAL] / S.n[FE_REAL], busy = S.sBusy[FE_REAL] / S.n[FE_REAL];

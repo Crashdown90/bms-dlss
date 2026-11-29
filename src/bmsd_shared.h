@@ -235,10 +235,15 @@ static_assert(sizeof(BmsdShared) == 896, "BmsdShared");
 // M znovu pouzije az pri helperAck >= M (na GPU pak ceka semDone >= M); helper bere vzdy jen posledni zverejneny
 // snimek.
 #define BMSD_PRESENT_MAGIC 0x50534D42u  // "BMSP"
-#define BMSD_PRESENT_VERSION 12  // 12 = libovolny cil vystupu (outCapMilli, fronta obrazu presenteru gpQ*), 11 = preference adaptivnich rezimu (adaptPref), 10 =obsah zobrazovaneho slotu pro mereni latence (gpRealQpc), 9 = cena generatoru a duvod prepnuti adaptivniho rezimu (fgCost*, adaptReason), 8 = cisla helperu pro samokontroly (sc*), 7 = zobrazeni v procesu hry (gp*), 3 = HUD-less vstup FG (K5, hudless[]), 4 = nasobek FG 2x / 3x / 4x a citace snimku,
+#define BMSD_PRESENT_VERSION 13  // 13 = predstih prvniho generovaneho (genLeadUs), 12 = libovolny cil vystupu (outCapMilli, fronta obrazu presenteru gpQ*), 11 = preference adaptivnich rezimu (adaptPref), 10 =obsah zobrazovaneho slotu pro mereni latence (gpRealQpc), 9 = cena generatoru a duvod prepnuti adaptivniho rezimu (fgCost*, adaptReason), 8 = cisla helperu pro samokontroly (sc*), 7 = zobrazeni v procesu hry (gp*), 3 = HUD-less vstup FG (K5, hudless[]), 4 = nasobek FG 2x / 3x / 4x a citace snimku,
                                 // 5 = FG zap / vyp za behu (restartSeq), 6 = adaptivni FSR FG (adapt*)
 #define BMSD_PRESENT_IMAGES 3
-#define BMSD_GP_IMAGES 5  // od verze 12 (driv 3): fronta obrazu pri vysokem cili vystupu
+// BmsdPresentShared::abFlags
+#define BMSD_GPF_DIRECT 2u   // proxy cte vystupy generatoru primo (gpOut), bez kopie helperu
+#define BMSD_GPF_LATE 4u     // rozvrh A pocita se skutecnym zpozdenim zobrazeni (gpLateUs)
+#define BMSD_GPF_BURST 32u   // cela polozka zverejnena naraz po dokonceni generatoru
+#define BMSD_GPF_TL 256u     // ladici zaznam casove osy
+#define BMSD_GP_IMAGES 8  // od verze 13 (driv 5, 3): fronta obrazu pri vysokem cili vystupu
 
 // BmsdPresentShared::helperState
 enum {
@@ -433,9 +438,29 @@ struct BmsdPresentShared {
     uint64_t gpQReal[BMSD_GP_IMAGES];
     uint32_t gpQFlags[BMSD_GP_IMAGES];
     uint32_t gpQueue;           // proxy: 1 = zobrazovat po poradi (rucni cil nad stropem VRR)
+    // ---- Od verze 13 ----
+    uint32_t genLeadUs;         // proxy: predstih prvniho generovaneho obrazu pevneho nasobku (mikrosekundy), 0 = hned
+    uint32_t abFlags;           // proxy: cesta zobrazeni (BMSD_GPF_*), 0 = jako do verze 12
+    // Cela polozka naraz: helper po dokonceni generatoru ohlasi vsechny jeji obrazy (seq posledniho | generace << 48), proxy je
+    // hned zkopiruje do swapchainu a cas zobrazeni prijde s gpPub. gpQSeq[k] = seq, ktery helper k zobrazeni opravdu
+    // zverejnil (jiny = obraz zahozen).
+    uint64_t gpPre;
+    uint64_t gpQSeq[BMSD_GP_IMAGES];
+    // Prime cteni vystupu generatoru (bez kopie do gpImg): vystupni obrazy helperu [slot][0..4 = generovane, 5 = skutecny]
+    // a semafor dokonceni prace generatoru. gpQSrc[k]: 0 = gpImg[k], jinak 1 + slot * 8 + index; gpQEval[k] = hodnota
+    // semaforu, od ktere je obraz hotovy.
+    BmsdImage gpOut[4][6];
+    uint64_t gpEvalHandle;
+    uint64_t gpQEval[BMSD_GP_IMAGES];
+    uint32_t gpQSrc[BMSD_GP_IMAGES];
+    int32_t gpOutGen, gpOutProxyGen;  // generace handle (helper), importovana generace (proxy)
+    uint32_t gpLateUs;                // proxy: o kolik (95. percentil, us) byvaji obrazy na displeji po cilovem case
+    uint32_t adaptMaxMul;             // proxy: nejvyssi nasobek adaptivnich rezimu ([fg] AutoMaxMultiplier), 0 = 6
+    uint32_t gpN, gpRes2;             // helper: kolik mist kruhu gpImg / gpQ* se pouziva (5 = kopie pres gpImg jako verze 12, 8 = prime cteni)
+    uint64_t gpItemSeq;               // helper: do tohoto seq (| generace << 48) je o vsech ohlasenych obrazech rozhodnuto (zverejneny / zahozeny)
 };
 #pragma pack(pop)
-static_assert(sizeof(BmsdPresentShared) == 1496, "BmsdPresentShared");
+static_assert(sizeof(BmsdPresentShared) == 2640, "BmsdPresentShared");
 
 // BmsdPresentShared::adaptReason (dolni bajt)
 enum {

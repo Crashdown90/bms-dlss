@@ -1804,6 +1804,7 @@ static void LogVram(const char* when) {
 // Mereni GPU casu (casova razitka)
 // ---------------------------------------------------------------------------
 // Precte vysledky slotu s (volat az kdyz je jeho fence signalizovana).
+static void TlAdd(char t, uint64_t id, uint64_t a, uint64_t b);  // fg.inl (ladici casova osa GPU)
 static void CollectTimestamps(int s) {
     const uint32_t m = g_tsMask[s];
     g_tsMask[s] = 0;
@@ -1835,6 +1836,7 @@ static void CollectTimestamps(int s) {
                 prev = i;
             }
         const double tot = seg(kTsStart, kTsEnd);
+        TlAdd('S', 0, t[kTsStart], t[kTsEnd]);
         g_profMs[6] += tot;
         g_profMax = std::max(g_profMax, tot);
         ++g_profN;
