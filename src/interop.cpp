@@ -50,7 +50,7 @@ namespace {
     X(vkBindImageMemory) X(vkGetMemoryWin32HandleKHR) X(vkCreateSemaphore) X(vkDestroySemaphore)               \
     X(vkGetSemaphoreWin32HandleKHR) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) \
     X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImage) X(vkQueueSubmit)   \
-    X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateQueryPool) X(vkCmdResetQueryPool)                X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
+    X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateQueryPool) X(vkCmdResetQueryPool)                X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCmdBlitImage)
 
 struct VkFns {
 #define DECL(n) PFN_##n n = nullptr;
@@ -58,6 +58,7 @@ struct VkFns {
 #undef DECL
     PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties = nullptr;
     // Vulkan 1.2 (timeline z CPU): jen pro nouzovy signal strazce; bez nich jen synchronni rezim
     PFN_vkGetSemaphoreCounterValue vkGetSemaphoreCounterValue = nullptr;
     PFN_vkSignalSemaphore vkSignalSemaphore = nullptr;
@@ -334,6 +335,8 @@ bool InitVk(IDirect3DDevice9* d3d) {
         (PFN_vkGetPhysicalDeviceProperties2)gipa(g_inst, "vkGetPhysicalDeviceProperties2");
     vk.vkGetPhysicalDeviceMemoryProperties =
         (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(g_inst, "vkGetPhysicalDeviceMemoryProperties");
+    vk.vkGetPhysicalDeviceFormatProperties =
+        (PFN_vkGetPhysicalDeviceFormatProperties)gipa(g_inst, "vkGetPhysicalDeviceFormatProperties");
     vk.vkGetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)gdpa(g_dev, "vkGetSemaphoreCounterValue");
     vk.vkSignalSemaphore = (PFN_vkSignalSemaphore)gdpa(g_dev, "vkSignalSemaphore");
     vk.vkWaitSemaphores = (PFN_vkWaitSemaphores)gdpa(g_dev, "vkWaitSemaphores");
@@ -540,6 +543,117 @@ bool FinishAllSlots() {
     return ok;
 }
 
+// Barva sceny v jinem Vulkan formatu nez B8G8R8A8_UNORM: DXVK s upgradem formatu (HDR-mod: d3d9.enableBackBufferUpgrade
+// pro backbuffer = barvu sceny Black Mesa, d3d9.enableRenderTargetUpgrades pro RT) vytvori obraz napr. jako
+// R16G16B16A16_SFLOAT, GetDesc ale dal hlasi D3DFMT_A8R8G8B8. vkCmdCopyImage mezi nim a sdilenym BGRA8 obrazem neni
+// povoleny (jina velikost texelu, vysledek je nesmysl). Takovy format nema sRGB variantu, zapisy hry se
+// SRGBWRITEENABLE jsou v nem linearni: prevod pres vlastni mezi-obraz B8G8R8A8_SRGB (vkCmdBlitImage linearni -> sRGB,
+// pak vkCmdCopyImage stejnych bitu do COLOR_IN; zpet obracene). Helper tak dostane stejna data jako s puvodnim
+// formatem (hodnoty nad 1.0 se orezou jako v BGRA8).
+struct ConvImg {
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+};
+ConvImg g_cvIn, g_cvOut;  // velikost sdilenych obrazu, vznikaji az pri prvnim snimku s jinym formatem
+VkFormat g_cvFmt = VK_FORMAT_UNDEFINED;
+int g_cvState;  // pro g_cvFmt: 0 = nezkouseno, 1 = prevod jde, -1 = nejde (snimky bez zpracovani)
+
+bool FormatHasOpt(VkFormat f, VkFormatFeatureFlags need) {
+    if (!vk.vkGetPhysicalDeviceFormatProperties) return false;
+    VkFormatProperties fp = {};
+    vk.vkGetPhysicalDeviceFormatProperties(g_pd, f, &fp);
+    return (fp.optimalTilingFeatures & need) == need;
+}
+
+// Formaty, na ktere DXVK s upgradem povysuje barvu (zadny nema sRGB variantu)
+bool UpgradedColorFormat(VkFormat f) {
+    return f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_R16G16B16A16_UNORM ||
+           f == VK_FORMAT_R32G32B32A32_SFLOAT || f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+           f == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
+void DestroyConvImg(ConvImg& c) {
+    if (c.img) vk.vkDestroyImage(g_dev, c.img, nullptr);
+    if (c.mem) vk.vkFreeMemory(g_dev, c.mem, nullptr);
+    c = ConvImg();
+}
+
+bool MakeConvImg(ConvImg& c, uint32_t w, uint32_t h) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_B8G8R8A8_SRGB;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    if (vk.vkCreateImage(g_dev, &ci, nullptr, &img) != VK_SUCCESS) return false;
+    c.img = img;
+    VkMemoryRequirements req = {};
+    vk.vkGetImageMemoryRequirements(g_dev, img, &req);
+    VkPhysicalDeviceMemoryProperties mp = {};
+    vk.vkGetPhysicalDeviceMemoryProperties(g_pd, &mp);
+    uint32_t type = UINT32_MAX;
+    for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; ++t)
+        if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            type = t;
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, type};
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (type == UINT32_MAX || vk.vkAllocateMemory(g_dev, &ai, nullptr, &mem) != VK_SUCCESS) return DestroyConvImg(c), false;
+    c.mem = mem;
+    if (vk.vkBindImageMemory(g_dev, img, mem, 0) != VK_SUCCESS) return DestroyConvImg(c), false;
+    return true;
+}
+
+// Pred kopiemi snimku: barva sceny ve formatu f, sdilene obrazy w x h. true = prevod pripraveny (mezi-obrazy existuji).
+bool ConvPrepare(VkFormat f, uint32_t w, uint32_t h) {
+    if (f != g_cvFmt) {
+        g_cvFmt = f;
+        g_cvState = 0;
+    }
+    if (g_cvState < 0) return false;
+    if (g_cvState == 0) {
+        const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        const char* why = !FormatHasOpt(f, blit)                        ? "format neumi blit"
+                          : !FormatHasOpt(VK_FORMAT_B8G8R8A8_SRGB, blit) ? "B8G8R8A8_SRGB neumi blit"
+                                                                          : nullptr;
+        g_cvState = why ? -1 : 1;
+        if (why) {
+            Log("most: barva sceny ma Vulkan format %d (DXVK s upgradem formatu) - %s, snimky bez zpracovani", (int)f,
+                why);
+            return false;
+        }
+        Log("most: barva sceny ma Vulkan format %d (DXVK s upgradem formatu, D3D hlasi A8R8G8B8) - kopie s prevodem "
+            "pres B8G8R8A8_SRGB", (int)f);
+    }
+    if (!g_cvIn.img || !g_cvOut.img) {
+        if (!MakeConvImg(g_cvIn, w, h) || !MakeConvImg(g_cvOut, w, h)) {
+            DestroyConvImg(g_cvIn);
+            DestroyConvImg(g_cvOut);
+            g_cvState = -1;
+            Log("most: mezi-obrazy prevodu barvy %ux%u nejdou vytvorit - snimky bez zpracovani", w, h);
+            return false;
+        }
+        Log("most: mezi-obrazy prevodu barvy %ux%u (B8G8R8A8_SRGB x2)", w, h);
+    }
+    return true;
+}
+
+// Blit 1:1 (stejna velikost, bez filtrace): jen prevod formatu
+void BlitSame(VkCommandBuffer cmd, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t w,
+              uint32_t h) {
+    VkImageBlit b = {};
+    b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    b.srcOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+    b.dstOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+    vk.vkCmdBlitImage(cmd, src, sl, dst, dl, 1, &b, VK_FILTER_NEAREST);
+}
+
 // Sdilene obrazy proxy (obrazy a pameti) zrusit. Volat jen kdyz zadny slot nebezi (FinishSlot).
 void DestroySharedImages() {
     for (SharedImg& s : g_simg) {
@@ -547,6 +661,10 @@ void DestroySharedImages() {
         if (s.mem) vk.vkFreeMemory(g_dev, s.mem, nullptr);
         s = SharedImg();
     }
+    DestroyConvImg(g_cvIn);  // velikost podle sdilenych obrazu: vzniknou znovu s dalsim snimkem
+    DestroyConvImg(g_cvOut);
+    g_cvFmt = VK_FORMAT_UNDEFINED;  // i po selhani prevodu (-1) zkusit znovu s novymi sdilenymi obrazy
+    g_cvState = 0;
     g_resW = g_resH = 0;
 }
 
@@ -1435,7 +1553,8 @@ static bool SceneEnd(const SceneEndInfo& in) {
 
     // Vulkan obrazy DXVK (pred zamcenim fronty - jde o volani D3D9 objektu)
     VkImageLayout colL = VK_IMAGE_LAYOUT_GENERAL;
-    VkImage colImg = GetVkImage(in.color, &colL);
+    VkFormat colFmt = VK_FORMAT_UNDEFINED;
+    VkImage colImg = GetVkImage(in.color, &colL, &colFmt);
     if (g_simg[BMSD_IMG_DEPTH_IN].fmt != g_depthFmt) dsImg = VK_NULL_HANDLE;  // kopie jen mezi stejnymi formaty
     // MV pohyblivych objektu: cil OBJMV proxy, jen kdyz se do nej v tomto snimku kreslilo (jinak 59 MB kopie zbytecne)
     VkImageLayout objL = VK_IMAGE_LAYOUT_GENERAL;
@@ -1449,9 +1568,22 @@ static bool SceneEnd(const SceneEndInfo& in) {
     VkImage maskImg = VK_NULL_HANDLE;
     if (in.mask && in.maskDraws && g_simg[BMSD_IMG_MASK_IN].w == w && g_simg[BMSD_IMG_MASK_IN].h == h &&
         SUCCEEDED(in.mask->GetDesc(&dd)) && dd.Width == w && dd.Height == h &&
-        dd.Format == D3DFMT_A8R8G8B8 && dd.MultiSampleType == D3DMULTISAMPLE_NONE)
-        maskImg = GetVkImage(in.mask, &maskL);
+        dd.Format == D3DFMT_A8R8G8B8 && dd.MultiSampleType == D3DMULTISAMPLE_NONE) {
+        VkFormat maskFmt = VK_FORMAT_UNDEFINED;
+        maskImg = GetVkImage(in.mask, &maskL, &maskFmt);
+        if (maskImg && UpgradedColorFormat(maskFmt)) {  // RT proxy povyseny DXVK s upgradem formatu
+            static bool s_loggedMaskFmt;
+            if (!s_loggedMaskFmt) {
+                s_loggedMaskFmt = true;
+                Log("most: maska reaktivity ma Vulkan format %d (ne B8G8R8A8) - snimky bez masky", (int)maskFmt);
+            }
+            maskImg = VK_NULL_HANDLE;
+        }
+    }
     if (!colImg) return false;
+    // Barva sceny v povysenem formatu (DXVK s upgradem formatu): kopie s prevodem, jinak beze zmeny vkCmdCopyImage
+    const bool conv = UpgradedColorFormat(colFmt);
+    if (conv && !ConvPrepare(colFmt, w, h)) return false;
     if (maskImg && !g_loggedMask) {
         g_loggedMask = true;
         Log("most: maska reaktivity: MASKA=0x%llX (layout %d), prvni kopie (%u draw)", (unsigned long long)maskImg,
@@ -1516,9 +1648,12 @@ static bool SceneEnd(const SceneEndInfo& in) {
     {
         // Sdilene vstupy se helperu predavaji vsechny kazdy snimek (i OBJMV_IN bez kopie a LINDEPTH_IN, do ktereho se
         // uz nekopiruje: helper obrazy prebira a vraci v jedne smycce, obsah bez kopie necte - objMvCount = 0).
-        VkImageMemoryBarrier pre[10];
+        VkImageMemoryBarrier pre[11];
         uint32_t n = 0;
         pre[n++] = Barrier(colImg, COLOR, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, colL, colSrcL);
+        if (conv)  // mezi-obraz: obsah z minula se nepouziva (UNDEFINED), cteni minuleho snimku musi dobehnout
+            pre[n++] = Barrier(g_cvIn.img, COLOR, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, GEN);
         if (dsImg)
             pre[n++] = Barrier(dsImg, DS, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, dsL, dsSrcL);
         if (objImg)
@@ -1537,7 +1672,16 @@ static bool SceneEnd(const SceneEndInfo& in) {
 
         // Jen render (cast A: cely obraz; cast B: sub-rect od (0, 0), mimo nej je v povrchu hry stary obsah)
         VkImageCopy rc = CopyRegion(COLOR, rw, rh);
-        vk.vkCmdCopyImage(cmd, colImg, colSrcL, g_simg[BMSD_IMG_COLOR_IN].img, GEN, 1, &rc);
+        if (!conv) {
+            vk.vkCmdCopyImage(cmd, colImg, colSrcL, g_simg[BMSD_IMG_COLOR_IN].img, GEN, 1, &rc);
+        } else {  // linearni -> sRGB do mezi-obrazu, pak stejne bity do COLOR_IN (B8G8R8A8_UNORM)
+            BlitSame(cmd, colImg, colSrcL, g_cvIn.img, GEN, rw, rh);
+            VkImageMemoryBarrier cb = Barrier(g_cvIn.img, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                              VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN);
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                    0, nullptr, 1, &cb);
+            vk.vkCmdCopyImage(cmd, g_cvIn.img, GEN, g_simg[BMSD_IMG_COLOR_IN].img, GEN, 1, &rc);
+        }
         if (dsImg) {
             VkImageCopy rd = CopyRegion(VK_IMAGE_ASPECT_DEPTH_BIT, rw, rh);
             vk.vkCmdCopyImage(cmd, dsImg, dsSrcL, g_simg[BMSD_IMG_DEPTH_IN].img, GEN, 1, &rd);
@@ -1654,15 +1798,26 @@ static bool SceneEnd(const SceneEndInfo& in) {
     if (g_qpool) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qpool, s * 4 + 2);
     {
         VkImage outImg = g_simg[BMSD_IMG_COLOR_OUT].img;
-        VkImageMemoryBarrier pre[2] = {
+        VkImageMemoryBarrier pre[3] = {
             Barrier(outImg, COLOR, 0, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN, EXT, g_qf),
             Barrier(colImg, COLOR, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    colL, colDstL)};
+                    colL, colDstL),
+            Barrier(g_cvOut.img, COLOR, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
         vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                                nullptr, 0, nullptr, 2, pre);
+                                nullptr, 0, nullptr, conv ? 3 : 2, pre);
         // Vystup helperu je vzdy cely obraz W x H: v casti B prepise celou barvu sceny (misto enginoveho roztazeni)
         VkImageCopy rc = CopyRegion(COLOR, w, h);
-        vk.vkCmdCopyImage(cmd, outImg, GEN, colImg, colDstL, 1, &rc);
+        if (!conv) {
+            vk.vkCmdCopyImage(cmd, outImg, GEN, colImg, colDstL, 1, &rc);
+        } else {  // stejne bity do mezi-obrazu B8G8R8A8_SRGB, pak blit sRGB -> linearni do barvy sceny
+            vk.vkCmdCopyImage(cmd, outImg, GEN, g_cvOut.img, GEN, 1, &rc);
+            VkImageMemoryBarrier cb = Barrier(g_cvOut.img, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                              VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN);
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                    0, nullptr, 1, &cb);
+            BlitSame(cmd, g_cvOut.img, GEN, colImg, colDstL, w, h);
+        }
         VkImageMemoryBarrier post[2] = {
             Barrier(outImg, COLOR, 0, 0, GEN, GEN, g_qf, EXT),
             Barrier(colImg, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,

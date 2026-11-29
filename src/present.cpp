@@ -62,6 +62,8 @@
 #include "present.h"
 
 bool g_lcWantFirst;  // src/latchain.inl, vlakno renderu: ceka se na prvni volani zarizeni po uvolneni snimku
+unsigned Proxy_MainDrawSeq();  // proxy.cpp: pocitadlo drawu hlavniho zarizeni (roste stale)
+void SdrEncodeRelease(bool destroy);
 
 namespace {
 
@@ -338,10 +340,12 @@ void Redirect(D3DPRESENT_PARAMETERS* pp, HWND hidden) {
     X(vkBindImageMemory) X(vkGetMemoryWin32HandleKHR) X(vkCreateSemaphore) X(vkGetSemaphoreWin32HandleKHR)     \
     X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)           \
     X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImage) X(vkQueueSubmit) X(vkCreateFence)        \
-    X(vkWaitForFences) X(vkResetFences) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR)
+    X(vkWaitForFences) X(vkResetFences) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkCmdBlitImage)    \
+    X(vkDestroyFence)
 #define P_INST_FUNCS(X)                                                                                           \
     X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateWin32SurfaceKHR)          \
-    X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR)
+    X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR)  \
+    X(vkGetPhysicalDeviceFormatProperties)
 
 struct {
 #define DECL(n) PFN_##n n = nullptr;
@@ -383,6 +387,15 @@ bool g_hlRTFailLogged;
 ULONGLONG g_hlRTRetryTick;  // po selhani CreateRenderTarget (malo VRAM) dalsi pokus az po tomto case (ne kazdy snimek)
 uint32_t g_w, g_h;
 VkFormat g_fmt = VK_FORMAT_UNDEFINED;
+// Backbuffer v povysenem formatu (DXVK HDR-mod d3d9.enableBackBufferUpgrade: napr. R16G16B16A16_SFLOAT, GetDesc dal
+// hlasi A8R8G8B8; zapisy hry se SRGBWRITEENABLE v nem jsou linearni). Generatory FG chteji BGRA8 / RGBA8 v sRGB:
+// sdilene obrazy (g_fmt) pak vzniknou jako B8G8R8A8_UNORM a kopie jde pres vlastni mezi-obraz B8G8R8A8_SRGB
+// (vkCmdBlitImage linearni -> sRGB, pak vkCmdCopyImage stejnych bitu). g_bbFmt = skutecny format backbufferu,
+// g_bbFmt != g_fmt = kopie s prevodem.
+VkFormat g_bbFmt = VK_FORMAT_UNDEFINED;
+PImg g_cvBb, g_cvHl;  // mezi-obrazy prevodu backbufferu a HUD-less (jen s prevodem)
+UINT g_hlBadW, g_hlBadH;  // HUD-less RT teto velikosti ma jiny Vulkan format nez backbuffer: HUD-less se nepouziva
+bool g_seVisible;  // [debug] HdrSdrEncode: tento Present zobrazuje DXVK (OffTarget / FallbackTarget), ne presenter FG
 VkSemaphore g_semReady, g_semDone;
 VkCommandPool g_pool;
 VkCommandBuffer g_cmd[K];
@@ -978,9 +991,94 @@ void DestroyImages() {
             if (p.mem) vk.vkFreeMemory(g_dev, p.mem, nullptr);
             p = PImg();
         }
+    for (PImg* p : {&g_cvBb, &g_cvHl}) {
+        if (p->img) vk.vkDestroyImage(g_dev, p->img, nullptr);
+        if (p->mem) vk.vkFreeMemory(g_dev, p->mem, nullptr);
+        *p = PImg();
+    }
     g_hlImages = false;
     if (g_sh) g_sh->hudlessImages = 0;
     g_w = g_h = 0;
+    g_bbFmt = VK_FORMAT_UNDEFINED;
+}
+
+// Formaty, na ktere DXVK s upgradem povysuje backbuffer / RT (zadny nema sRGB variantu)
+bool UpgradedColorFormat(VkFormat f) {
+    return f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_R16G16B16A16_UNORM ||
+           f == VK_FORMAT_R32G32B32A32_SFLOAT || f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+           f == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
+bool FormatHasOpt(VkFormat f, VkFormatFeatureFlags need) {
+    VkFormatProperties fp = {};
+    vk.vkGetPhysicalDeviceFormatProperties(g_pd, f, &fp);
+    return (fp.optimalTilingFeatures & need) == need;
+}
+
+// Vlastni obraz proxy bez exportu (mezi-obraz prevodu formatu)
+bool MakeOwnImage(PImg& p, uint32_t w, uint32_t h, VkFormat fmt, const VkPhysicalDeviceMemoryProperties& mp) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    if (vk.vkCreateImage(g_dev, &ci, nullptr, &img) != VK_SUCCESS) return false;
+    p.img = img;
+    VkMemoryRequirements req = {};
+    vk.vkGetImageMemoryRequirements(g_dev, p.img, &req);
+    uint32_t type = UINT32_MAX;
+    for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; ++t)
+        if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            type = t;
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, type};
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (type == UINT32_MAX || vk.vkAllocateMemory(g_dev, &ai, nullptr, &mem) != VK_SUCCESS) return false;
+    p.mem = mem;
+    return vk.vkBindImageMemory(g_dev, p.img, p.mem, 0) == VK_SUCCESS;
+}
+
+// Kopie src -> dst (sdileny obraz B8G8R8A8_UNORM) pres mezi-obraz B8G8R8A8_SRGB: blit linearni -> sRGB, pak stejne bity.
+// Bariery src a dst resi volajici (src ve srcL pro cteni, dst v GENERAL pro zapis).
+void ConvCopy(VkCommandBuffer cmd, VkImage src, VkImageLayout srcL, VkImage cvImg, VkImage dst) {
+    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageMemoryBarrier b = Barrier(cvImg, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                     VK_IMAGE_LAYOUT_UNDEFINED, GEN);  // obsah z minula se nepouziva
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &b);
+    VkImageBlit bl = {};
+    bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl.srcOffsets[1] = {(int32_t)g_w, (int32_t)g_h, 1};
+    bl.dstOffsets[1] = {(int32_t)g_w, (int32_t)g_h, 1};
+    vk.vkCmdBlitImage(cmd, src, srcL, cvImg, GEN, 1, &bl, VK_FILTER_NEAREST);
+    b = Barrier(cvImg, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN);
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &b);
+    VkImageCopy rc = {};
+    rc.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    rc.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    rc.extent = {g_w, g_h, 1};
+    vk.vkCmdCopyImage(cmd, cvImg, GEN, dst, GEN, 1, &rc);
+}
+
+// Vulkan format povrchu D3D9 (interop); UNDEFINED = nezjisteno
+VkFormat SurfVkFormat(IDirect3DSurface9* s) {
+    VkImage img = VK_NULL_HANDLE;
+    VkImageLayout l = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ID3D9VkInteropTexture* tex = nullptr;
+    if (s && SUCCEEDED(s->QueryInterface(__uuidof(ID3D9VkInteropTexture), (void**)&tex)) && tex) {
+        if (FAILED(tex->GetVulkanImageInfo(&img, &l, &ci))) ci.format = VK_FORMAT_UNDEFINED;
+        tex->Release();
+    }
+    return ci.format;
 }
 
 // HUD-less RT v D3D9 (vlastni povrch; pred Resetem a v zaloze uvolnit - kopie nad nim musi dobehnout)
@@ -1037,13 +1135,39 @@ bool MakeSharedImage(PImg& p, BmsdImage& bi, uint32_t w, uint32_t h, VkFormat fm
     return bi.handle != 0;
 }
 
-bool CreateImages(uint32_t w, uint32_t h, VkFormat fmt) {
+// Backbuffer povyseny DXVK s upgradem formatu: D3D hlasi 8bitovy format, Vulkan obraz ma povyseny format. Nativni
+// 10bitovy backbuffer (A2R10G10B10 na standardnim DXVK) se nepovazuje za povyseny a kopiruje se beze zmeny.
+bool UpgradedBackbuffer(D3DFORMAT d3dFmt, VkFormat vkFmt) {
+    return (d3dFmt == D3DFMT_A8R8G8B8 || d3dFmt == D3DFMT_X8R8G8B8) && UpgradedColorFormat(vkFmt);
+}
+
+bool CreateImages(uint32_t w, uint32_t h, VkFormat bbFmt, D3DFORMAT d3dFmt) {
     if (!FinishAll()) return Log("prezentace: kopie nedobehly pred novymi obrazy"), false;
     DestroyImages();
     VkPhysicalDeviceMemoryProperties mp = {};
     vk.vkGetPhysicalDeviceMemoryProperties(g_pd, &mp);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (cfg.inMain) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;  // FG: generator cte backbuffer primo z obrazu
+    // Povyseny backbuffer: sdilene obrazy B8G8R8A8_UNORM + mezi-obrazy prevodu (bez blitu jako drive ve formatu
+    // backbufferu)
+    VkFormat fmt = bbFmt;
+    if (UpgradedBackbuffer(d3dFmt, bbFmt)) {
+        const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if (FormatHasOpt(bbFmt, blit) && FormatHasOpt(VK_FORMAT_B8G8R8A8_SRGB, blit)) {
+            fmt = VK_FORMAT_B8G8R8A8_UNORM;
+            if (!MakeOwnImage(g_cvBb, w, h, VK_FORMAT_B8G8R8A8_SRGB, mp) ||
+                (cfg.inMain && cfg.hudless && !MakeOwnImage(g_cvHl, w, h, VK_FORMAT_B8G8R8A8_SRGB, mp))) {
+                Log("prezentace: CHYBA - mezi-obrazy prevodu backbufferu %ux%u nejdou vytvorit", w, h);
+                DestroyImages();
+                return false;
+            }
+            Log("prezentace: backbuffer ma Vulkan format %d (DXVK s upgradem formatu) - kopie s prevodem pres "
+                "B8G8R8A8_SRGB do B8G8R8A8_UNORM", (int)bbFmt);
+        } else {
+            Log("prezentace: backbuffer ma Vulkan format %d (DXVK s upgradem formatu), prevod nejde (blit) - sdilene "
+                "obrazy v nem", (int)bbFmt);
+        }
+    }
     bool ok = true;
     for (int i = 0; i < K && ok; ++i) ok = MakeSharedImage(g_img[i], g_sh->img[i], w, h, fmt, usage, mp);
     if (!ok) {
@@ -1074,6 +1198,7 @@ bool CreateImages(uint32_t w, uint32_t h, VkFormat fmt) {
     g_w = w;
     g_h = h;
     g_fmt = fmt;
+    g_bbFmt = bbFmt;
     g_sh->width = w;
     g_sh->height = h;
     MemoryBarrier();
@@ -1276,6 +1401,7 @@ void FallbackRetry(const char* reason) {
 }
 
 HWND FallbackTarget() {
+    g_seVisible = true;
     if (g_direct) {
         g_dxvkOnGame = true;
         return g_gameWnd;
@@ -1308,6 +1434,7 @@ bool PresenterWanted() { return !cfg.inMain || cfg.fgForce || g_fgMode != BMSD_F
 
 // Cil DXVK s vypnutym presenterem: okno hry (nebo s [fg] OffTarget=1 dcerine okno proxy pres jeho klientskou plochu)
 HWND OffTarget() {
+    g_seVisible = true;
     if (g_direct) {
         g_dxvkOnGame = true;
         return g_gameWnd;
@@ -1476,10 +1603,10 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
         Fallback(!bbImg ? "backbuffer bez Vulkan obrazu (interop)" : "backbuffer s MSAA (spike neumi resolve)");
         return false;
     }
-    if (desc.Width != g_w || desc.Height != g_h || bbInfo.format != g_fmt) {
+    if (desc.Width != g_w || desc.Height != g_h || bbInfo.format != g_bbFmt) {
         Log("prezentace: backbuffer %ux%u, D3DFMT %d, VkFormat %d, layout %d", desc.Width, desc.Height,
             (int)desc.Format, (int)bbInfo.format, (int)bbL);
-        if (!CreateImages(desc.Width, desc.Height, bbInfo.format)) {
+        if (!CreateImages(desc.Width, desc.Height, bbInfo.format, desc.Format)) {
             bb->Release();
             Fallback("sdilene obrazy nejdou vytvorit");
             return false;
@@ -1495,13 +1622,13 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
             if (FAILED(tex->GetVulkanImageInfo(&hlImg, &hlL, &hi))) hlImg = VK_NULL_HANDLE;
             tex->Release();
         }
-        if (hlImg && (hi.extent.width != g_w || hi.extent.height != g_h || hi.format != g_fmt ||
-                      hi.samples != VK_SAMPLE_COUNT_1_BIT)) {
+        if (hlImg && (hi.extent.width != g_w || hi.extent.height != g_h || hi.format != g_bbFmt ||
+                      hi.samples != VK_SAMPLE_COUNT_1_BIT || (g_bbFmt != g_fmt && !g_cvHl.img))) {
             static bool s_logged;
             if (!s_logged) {
                 s_logged = true;
                 Log("prezentace: HUD-less RT %ux%u VkFormat %d nesedi s backbufferem %ux%u VkFormat %d - snimek bez "
-                    "HUD-less", hi.extent.width, hi.extent.height, (int)hi.format, g_w, g_h, (int)g_fmt);
+                    "HUD-less", hi.extent.width, hi.extent.height, (int)hi.format, g_w, g_h, (int)g_bbFmt);
             }
             hlImg = VK_NULL_HANDLE;
         }
@@ -1599,7 +1726,9 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
     rc.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     rc.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     rc.extent = {g_w, g_h, 1};
-    vk.vkCmdCopyImage(cmd, bbImg, srcL, p.img, GEN, 1, &rc);
+    const bool cv = g_bbFmt != g_fmt;  // povyseny backbuffer: prevod do B8G8R8A8_UNORM (sRGB)
+    if (!cv) vk.vkCmdCopyImage(cmd, bbImg, srcL, p.img, GEN, 1, &rc);
+    else ConvCopy(cmd, bbImg, srcL, g_cvBb.img, p.img);
     VkImageMemoryBarrier post[2] = {
         Barrier(bbImg, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, srcL, bbL),
         Barrier(p.img, VK_ACCESS_TRANSFER_WRITE_BIT, 0, GEN, GEN, g_qf, EXT)};
@@ -1614,7 +1743,8 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
                      : Barrier(ph.img, 0, VK_ACCESS_TRANSFER_WRITE_BIT, GEN, GEN, EXT, g_qf)};
         vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
                                 0, nullptr, 2, hpre);
-        vk.vkCmdCopyImage(cmd, hlImg, hsrcL, ph.img, GEN, 1, &rc);
+        if (!cv) vk.vkCmdCopyImage(cmd, hlImg, hsrcL, ph.img, GEN, 1, &rc);
+        else ConvCopy(cmd, hlImg, hsrcL, g_cvHl.img, ph.img);
         VkImageMemoryBarrier hpost[2] = {
             Barrier(hlImg, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, hsrcL,
                     hlL),
@@ -4787,6 +4917,7 @@ bool Present_PrepareReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
 
 void Present_BeforeReset(IDirect3DDevice9* dev) {
     if (!cfg.on || dev != g_vkDev || !g_vkReady) return;
+    SdrEncodeRelease(true);  // [debug] HdrSdrEncode: reference na backbuffer pustit (jinak Reset selze)
     // Reset rusi backbuffer: nase kopie nad nim musi dobehnout a reference pustit
     const bool done = FinishAll();
     if (!done) Log("prezentace: WARN - kopie pro helper pred Resetem nedobehly");
@@ -4821,10 +4952,12 @@ IDirect3DSurface9* Present_HudlessTarget(IDirect3DDevice9* d) {
     }
     if (!g_hlRT) {
         if (g_hlRTRetryTick && GetTickCount64() < g_hlRTRetryTick) return nullptr;
+        if (g_hlBadW == g_w && g_hlBadH == g_h) return nullptr;  // RT by mel jiny Vulkan format nez backbuffer
         IDirect3DSurface9* bb = nullptr;
         D3DSURFACE_DESC desc = {};
         if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return nullptr;
         bb->GetDesc(&desc);
+        const VkFormat bbFmt = SurfVkFormat(bb);
         bb->Release();
         if (desc.Width != g_w || desc.Height != g_h) return nullptr;  // sdilene obrazy jeste nemaji novou velikost
         HRESULT hr = d->CreateRenderTarget(desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &g_hlRT,
@@ -4838,6 +4971,18 @@ IDirect3DSurface9* Present_HudlessTarget(IDirect3DDevice9* d) {
             return nullptr;
         }
         g_hlRTRetryTick = 0;
+        // DXVK s upgradem formatu povysuje RT a backbuffer zvlast: s jinym Vulkan formatem by StretchRect sceny do RT
+        // byl v DXVK kopie mezi nekompatibilnimi formaty (nesmysl) -> FG bez HUD-less pro tuto velikost
+        const VkFormat hlFmt = SurfVkFormat(g_hlRT);
+        if (hlFmt != bbFmt) {
+            Log("prezentace: HUD-less RT %ux%u ma Vulkan format %d, backbuffer %d (DXVK s upgradem formatu) - FG bez "
+                "HUD-less", desc.Width, desc.Height, (int)hlFmt, (int)bbFmt);
+            g_hlRT->Release();
+            g_hlRT = nullptr;
+            g_hlBadW = desc.Width;
+            g_hlBadH = desc.Height;
+            return nullptr;
+        }
         g_hlRTW = desc.Width;
         g_hlRTH = desc.Height;
         g_hlRTFmt = desc.Format;
@@ -4913,8 +5058,209 @@ static bool DxFlipReleased() {
     return true;
 }
 
+// [debug] HdrSdrEncode=1 (pokus, vychozi 0): DXVK HDR-mod s upgradem backbufferu (linearni RGBA16F) bez FG - pred
+// Present prevest backbuffer na sRGB hodnoty (blit do B8G8R8A8_SRGB, stejne bity do B8G8R8A8_UNORM, blit zpet), jako
+// to pro FG dela PostFrame. Overuje, zda tim obraz na SDR dostane jas jako bez upgradu.
+int g_seMode = -1;
+PImg g_seS, g_seU;
+uint32_t g_seW, g_seH;
+VkCommandBuffer g_seCmd[K];
+VkFence g_seFence[K];
+bool g_seUsed[K];
+IDirect3DSurface9* g_seRef[K];
+int g_seSlot;
+volatile LONG g_seLogged;
+unsigned g_seLastSeq = ~0u;  // pocitadlo drawu hlavniho zarizeni pri poslednim prevodu (bez noveho drawu neprevadet)
+
+// Prevody dokoncit a backbuffer pustit (pred Resetem, kdyz prevod neni potreba); destroy = i mezi-obrazy a fence
+void SdrEncodeRelease(bool destroy) {
+    if (!g_vkReady) return;
+    for (int i = 0; i < K; ++i) {
+        if (g_seUsed[i]) {
+            if (vk.vkWaitForFences(g_dev, 1, &g_seFence[i], VK_TRUE, kFenceNs) != VK_SUCCESS)
+                Log("prezentace: HdrSdrEncode - WARN: prevod nedobehl v limitu");
+            vk.vkResetFences(g_dev, 1, &g_seFence[i]);
+            g_seUsed[i] = false;
+        }
+        if (g_seRef[i]) g_seRef[i]->Release();
+        g_seRef[i] = nullptr;
+    }
+    if (!destroy) return;
+    for (PImg* p : {&g_seS, &g_seU}) {
+        if (p->img) vk.vkDestroyImage(g_dev, p->img, nullptr);
+        if (p->mem) vk.vkFreeMemory(g_dev, p->mem, nullptr);
+        *p = PImg();
+    }
+    g_seW = g_seH = 0;
+    for (VkFence& f : g_seFence) {
+        if (f) vk.vkDestroyFence(g_dev, f, nullptr);
+        f = VK_NULL_HANDLE;
+    }
+}
+
+void SdrEncode(IDirect3DDevice9* d) {
+    if (g_seMode < 0) {
+        const std::wstring ini = std::wstring(ProxyDir()) + L"\\bms_dlss.ini";
+        g_seMode = GetPrivateProfileIntW(L"debug", L"HdrSdrEncode", 0, ini.c_str()) ? 1 : 0;
+    }
+    if (g_seMode <= 0 || (!g_vkReady && !InitVk(d))) return;
+    const unsigned seq = Proxy_MainDrawSeq();
+    if (seq == g_seLastSeq) return;  // Present bez noveho kresleni: backbuffer uz je prevedeny
+    IDirect3DSurface9* bb = nullptr;
+    if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
+    D3DSURFACE_DESC desc = {};
+    bb->GetDesc(&desc);
+    // Prace hry na snimku je odeslana pred nasim prevodem; handle VkImage az po flushi (jako v PostFrame)
+    g_idev->FlushRenderingCommands();
+    VkImage img = VK_NULL_HANDLE;
+    VkImageLayout L = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ID3D9VkInteropTexture* tex = nullptr;
+    if (SUCCEEDED(bb->QueryInterface(__uuidof(ID3D9VkInteropTexture), (void**)&tex)) && tex) {
+        if (FAILED(tex->GetVulkanImageInfo(&img, &L, &ci))) img = VK_NULL_HANDLE;
+        tex->Release();
+    }
+    const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if (!img || ci.samples != VK_SAMPLE_COUNT_1_BIT || !UpgradedBackbuffer(desc.Format, ci.format) ||
+        !FormatHasOpt(ci.format, blit) || !FormatHasOpt(VK_FORMAT_B8G8R8A8_SRGB, blit) ||
+        !FormatHasOpt(VK_FORMAT_B8G8R8A8_UNORM, blit)) {
+        bb->Release();
+        return;
+    }
+    const uint32_t w = ci.extent.width, h = ci.extent.height;
+    if (!g_seCmd[0]) {
+        VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, g_pool,
+                                           VK_COMMAND_BUFFER_LEVEL_PRIMARY, K};
+        if (vk.vkAllocateCommandBuffers(g_dev, &cai, g_seCmd) != VK_SUCCESS) {
+            g_seCmd[0] = VK_NULL_HANDLE;
+            g_seMode = 0;
+            bb->Release();
+            return Log("prezentace: HdrSdrEncode - prikazy nejdou vytvorit, vypnuto");
+        }
+    }
+    if (!g_seFence[0]) {  // (po SdrEncodeRelease(true) znovu)
+        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        bool ok = true;
+        for (int i = 0; i < K && ok; ++i) ok = vk.vkCreateFence(g_dev, &fci, nullptr, &g_seFence[i]) == VK_SUCCESS;
+        if (!ok) {
+            SdrEncodeRelease(true);
+            g_seMode = 0;
+            bb->Release();
+            return Log("prezentace: HdrSdrEncode - fence nejdou vytvorit, vypnuto");
+        }
+    }
+    for (int i = 0; i < K; ++i)  // dobehle prevody: backbuffer hned pustit (Reset ani konec zarizeni na nas necekaji)
+        if (g_seUsed[i] && vk.vkWaitForFences(g_dev, 1, &g_seFence[i], VK_TRUE, 0) == VK_SUCCESS) {
+            vk.vkResetFences(g_dev, 1, &g_seFence[i]);
+            g_seUsed[i] = false;
+            if (g_seRef[i]) g_seRef[i]->Release();
+            g_seRef[i] = nullptr;
+        }
+    const int k = g_seSlot;
+    g_seSlot = (g_seSlot + 1) % K;
+    if (g_seUsed[k]) {
+        if (vk.vkWaitForFences(g_dev, 1, &g_seFence[k], VK_TRUE, kFenceNs) != VK_SUCCESS) {
+            bb->Release();
+            return;
+        }
+        vk.vkResetFences(g_dev, 1, &g_seFence[k]);
+        g_seUsed[k] = false;
+        if (g_seRef[k]) g_seRef[k]->Release();
+        g_seRef[k] = nullptr;
+    }
+    if (g_seW != w || g_seH != h) {
+        SdrEncodeRelease(false);  // stare mezi-obrazy: prevody nad nimi musi dobehnout
+        for (PImg* p : {&g_seS, &g_seU}) {
+            if (p->img) vk.vkDestroyImage(g_dev, p->img, nullptr);
+            if (p->mem) vk.vkFreeMemory(g_dev, p->mem, nullptr);
+            *p = PImg();
+        }
+        VkPhysicalDeviceMemoryProperties mp = {};
+        vk.vkGetPhysicalDeviceMemoryProperties(g_pd, &mp);
+        if (!MakeOwnImage(g_seS, w, h, VK_FORMAT_B8G8R8A8_SRGB, mp) ||
+            !MakeOwnImage(g_seU, w, h, VK_FORMAT_B8G8R8A8_UNORM, mp)) {
+            g_seMode = 0;
+            bb->Release();
+            return Log("prezentace: HdrSdrEncode - mezi-obrazy %ux%u nejdou vytvorit, vypnuto", w, h);
+        }
+        g_seW = w;
+        g_seH = h;
+        Log("prezentace: HdrSdrEncode - backbuffer %ux%u VkFormat %d se pred Present prevadi na sRGB", w, h,
+            (int)ci.format);
+    }
+    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL;
+    const VkAccessFlags RW = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkCommandBuffer cmd = g_seCmd[k];
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                   VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vk.vkResetCommandBuffer(cmd, 0);
+    vk.vkBeginCommandBuffer(cmd, &bi);
+    VkImageMemoryBarrier pre[3] = {Barrier(img, VK_ACCESS_MEMORY_WRITE_BIT, RW, L, GEN),
+                                   Barrier(g_seS.img, RW, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN),
+                                   Barrier(g_seU.img, RW, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 3, pre);
+    VkImageBlit bl = {};
+    bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bl.srcOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+    bl.dstOffsets[1] = {(int32_t)w, (int32_t)h, 1};
+    vk.vkCmdBlitImage(cmd, img, GEN, g_seS.img, GEN, 1, &bl, VK_FILTER_NEAREST);  // linearni -> sRGB (orez 0..1)
+    VkImageMemoryBarrier b1 = Barrier(g_seS.img, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN);
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &b1);
+    VkImageCopy rc = {};
+    rc.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    rc.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    rc.extent = {w, h, 1};
+    vk.vkCmdCopyImage(cmd, g_seS.img, GEN, g_seU.img, GEN, 1, &rc);  // stejne bity, format UNORM
+    VkImageMemoryBarrier b2[2] = {Barrier(g_seU.img, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN),
+                                  Barrier(img, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, GEN, GEN)};
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                            nullptr, 2, b2);
+    vk.vkCmdBlitImage(cmd, g_seU.img, GEN, img, GEN, 1, &bl, VK_FILTER_NEAREST);  // hodnoty sRGB do backbufferu
+    VkImageMemoryBarrier post = Barrier(img, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, GEN, L);
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                            nullptr, 1, &post);
+    vk.vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    g_idev->LockSubmissionQueue();
+    const VkResult r = vk.vkQueueSubmit(g_queue, 1, &si, g_seFence[k]);
+    g_idev->ReleaseSubmissionQueue();
+    if (r != VK_SUCCESS) {
+        bb->Release();
+        g_seMode = 0;
+        return Log("prezentace: HdrSdrEncode - vkQueueSubmit %s, vypnuto", VkStr(r));
+    }
+    g_seUsed[k] = true;
+    g_seRef[k] = bb;  // backbuffer drzet, dokud prevod nedobehne
+    g_seLastSeq = seq;
+    if (InterlockedIncrement(&g_seLogged) == 1) Log("prezentace: HdrSdrEncode - prvni prevod odeslan");
+}
+
+static HWND OnPresentTarget(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h, bool isMain, void* caller,
+                            void* ourHook);
+
+// Cil Present hlavniho zarizeni. [debug] HdrSdrEncode: kdyz snimek zobrazuje DXVK (bez FG, zaloha, prechody FG),
+// prevest povyseny backbuffer az po pripadne kopii pro helper (PostFrame prevadi sam z linearniho obrazu)
 HWND Present_OnPresent(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h, bool isMain, void* caller,
                        void* ourHook) {
+    g_seVisible = false;
+    const HWND r = OnPresentTarget(d, sc, h, isMain, caller, ourHook);
+    if (cfg.on && isMain && g_seMode != 0) {
+        bool held = g_seW != 0;
+        for (IDirect3DSurface9* ref : g_seRef) held = held || ref;
+        if (g_seVisible) SdrEncode(d);
+        else if (held) SdrEncodeRelease(true);  // zobrazuje presenter FG: prevod ani jeho obrazy nejsou potreba
+    }
+    return r;
+}
+
+static HWND OnPresentTarget(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h, bool isMain, void* caller,
+                            void* ourHook) {
     if (!cfg.on) return h;
     DevInfo* di = FindDev(d);
     if (!di) return h;  // zarizeni nepresmerovano (jine okno, nebo spike nefunguje)

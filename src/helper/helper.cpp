@@ -51,6 +51,7 @@
 #include "framegeneration/include/ffx_framegeneration.h"  // FSR Frame Generation (src/helper/fg.inl)
 #include "afg/afg.h"  // adaptivni FSR FG: vlastni FSR 3.1.4 s libovolnym t (build\x64\afg.lib, src/helper/afg)
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -86,11 +87,70 @@ extern "C" const wchar_t* NVSDK_CONV GetNGXResultAsString(NVSDK_NGX_Result InNGX
 // ---------------------------------------------------------------------------
 // Log, chyby
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Mereni hlavniho vlakna behem tvorby na pozadi (AsyncJob): kde hlavni vlakno stoji, kdyz pracovni vlakno tvori DLSS
+// feature / FSR kontext. Zapina AsyncStart, vypisuje AsyncCollect (radek "hlavni vlakno behem tvorby"). Meri se jen
+// na hlavnim vlakne (jine vlakno g_msOn necte); zamky pres try_lock - bez cekani se nic nemeri a nic nestoji.
+// ---------------------------------------------------------------------------
+enum { MS_ITER, MS_EVAL, MS_DLSSG, MS_FFXFG, MS_QLOCK, MS_SUBMIT, MS_LOG, MS_LOCK, MS_FENCE, MS_SETTLE, MS_COUNT };
+static const char* const kMsNames[MS_COUNT] = {
+    "iterace",       "evaluate DLSS/FSR",    "DLSS-G",        "FSR FG / AFG",      "cekani na zamek fronty",
+    "vkQueueSubmit", "cekani na zamek logu", "ostatni zamky", "fence / GPU",       "cekani na dokonceni tvorby"};
+struct MsAcc {
+    double max = 0.0, sum = 0.0;
+    unsigned n = 0;
+};
+static MsAcc g_ms[MS_COUNT];
+static bool g_msOn;           // mereni bezi (jen hlavni vlakno ho meni i cte)
+static unsigned g_msFrames;   // snimku mostu behem mereni
+static LONGLONG g_msT0, g_msIterMaxAt;  // start mereni, kdy zacala nejdelsi iterace (QPC)
+static double g_msK;          // ms na tik QPC (wWinMain)
+static DWORD g_mainTid;       // hlavni vlakno helperu
+
+static inline LONGLONG MsNow() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+static inline bool MsOn() { return GetCurrentThreadId() == g_mainTid && g_msOn; }
+static void MsAdd(int k, LONGLONG t0) {
+    if (!MsOn()) return;
+    const LONGLONG now = MsNow();
+    const double ms = (now - t0) * g_msK;
+    MsAcc& a = g_ms[k];
+    if (ms > a.max) {
+        a.max = ms;
+        if (k == MS_ITER) g_msIterMaxAt = t0;
+    }
+    a.sum += ms;
+    ++a.n;
+}
+// Zamek s merenim cekani (volajici pak lock_guard s std::adopt_lock)
+static void MsLock(std::mutex& m, int k) {
+    if (m.try_lock()) return;
+    const LONGLONG t0 = MsNow();
+    m.lock();
+    MsAdd(k, t0);
+}
+// Cekani na fence s merenim (MS_FENCE)
+static VkResult MsWaitFence(PFN_vkWaitForFences wait, VkDevice dev, VkFence f, uint64_t ns) {
+    const LONGLONG t0 = MsNow();
+    const VkResult r = wait(dev, 1, &f, VK_TRUE, ns);
+    MsAdd(MS_FENCE, t0);
+    return r;
+}
+// Cela iterace hlavni smycky (od probuzeni po dalsi cekani)
+struct MsIterScope {
+    LONGLONG t0 = MsNow();
+    ~MsIterScope() { MsAdd(MS_ITER, t0); }
+};
+
 static FILE* g_log;
 static std::mutex g_logMx;  // NGX muze logovat z jinych vlaken
 
 static void LogV(const char* fmt, va_list ap) {
-    std::lock_guard<std::mutex> lk(g_logMx);
+    MsLock(g_logMx, MS_LOG);
+    std::lock_guard<std::mutex> lk(g_logMx, std::adopt_lock);
     if (!g_log) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -322,6 +382,13 @@ static struct {
     int reactiveDumpAfter = 300;                   // ... az po tolika snimcich s maskou od proxy (-1 = po souboru rmdump.go)
     int reactiveDumpEvery = 1;                     // ... kazdy N-ty takovy snimek
     bool autoPresetK = true;                       // [dlaa] AutoPresetK: Preset=0 = K pro vsechny rezimy (SDK by dal M / L)
+    // Tvorba DLSS feature / FSR kontextu pri zmene za behu na pracovnim vlakne (AsyncStart): bit 1 DLSS, bit 2 FSR
+    int asyncCreate = 3;                           // [debug] AsyncCreate; 0 = vse na hlavnim vlakne jako 1.2.0
+    int featureDelayMs = 0;                        // [debug] FeatureDelayMs (test): umele prodlouzeni kazde tvorby
+    bool featureDelayStart = false;                // [debug] FeatureDelayStart: prodlouzit i prvni tvorbu po startu
+    int featureDelayMode = 0;                      // [debug] FeatureDelayMode: 0 = spanek pred tvorbou, 1 = uvnitr NGX / ffx
+    int createSkipEval = 1;                        // [debug] CreateSkipEval: behem tvorby uvnitr NGX (bit 1) / ffx
+                                                   // (bit 2) misto vyhodnoceni roztazeny vstup (0 = jako v121c)
 } g_cfg;
 
 static const char* FilterName(uint32_t f) {
@@ -377,6 +444,10 @@ static void LoadConfig() {
     g_cfg.cutDistance = IniFloat(L"CutDistance", 128.0f);
     g_cfg.cutAngle = IniFloat(L"CutAngle", 45.0f);
     g_cfg.ngxLog = (int)wcstol(IniStr(L"dlaa", L"NgxLog", L"0").c_str(), nullptr, 0);
+    {  // [debug] NgxLog = totez jako [dlaa] NgxLog (ma prednost, kdyz je uvedeny)
+        const std::wstring dl = IniStr(L"debug", L"NgxLog", L"");
+        if (!dl.empty()) g_cfg.ngxLog = (int)wcstol(dl.c_str(), nullptr, 0);
+    }
     g_cfg.autoPresetK = wcstol(IniStr(L"dlaa", L"AutoPresetK", L"1").c_str(), nullptr, 0) != 0;
     // Inverzni tone mapping (InputMode 3): k < 1, jinak by rozsireni pro bilou slo do nekonecna
     g_cfg.itmStrength = std::min(0.99f, std::max(0.0f, IniFloat(L"ITMStrength", 0.95f)));
@@ -417,6 +488,35 @@ static void LoadConfig() {
     Log("config [upscale] maska reaktivity: ReactiveScale=%g ReactiveMax=%g ReactiveFsr=%d ReactiveTC=%d "
         "ReactiveDlss=%d (zapina proxy: ReactiveMask)",
         g_cfg.reactiveScale, g_cfg.reactiveMax, (int)g_cfg.reactiveFsr, (int)g_cfg.reactiveTC, (int)g_cfg.reactiveDlss);
+    g_cfg.asyncCreate = (int)wcstol(IniStr(L"debug", L"AsyncCreate", L"3").c_str(), nullptr, 0) & 3;
+    g_cfg.featureDelayMs =
+        std::max(0, std::min(600000, (int)wcstol(IniStr(L"debug", L"FeatureDelayMs", L"0").c_str(), nullptr, 0)));
+    g_cfg.featureDelayStart = wcstol(IniStr(L"debug", L"FeatureDelayStart", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.featureDelayMode = wcstol(IniStr(L"debug", L"FeatureDelayMode", L"0").c_str(), nullptr, 0) == 1 ? 1 : 0;
+    // vychozi 1 = jen NGX: ze ffxDispatch upscaleru ceka na ffxCreateContext, zatim prokazane neni (bit 2 to zapne)
+    g_cfg.createSkipEval = (int)wcstol(IniStr(L"debug", L"CreateSkipEval", L"1").c_str(), nullptr, 0) & 3;
+    static const char* const kAsyncNames[4] = {"vse na hlavnim vlakne (jako 1.2.0)", "DLSS na pracovnim vlakne, FSR na hlavnim",
+                                               "FSR na pracovnim vlakne, DLSS na hlavnim", "DLSS i FSR na pracovnim vlakne"};
+    Log("config [debug]: AsyncCreate=%d (tvorba feature pri zmene za behu: %s) CreateSkipEval=%d (%s) FeatureDelayMs=%d "
+        "FeatureDelayStart=%d FeatureDelayMode=%d%s NgxLog=%d (%s)",
+        g_cfg.asyncCreate, kAsyncNames[g_cfg.asyncCreate], g_cfg.createSkipEval,
+        g_cfg.createSkipEval == 3   ? "behem tvorby uvnitr NGX i ffx roztazeny vstup misto vyhodnoceni DLSS i FSR"
+        : g_cfg.createSkipEval == 1 ? "behem tvorby uvnitr NGX roztazeny vstup misto vyhodnoceni DLSS"
+        : g_cfg.createSkipEval == 2 ? "behem tvorby uvnitr ffx roztazeny vstup misto vyhodnoceni FSR"
+                                    : "vyhodnocovat i behem tvorby",
+        g_cfg.featureDelayMs, (int)g_cfg.featureDelayStart,
+        g_cfg.featureDelayMode,
+        !g_cfg.featureDelayMs ? ""
+        : g_cfg.featureDelayMode ? (g_cfg.featureDelayStart ? " - TEST: kazda tvorba DLSS feature / FSR kontextu se "
+                                                              "umele prodlouzi uvnitr NGX / ffx"
+                                                            : " - TEST: kazda tvorba DLSS feature / FSR kontextu krome "
+                                                              "prvni se umele prodlouzi uvnitr NGX / ffx")
+        : g_cfg.featureDelayStart ? " - TEST: kazda tvorba DLSS feature / FSR kontextu se umele prodlouzi"
+                                  : " - TEST: kazda tvorba DLSS feature / FSR kontextu krome prvni se umele prodlouzi",
+        g_cfg.ngxLog,
+        g_cfg.ngxLog >= 2 ? "NGX podrobne: callback do tohoto logu + soubory nvngx*.log vedle helperu"
+        : g_cfg.ngxLog == 1 ? "NGX zapnuto: callback do tohoto logu + soubory nvngx*.log vedle helperu"
+                            : "NGX log vypnut");
 }
 
 // Upscaler (BMSD_UPSCALER_*), stejne nazvy jako v ini a menu
@@ -643,6 +743,39 @@ static uint32_t g_rReqW, g_rReqH;        // pozadavek proxy tak, jak prisel (pot
 static bool g_subFailPending;            // cast B: vyhodnoceni selhalo, po snimku feature uvolnit (helperRenderOk = 0)
 static bool g_subScaleLogged;            // cast B: pozadovane S > 1 se nepouziva (zalogovano jednou)
 static bool g_blitLinearOk;              // BGRA8 jde blitovat s LINEAR (roztazeni sub-rectu bez DLSS v casti B)
+// Nahrada vyhodnoceni behem tvorby na pozadi (CreateSkipEval): vstup upscaleru blitem do jeho vystupniho obrazu
+// ([0] LDR: BGRA8 COLOR_IN -> RGBA8, [1] HDR: RGBA16F -> RGBA16F). Bez podpory blitu se nenahrazuje (jako v121c).
+static bool g_skipBlitOk[2], g_skipLinear[2];
+// Okno "pracovni vlakno je uvnitr tvorby" ([0] NGX CreateFeature, [1] ffxCreateContext upscaleru) proti vyhodnoceni
+// na hlavnim vlakne (EVALUATE_DLSS / ffxDispatch). EVALUATE_DLSS ceka na zamek NGX po celou dobu, co CreateFeature
+// nahrava kernely (namereno v121c, FeatureDelayMode=1: 6 s). Dekker se seq_cst atomiky: pracovni vlakno nastavi
+// g_upCreating = 1 a ceka, az hlavni neni uvnitr vyhodnoceni (g_upInEval = 0); hlavni nastavi g_upInEval = 1 a kdyz
+// vidi g_upCreating = 1, vyhodnoceni vynecha. Oba nikdy nejsou uvnitr soucasne.
+static std::atomic<int> g_upCreating[2];
+static std::atomic<int> g_upInEval[2];
+static bool g_evalSkipped;               // minuly snimek byl nahrazen roztazenim: pristi vyhodnoceni s resetem historie
+static struct {
+    bool on = false;
+    unsigned n = 0;
+    LONGLONG t0 = 0, last = 0;           // zacatek, posledni nahrazeny snimek (QPC)
+    const char* name = "";
+} g_skipRun;                             // probihajici nahrazovani (log zacatek / konec)
+static unsigned g_msSkipped;             // nahrazenych snimku behem mereni (MsReport)
+
+// Konec nahrazovani do logu (jen hlavni vlakno): prvni skutecne vyhodnoceni, nebo kdyz dalsi nepride (snimek bez
+// upscaleru, tvorba skoncila bez dalsiho snimku, konec helperu) - why = proc.
+static void SkipRunEnd(const char* why) {
+    if (!g_skipRun.on) return;
+    g_skipRun.on = false;
+    Log("%s docasne nahrazeno roztazenim: %u snimku, %.0f ms - nova feature se tvori%s%s%s", g_skipRun.name, g_skipRun.n,
+        (MsNow() - g_skipRun.t0) * g_msK, why ? " (konec: " : "", why ? why : "", why ? ")" : "");
+}
+// Hlavni smycka: tvorba uz neni uvnitr NGX / ffx a po nahrazenem snimku dlouho neprisel dalsi (most stoji: menu,
+// nacitani) - konec zalogovat ted, ne az s dalsim snimkem
+static void SkipRunIdleCheck() {
+    if (!g_skipRun.on || g_upCreating[0].load() || g_upCreating[1].load()) return;
+    if ((MsNow() - g_skipRun.last) * g_msK > 250.0) SkipRunEnd("tvorba skoncila, dalsi snimek mostu zatim neprisel");
+}
 static uint32_t g_outW, g_outH;          // vystup DLSS; = g_w x g_h pri S = 1 (cast A i B)
 static int32_t g_perfQuality = -1;       // NVSDK_NGX_PerfQuality_Value feature, -1 = zadna
 static bool g_upFailPending;             // vyhodnoceni pri S > 1 selhalo: po snimku spadnout na S = 1
@@ -738,7 +871,8 @@ static DWORD WINAPI BusyBeatProc(void*) {
 struct BusyScope {
     const char* what;
     explicit BusyScope(const char* w = nullptr) : what(w) {
-        std::lock_guard<std::mutex> lk(g_busyMx);
+        MsLock(g_busyMx, MS_LOCK);
+        std::lock_guard<std::mutex> lk(g_busyMx, std::adopt_lock);
         if (g_busyDepth++ == 0) {
             static bool s_thread;
             if (!s_thread) {
@@ -753,7 +887,8 @@ struct BusyScope {
     }
     ~BusyScope() {
         MemoryBarrier();
-        std::lock_guard<std::mutex> lk(g_busyMx);
+        MsLock(g_busyMx, MS_LOCK);
+        std::lock_guard<std::mutex> lk(g_busyMx, std::adopt_lock);
         if (--g_busyDepth == 0) {
             if (g_sh) g_sh->helperBusyTick = 0;
             const ULONGLONG ms = GetTickCount64() - g_busySince;
@@ -765,7 +900,7 @@ struct BusyScope {
 
 // Cekani na fence po krocich s logem (do limitNs). VK_TIMEOUT az po celem limitu.
 static VkResult WaitFenceLong(VkFence f, uint64_t limitNs, const char* what) {
-    VkResult r = vk.vkWaitForFences(g_dev, 1, &f, VK_TRUE, kGpuStepNs < limitNs ? kGpuStepNs : limitNs);
+    VkResult r = MsWaitFence(vk.vkWaitForFences, g_dev, f, kGpuStepNs < limitNs ? kGpuStepNs : limitNs);
     if (r != VK_TIMEOUT || limitNs <= kGpuStepNs) return r;
     const ULONGLONG t0 = GetTickCount64() - kGpuStepNs / 1000000ull;
     BusyScope busy;  // pomale GPU: proxy to po dobu cekani nebere jako selhani helperu (limit hlida tato funkce)
@@ -1249,6 +1384,18 @@ static bool InitCompute() {
     }
     g_blitLinearOk = FormatHas(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT |
                                                              VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    {  // nahrada vyhodnoceni behem tvorby na pozadi (CreateSkipEval): blit vstupu do vystupu upscaleru
+        const VkFormatFeatureFlags SRC = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT,
+                                   DST = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        g_skipBlitOk[0] = FormatHas(VK_FORMAT_B8G8R8A8_UNORM, SRC) && FormatHas(kOutFormat, DST);
+        g_skipBlitOk[1] = FormatHas(kHdrFormat, SRC | DST);
+        g_skipLinear[0] = g_blitLinearOk;
+        g_skipLinear[1] = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+        if (!g_skipBlitOk[0] || !g_skipBlitOk[1])
+            Log("WARN: blit BGRA8 -> RGBA8 (%s) / RGBA16F (%s) nejde - behem tvorby na pozadi se DLSS / FSR nenahrazuje "
+                "(vyhodnoceni muze cekat na tvorbu)",
+                g_skipBlitOk[0] ? "ano" : "ne", g_skipBlitOk[1] ? "ano" : "ne");
+    }
     VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -1390,11 +1537,154 @@ static bool InitCompute() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// [debug] FeatureDelayMode=1 (test): zdrzeni tvorby DLSS feature / FSR kontextu UVNITR NGX / ffx. NGX dostane
+// v NVSDK_NGX_VULKAN_Init nase vkGetInstanceProcAddr / vkGetDeviceProcAddr a ffx nase vkDeviceProcAddr
+// (VkDeviceContext); vybrane funkce Vulkan, ktere pri tvorbe volaji (kernely VK_NVX_binary_import, pamet, buffery,
+// obrazy, pipeline), dostanou zabalene. Prvni zabalene volani z vlakna, ktere prave tvori (FeatureDelayBegin), pred
+// predanim ovladaci spi FeatureDelayMs: NGX / ffx je v tu chvili uprostred tvorby se vsim, co si pri ni drzi (vlastni
+// zamky). Zamek uvnitr ovladace to nenapodobi (spanek je pred volanim ovladace). Ktere funkce si NGX / ffx pres nas
+// vyzadaly a ktere pri tvorbe volaly, jde do logu. Bez FeatureDelayMode=1 se nic nebali (puvodni ukazatele).
+// ---------------------------------------------------------------------------
+static volatile LONG g_ngxDelayArmed;  // 1 = prvni zabalene volani z g_ngxDelayTid pozdrzi tvorbu
+static volatile LONG g_ngxDelayHit;    // zdrzeni v teto tvorbe uz probehlo
+static volatile DWORD g_ngxDelayTid;
+enum { NH_CUMODULE, NH_CUFUNCTION, NH_ALLOCMEM, NH_BUFFER, NH_IMAGE, NH_VIEW, NH_PIPES, NH_SHADER, NH_DPOOL, NH_DSL,
+       NH_PLAYOUT, NH_COUNT };
+static const char* const kNhNames[NH_COUNT] = {
+    "vkCreateCuModuleNVX", "vkCreateCuFunctionNVX", "vkAllocateMemory",         "vkCreateBuffer",
+    "vkCreateImage",       "vkCreateImageView",     "vkCreateComputePipelines", "vkCreateShaderModule",
+    "vkCreateDescriptorPool", "vkCreateDescriptorSetLayout", "vkCreatePipelineLayout"};
+static PFN_vkVoidFunction g_nhReal[NH_COUNT];  // skutecne funkce zarizeni helperu (NhSetup)
+static volatile LONG g_nhAsked[NH_COUNT];      // kolikrat si NGX / ffx funkci pres nas vyzadaly
+static volatile LONG g_nhCalls[NH_COUNT];      // volani z tvoriciho vlakna behem natazeneho zdrzeni
+
+static void NgxDelayHit(int i) {
+    if (!g_ngxDelayArmed || GetCurrentThreadId() != g_ngxDelayTid) return;
+    InterlockedIncrement(&g_nhCalls[i]);
+    if (InterlockedExchange(&g_ngxDelayHit, 1)) return;  // spi se jen pri prvnim volani
+    Log("TEST: [debug] FeatureDelayMode=1 - tvorba pozdrzena o %d ms uvnitr NGX / ffx (ve volani %s)",
+        g_cfg.featureDelayMs, kNhNames[i]);
+    Sleep((DWORD)g_cfg.featureDelayMs);
+}
+template <typename T> static T NhReal(int i) { return reinterpret_cast<T>(g_nhReal[i]); }
+static VkResult VKAPI_PTR NhCreateCuModule(VkDevice d, const VkCuModuleCreateInfoNVX* c, const VkAllocationCallbacks* a,
+                                           VkCuModuleNVX* o) {
+    NgxDelayHit(NH_CUMODULE);
+    return NhReal<PFN_vkCreateCuModuleNVX>(NH_CUMODULE)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateCuFunction(VkDevice d, const VkCuFunctionCreateInfoNVX* c,
+                                             const VkAllocationCallbacks* a, VkCuFunctionNVX* o) {
+    NgxDelayHit(NH_CUFUNCTION);
+    return NhReal<PFN_vkCreateCuFunctionNVX>(NH_CUFUNCTION)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhAllocateMemory(VkDevice d, const VkMemoryAllocateInfo* c, const VkAllocationCallbacks* a,
+                                           VkDeviceMemory* o) {
+    NgxDelayHit(NH_ALLOCMEM);
+    return NhReal<PFN_vkAllocateMemory>(NH_ALLOCMEM)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateBuffer(VkDevice d, const VkBufferCreateInfo* c, const VkAllocationCallbacks* a,
+                                         VkBuffer* o) {
+    NgxDelayHit(NH_BUFFER);
+    return NhReal<PFN_vkCreateBuffer>(NH_BUFFER)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateImage(VkDevice d, const VkImageCreateInfo* c, const VkAllocationCallbacks* a,
+                                        VkImage* o) {
+    NgxDelayHit(NH_IMAGE);
+    return NhReal<PFN_vkCreateImage>(NH_IMAGE)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateImageView(VkDevice d, const VkImageViewCreateInfo* c, const VkAllocationCallbacks* a,
+                                            VkImageView* o) {
+    NgxDelayHit(NH_VIEW);
+    return NhReal<PFN_vkCreateImageView>(NH_VIEW)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateComputePipelines(VkDevice d, VkPipelineCache pc, uint32_t n,
+                                                   const VkComputePipelineCreateInfo* c, const VkAllocationCallbacks* a,
+                                                   VkPipeline* o) {
+    NgxDelayHit(NH_PIPES);
+    return NhReal<PFN_vkCreateComputePipelines>(NH_PIPES)(d, pc, n, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo* c,
+                                               const VkAllocationCallbacks* a, VkShaderModule* o) {
+    NgxDelayHit(NH_SHADER);
+    return NhReal<PFN_vkCreateShaderModule>(NH_SHADER)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateDescriptorPool(VkDevice d, const VkDescriptorPoolCreateInfo* c,
+                                                 const VkAllocationCallbacks* a, VkDescriptorPool* o) {
+    NgxDelayHit(NH_DPOOL);
+    return NhReal<PFN_vkCreateDescriptorPool>(NH_DPOOL)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo* c,
+                                                      const VkAllocationCallbacks* a, VkDescriptorSetLayout* o) {
+    NgxDelayHit(NH_DSL);
+    return NhReal<PFN_vkCreateDescriptorSetLayout>(NH_DSL)(d, c, a, o);
+}
+static VkResult VKAPI_PTR NhCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo* c,
+                                                 const VkAllocationCallbacks* a, VkPipelineLayout* o) {
+    NgxDelayHit(NH_PLAYOUT);
+    return NhReal<PFN_vkCreatePipelineLayout>(NH_PLAYOUT)(d, c, a, o);
+}
+static const PFN_vkVoidFunction kNhHooks[NH_COUNT] = {
+    (PFN_vkVoidFunction)NhCreateCuModule,       (PFN_vkVoidFunction)NhCreateCuFunction,
+    (PFN_vkVoidFunction)NhAllocateMemory,       (PFN_vkVoidFunction)NhCreateBuffer,
+    (PFN_vkVoidFunction)NhCreateImage,          (PFN_vkVoidFunction)NhCreateImageView,
+    (PFN_vkVoidFunction)NhCreateComputePipelines, (PFN_vkVoidFunction)NhCreateShaderModule,
+    (PFN_vkVoidFunction)NhCreateDescriptorPool, (PFN_vkVoidFunction)NhCreateDescriptorSetLayout,
+    (PFN_vkVoidFunction)NhCreatePipelineLayout};
+static int NhIndex(const char* name) {
+    for (int i = 0; name && i < NH_COUNT; ++i)
+        if (!strcmp(name, kNhNames[i])) return i;
+    return -1;
+}
+static PFN_vkVoidFunction VKAPI_PTR NhGetDeviceProcAddr(VkDevice d, const char* name) {
+    if (name && !strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)NhGetDeviceProcAddr;
+    const int i = NhIndex(name);
+    if (i >= 0 && g_nhReal[i] && d == g_dev) {
+        InterlockedIncrement(&g_nhAsked[i]);
+        return kNhHooks[i];
+    }
+    return vk.vkGetDeviceProcAddr(d, name);
+}
+static PFN_vkVoidFunction VKAPI_PTR NhGetInstanceProcAddr(VkInstance inst, const char* name) {
+    if (name && !strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)NhGetDeviceProcAddr;
+    if (name && !strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)NhGetInstanceProcAddr;
+    const int i = NhIndex(name);
+    if (i >= 0 && g_nhReal[i] && inst == g_inst) {  // (funkce zarizeni pres instanci: NGX pouziva jen nase zarizeni)
+        InterlockedIncrement(&g_nhAsked[i]);
+        return kNhHooks[i];
+    }
+    return vk.vkGetInstanceProcAddr(inst, name);
+}
+static bool NhOn() { return g_cfg.featureDelayMode == 1 && g_cfg.featureDelayMs > 0; }
+// Jednou pred InitNgx (g_dev zname): skutecne funkce zarizeni pro obaly
+static void NhSetup() {
+    static bool s_done;
+    if (!NhOn() || s_done) return;
+    s_done = true;
+    for (int i = 0; i < NH_COUNT; ++i) g_nhReal[i] = vk.vkGetDeviceProcAddr(g_dev, kNhNames[i]);
+    Log("TEST: [debug] FeatureDelayMode=1 - NGX a ffx dostavaji zabalene vkGetInstanceProcAddr / vkGetDeviceProcAddr");
+}
+// Ktere zabalene funkce si NGX / ffx vyzadaly (log; po InitNgx a pri tvorbe)
+static std::string NhList(volatile LONG* cnt) {
+    std::string s;
+    for (int i = 0; i < NH_COUNT; ++i)
+        if (cnt[i]) {
+            char b[64];
+            snprintf(b, sizeof b, "%s%s %ldx", s.empty() ? "" : ", ", kNhNames[i], (long)cnt[i]);
+            s += b;
+        }
+    return s.empty() ? std::string("zadna") : s;
+}
+
 // NGX + kontrola dostupnosti DLSS. Pri selhani je DLAA nedostupne (most bezi dal).
 static bool InitNgx() {
+    NhSetup();
     NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_Init_with_ProjectID(
         kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, kEngineVersion, g_dir.c_str(), g_inst, g_pd, g_dev,
-        vk.vkGetInstanceProcAddr, vk.vkGetDeviceProcAddr, &g_ngxCommon, NVSDK_NGX_Version_API);
+        NhOn() ? NhGetInstanceProcAddr : vk.vkGetInstanceProcAddr, NhOn() ? NhGetDeviceProcAddr : vk.vkGetDeviceProcAddr,
+        &g_ngxCommon, NVSDK_NGX_Version_API);
+    if (NhOn()) Log("TEST: FeatureDelayMode=1 - po NVSDK_NGX_VULKAN_Init si NGX pres nas vyzadalo zabalene: %s",
+                    NhList(g_nhAsked).c_str());
     if (NVSDK_NGX_FAILED(r)) return DlaaFail("NVSDK_NGX_VULKAN_Init selhal: %s", NgxStr(r).c_str()), false;
     g_ngxInit = true;
 
@@ -1560,8 +1850,9 @@ static bool CreateSized() {
         return Log("CHYBA: pohledy na sdilene vstupy nejdou vytvorit"), false;
     if (!MakeOwnImage(g_mvImg, kMvFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, g_inW, g_inH) ||
         !MakeOwnImage(g_outImg, kOutFormat,
-                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, g_w,
-                      g_h) ||
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          (g_skipBlitOk[0] ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u),  // nahrada vyhodnoceni (blit)
+                      g_w, g_h) ||
         !MakeOwnImage(g_sharpImg, kOutFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, g_w, g_h))
         return Log("CHYBA: vlastni obrazy helperu nejdou vytvorit"), false;
 
@@ -1675,8 +1966,11 @@ static VkResult SubmitInitCmd() {
     vk.vkResetFences(g_dev, 1, &g_initFence);
     VkResult vr;
     {
-        std::lock_guard<std::mutex> lk(g_queueMx);
+        MsLock(g_queueMx, MS_QLOCK);
+        std::lock_guard<std::mutex> lk(g_queueMx, std::adopt_lock);
+        const LONGLONG s0 = MsNow();
         vr = vk.vkQueueSubmit(g_queue, 1, &si, g_initFence);
+        MsAdd(MS_SUBMIT, s0);
     }
     if (vr == VK_SUCCESS) vr = WaitFenceLong(g_initFence, 60000000000ull, "jednorazove prikazy (vytvoreni DLSS / obrazy)");
     if (vr == VK_TIMEOUT) {
@@ -1717,8 +2011,12 @@ static bool EnsureHdr(uint32_t outW, uint32_t outH) {
     if (!g_hdrFmtOk) return Log("vstup HDR: GPU nepodporuje RGBA16F storage nebo R16F (viz vyse)"), false;
     // RGBA16F: vstup DLSS musi byt sampled, vystup storage (Guide 3.4); pruchody HDR je ctou/pisou jako storage.
     const VkImageUsageFlags hdrUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (!MakeOwnImage(g_linImg, kHdrFormat, hdrUsage, g_inW, g_inH) ||
-        !MakeOwnImage(g_hdrOutImg, kHdrFormat, hdrUsage, outW, outH) ||
+    // nahrada vyhodnoceni behem tvorby na pozadi: vstup -> vystup blitem (CreateSkipEval)
+    const VkImageUsageFlags skipSrc = g_skipBlitOk[1] ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u;
+    const VkImageUsageFlags skipDst = g_skipBlitOk[1] ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u;
+    // (vstup i DST: v casti B se pred blitem kopiruje okraj sub-rectu o texel dal)
+    if (!MakeOwnImage(g_linImg, kHdrFormat, hdrUsage | skipSrc | skipDst, g_inW, g_inH) ||
+        !MakeOwnImage(g_hdrOutImg, kHdrFormat, hdrUsage | skipDst, outW, outH) ||
         !MakeOwnImage(g_expImg, kExpFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1, 1)) {
         DestroyHdr();
         return Log("vstup HDR: obrazy RGBA16F nejdou vytvorit"), false;
@@ -1777,7 +2075,10 @@ static bool EnsureBig(uint32_t outW, uint32_t outH) {
     if (g_bigImg.img && g_bigImg.w == outW && g_bigImg.h == outH) return true;
     DestroyBig();
     // DLSS do nej pise jako do storage obrazu, downsample.comp ho cte pres imageLoad (layout GENERAL)
-    if (!MakeOwnImage(g_bigImg, kOutFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, outW, outH)) {
+    if (!MakeOwnImage(g_bigImg, kOutFormat,
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                          (g_skipBlitOk[0] ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u),  // nahrada vyhodnoceni (blit)
+                      outW, outH)) {
         DestroyBig();
         return Log("vystup DLSS: obraz RGBA8 %ux%u nejde vytvorit", outW, outH), false;
     }
@@ -2100,6 +2401,180 @@ static void SubFail(const char* fmt, ...) {
     SetHelperMsg(msg);
 }
 
+// ---------------------------------------------------------------------------
+// Tvorba DLSS feature / FSR kontextu na pozadi (pracovni vlakno). Prvni vytvoreni varianty (preset, vstup LDR / HDR,
+// rezim, rozmery) muze trvat sekundy - NGX a ovladac ji poprve sestavuji (u uzivatele K + HDR 7,9 s, jindy Quality
+// 1.33x 2,6 s), dalsi uz desitky ms. Na hlavnim vlakne by to zastavilo most i prezentaci FG. Pri zmene za behu
+// (preset, vstup, vystup S, upscaler; render beze zmeny) s bezicim upscalerem proto:
+//   1. hlavni vlakno zmenu hned prijme a potvrdi (proxy most nevynechava), naplanuje primarni konfiguraci stejne jako
+//      CreateDlss / CreateFsr (rezim, rozmery, priznaky) a spusti pracovni vlakno; dosavadni feature / kontext bezi dal,
+//   2. pracovni vlakno vytvori DLSS feature (vlastni objekt parametru NGX, command pool, buffer a fence; prikazy
+//      vytvoreni odesle do g_queue pod g_queueMx a pocka na ne) nebo FSR kontext (ffx bez prikazu),
+//   3. hlavni vlakno po dokonceni (AsyncApply pred dalsim snimkem) udela obvyklou vymenu: DrainGpu, uvolnit dosavadni,
+//      CreateUpscaler - ten na miste volani NGX / ffx hotovou feature / kontext prevezme (AsyncTakeDlss / AsyncTakeFsr),
+//      kdyz parametry vytvoreni presne sedi; jinak (napr. obrazy HDR nejdou) vytvori obvykle a hotovou zahodi.
+// NGX neni thread-safe (DLSS Programming Guide 5.2.4: nebezpecne je volani nad stejnou feature a stejnym objektem
+// parametru z vice vlaken). Pracovni vlakno ma vlastni feature i objekt parametru (g_asyncParams); hlavni vlakno
+// mezitim vyhodnocuje dosavadni feature s g_ngxParams a DLSS-G s g_fgParams. Planovani (PickPerfQuality nad g_ngxCaps,
+// LoadFfx), prevzeti i uvolneni vysledku jsou jen na hlavnim vlakne a nikdy soubezne s pracovnim vlaknem. Vulkan:
+// vlastni command pool (externi synchronizace poolu), fronta pod g_queueMx, tvorba objektu zarizeni je thread-safe.
+// Obrazy (vstup HDR, vystup S > 1) a deskriptory meni az vymena se stojici GPU - dosavadni feature je do te doby
+// pouziva. Import zdroju, zmena renderu, selhani vyhodnoceni a konec na pracovni vlakno pockaji (AsyncSettle).
+// EVALUATE_DLSS ale ceka na zamek NGX, dokud CreateFeature nahrava kernely (namereno v121c): po dobu samotneho volani
+// tvorby (okno g_upCreating) hlavni vlakno vyhodnoceni vynechava a vystup upscaleru nahradi roztazeny vstup
+// ([debug] CreateSkipEval bit 1, vychozi; FSR bit 2 - ceka-li ffxDispatch na ffxCreateContext, zatim neprokazano).
+// DLSS-G evaluate na tvorbu neceka. Tvorba a uvolneni DLSS-G / FSR FG se behem tvorby na pozadi odkladaji.
+// [debug] AsyncCreate=0 = vse na hlavnim vlakne jako ve verzi 1.2.0.
+// ---------------------------------------------------------------------------
+struct UpReq {  // pozadavek proxy, pro ktery feature / kontext vznika
+    uint32_t preset, inputMode, upscaler, upscalerValid;
+    float outScale;
+    uint32_t renderW, renderH;
+};
+static bool SameReq(const UpReq& a, const UpReq& b) {
+    return a.preset == b.preset && a.inputMode == b.inputMode && a.upscaler == b.upscaler &&
+           a.upscalerValid == b.upscalerValid && a.outScale == b.outScale && a.renderW == b.renderW &&
+           a.renderH == b.renderH;
+}
+// Posledni prijaty pozadavek (= potvrzeni pro proxy v PublishState)
+static UpReq ReqNow() {
+    return {g_dlssPreset, g_dlssInputMode, g_upReqRaw, g_upReqValid, g_outScaleReq, g_rReqW, g_rReqH};
+}
+
+enum { ASYNC_IDLE, ASYNC_RUNNING, ASYNC_READY };
+struct AsyncJob {
+    int state = ASYNC_IDLE;           // RUNNING: pracovni vlakno bezi; READY: dobehlo, vysledek ceka na pouziti
+    HANDLE thread = nullptr;
+    uint32_t kind = BMSD_UPSCALER_OFF;  // BMSD_UPSCALER_DLSS / BMSD_UPSCALER_FSR
+    UpReq req = {};
+    int32_t gen = 0;                  // generace zdroju pri startu
+    ULONGLONG t0 = 0;                 // start (GetTickCount64)
+    std::string what;                 // popis do logu
+    // DLSS (pise pracovni vlakno; hlavni cte az po jeho skonceni)
+    NVSDK_NGX_DLSS_Create_Params cp = {};
+    uint32_t presetHint = 0;
+    NVSDK_NGX_Handle* dlss = nullptr;
+    NVSDK_NGX_Result ngxRes = NVSDK_NGX_Result_Fail;
+    VkResult vkRes = VK_SUCCESS;
+    bool lost = false;                // prikazy vytvoreni nedobehly do 60 s: feature nepouzit ani neuvolnit
+    // FSR
+    uint32_t fsrFlags = 0, fsrRW = 0, fsrRH = 0, fsrOutW = 0, fsrOutH = 0;
+    ffxContext fsr = nullptr;
+    ffxReturnCode_t ffxRes = 0;
+    bool used31 = false;
+    double ms = 0.0;                  // doba tvorby na pracovnim vlakne
+    double ngxMs = 0.0, gpuMs = 0.0;  // z toho volani NGX / ffx a cekani na prikazy vytvoreni na GPU
+};
+static AsyncJob g_job;
+static NVSDK_NGX_Parameter* g_asyncParams;  // objekt parametru NGX jen pro tvorbu na pracovnim vlakne
+static VkCommandPool g_asyncPool;            // prikazy vytvoreni DLSS z pracovniho vlakna (vlastni pool)
+static VkCommandBuffer g_asyncCmd;
+static VkFence g_asyncFence;
+static bool g_asyncBroken;                   // pracovni vlakno uz nepouzivat (prikazy nedobehly / nejde pripravit)
+static unsigned g_asyncTakes;                // pocet prevzeti vysledku z pozadi (log vymeny)
+static volatile LONG g_featureCreates;       // pokusy o vytvoreni DLSS feature / FSR kontextu (obe vlakna)
+
+// [debug] FeatureDelayMs (test): umele prodlouzi kazdou tvorbu DLSS feature / FSR kontextu krome prvni po startu
+// ([debug] FeatureDelayStart=1 i ji), na vlakne, kde tvorba bezi. Pomale prvni vytvoreni varianty jde ve hre jinak
+// vyvolat jen nahodou (ovladac si sestavene varianty pamatuje).
+// FeatureDelayMode 0: spanek pred volanim NGX / ffx (mimo NGX). 1: zdrzeni se natahne a probehne uvnitr NGX / ffx
+// pri prvnim zabalenem volani Vulkan z tohoto vlakna (NgxDelayHit). true = natazeno, volajici po volani NGX / ffx
+// zavola FeatureDelayEnd (ten zdrzeni zrusi a kdyz neprobehlo, zalogije to a spi az po volani).
+static bool FeatureDelayBegin(const char* what) {
+    const bool first = InterlockedIncrement(&g_featureCreates) == 1;
+    if (g_cfg.featureDelayMs <= 0 || (first && !g_cfg.featureDelayStart)) return false;
+    const char* th = GetCurrentThreadId() == g_mainTid ? "hlavni" : "pracovni";
+    if (NhOn()) {
+        for (int i = 0; i < NH_COUNT; ++i) InterlockedExchange(&g_nhCalls[i], 0);
+        InterlockedExchange(&g_ngxDelayHit, 0);
+        g_ngxDelayTid = GetCurrentThreadId();
+        MemoryBarrier();
+        InterlockedExchange(&g_ngxDelayArmed, 1);
+        Log("TEST: [debug] FeatureDelayMs=%d FeatureDelayMode=1 - tvorba %s se pozdrzi uvnitr NGX / ffx (%s vlakno)",
+            g_cfg.featureDelayMs, what, th);
+        return true;
+    }
+    Log("TEST: [debug] FeatureDelayMs - tvorba %s pozdrzena o %d ms (%s vlakno)", what, g_cfg.featureDelayMs, th);
+    Sleep((DWORD)g_cfg.featureDelayMs);
+    return false;
+}
+static void FeatureDelayEnd(const char* what) {
+    InterlockedExchange(&g_ngxDelayArmed, 0);
+    if (g_ngxDelayHit) {
+        Log("TEST: FeatureDelayMode=1 - tvorba %s: zdrzeni uvnitr probehlo; zabalena volani pri tvorbe: %s", what,
+            NhList(g_nhCalls).c_str());
+        return;
+    }
+    Log("TEST: FeatureDelayMode=1 - tvorba %s nevolala zadnou zabalenou funkci Vulkan (vyzadane pres nas: %s) - "
+        "zdrzeni uvnitr nejde, spim %d ms az po volani (mimo NGX / ffx, jako FeatureDelayMode=0)",
+        what, NhList(g_nhAsked).c_str(), g_cfg.featureDelayMs);
+    Sleep((DWORD)g_cfg.featureDelayMs);
+}
+
+// Totez, co do objektu parametru zapise NGX_VULKAN_CREATE_DLSS_EXT1 (nvsdk_ngx_helpers_vk.h)
+static void SetDlssCreateParams(NVSDK_NGX_Parameter* p, const NVSDK_NGX_DLSS_Create_Params& cp) {
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_CreationNodeMask, 1);
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_VisibilityNodeMask, 1);
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_Width, cp.Feature.InWidth);
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_Height, cp.Feature.InHeight);
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_OutWidth, cp.Feature.InTargetWidth);
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_OutHeight, cp.Feature.InTargetHeight);
+    NVSDK_NGX_Parameter_SetI(p, NVSDK_NGX_Parameter_PerfQualityValue, cp.Feature.InPerfQualityValue);
+    NVSDK_NGX_Parameter_SetI(p, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, cp.InFeatureCreateFlags);
+    NVSDK_NGX_Parameter_SetI(p, NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, cp.InEnableOutputSubrects ? 1 : 0);
+}
+
+// Hotova DLSS feature z pracovniho vlakna pro presne tyto parametry vytvoreni (CreateDlss na miste volani NGX; jen
+// hlavni vlakno, pracovni uz nebezi). nullptr = zadna nebo jine parametry - CreateDlss vytvori obvykle.
+static NVSDK_NGX_Handle* AsyncTakeDlss(const NVSDK_NGX_DLSS_Create_Params& cp, uint32_t presetHint, double* ms) {
+    if (g_job.state != ASYNC_READY || g_job.kind != BMSD_UPSCALER_DLSS || !g_job.dlss || g_job.lost ||
+        g_job.vkRes != VK_SUCCESS)
+        return nullptr;
+    const NVSDK_NGX_DLSS_Create_Params& j = g_job.cp;
+    if (j.Feature.InWidth != cp.Feature.InWidth || j.Feature.InHeight != cp.Feature.InHeight ||
+        j.Feature.InTargetWidth != cp.Feature.InTargetWidth || j.Feature.InTargetHeight != cp.Feature.InTargetHeight ||
+        j.Feature.InPerfQualityValue != cp.Feature.InPerfQualityValue ||
+        j.InFeatureCreateFlags != cp.InFeatureCreateFlags || j.InEnableOutputSubrects != cp.InEnableOutputSubrects ||
+        g_job.presetHint != presetHint)
+        return nullptr;
+    NVSDK_NGX_Handle* h = g_job.dlss;
+    g_job.dlss = nullptr;
+    *ms = g_job.ms;
+    ++g_asyncTakes;
+    return h;
+}
+
+// Hotovy FSR kontext z pracovniho vlakna pro presne tyto parametry (CreateFsr, jen hlavni vlakno). false = zadny.
+static bool AsyncTakeFsr(uint32_t flags, uint32_t rW, uint32_t rH, uint32_t outW, uint32_t outH, ffxContext* ctx,
+                         bool* used31, double* ms) {
+    if (g_job.state != ASYNC_READY || g_job.kind != BMSD_UPSCALER_FSR || !g_job.fsr || g_job.fsrFlags != flags ||
+        g_job.fsrRW != rW || g_job.fsrRH != rH || g_job.fsrOutW != outW || g_job.fsrOutH != outH)
+        return false;
+    *ctx = g_job.fsr;
+    *used31 = g_job.used31;
+    *ms = g_job.ms;
+    g_job.fsr = nullptr;
+    ++g_asyncTakes;
+    return true;
+}
+
+// Nepouzity vysledek z pozadi uvolnit (pracovni vlakno uz nebezi; prikazy vytvoreni dobehly a feature / kontext
+// nikdy nebyl ve vyhodnoceni, GPU ho tedy nepouziva). Po nedobehlych prikazech (lost) se feature nesmi uvolnit -
+// zustane alokovana do konce helperu (jako u SubmitInitCmd).
+static void AsyncDrop(const char* why) {
+    if (g_job.state != ASYNC_READY) return;
+    if (g_job.dlss && !g_job.lost) {
+        const NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_ReleaseFeature(g_job.dlss);
+        Log("tvorba na pozadi: nepouzita DLSS feature uvolnena (%s; %s)", why, NgxStr(r).c_str());
+    }
+    if (g_job.fsr) {
+        const ffxReturnCode_t r = g_ffxDestroy(&g_job.fsr, nullptr);
+        Log("tvorba na pozadi: nepouzity FSR kontext uvolnen (%s; kod %u)", why, (unsigned)r);
+    }
+    g_job = AsyncJob();
+    if (!strncmp(g_sh->helperMsg, "tvorba na pozadi:", 17)) SetHelperMsg("");  // hlaska z AsyncStart uz neplati
+}
+
 // DLSS feature: vstup (render) g_rW x g_rH, vystup podle tryScale (1 = vystup W x H; S > 1 = vystup
 // round(W*S) x round(H*S)). Rezim: vstup = vystup -> DLAA, jinak podle pomeru (PickPerfQuality): S > 1 v casti A,
 // mensi render v casti B. Dva nezavisle priznaky (viz docs\advokat-upscaling-B2.md, D2): "up" (vystup != finalni
@@ -2110,8 +2585,7 @@ static void SubFail(const char* fmt, ...) {
 // nejde (zadny rezim, obraz, vytvoreni), bezi S = 1: DLSS trvale nedostupne (g_dlaaBroken) je jen kdyz selze S = 1
 // s plnym vstupem. Selhani v casti B trvale neni (SubFail).
 static void CreateDlss(float tryScale) {
-    g_dlssPreset = g_sh->preset;
-    g_dlssInputMode = g_sh->inputMode;
+    // g_dlssPreset a g_dlssInputMode (pozadavek) nastavil CreateUpscaler
     g_hdrMode = BMSD_INPUT_LDR;
     g_outScale = 1.0f;
     g_outW = g_w;
@@ -2149,6 +2623,7 @@ static void CreateDlss(float tryScale) {
     }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
+    double adoptMs = -1.0;  // >= 0: feature prevzata z tvorby na pozadi (doba tvorby na pracovnim vlakne)
     NVSDK_NGX_DLSS_Create_Params cp = {};
     NVSDK_NGX_Result r = NVSDK_NGX_Result_Fail;
     uint32_t mode = wantMode, outW = g_w, outH = g_h;
@@ -2215,7 +2690,19 @@ static void CreateDlss(float tryScale) {
             if (mode == BMSD_INPUT_HDR_AUTO || mode == BMSD_INPUT_HDR_ITM)
                 cp.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
             BeginInitCmd();
-            r = NGX_VULKAN_CREATE_DLSS_EXT1(g_dev, g_initCmd, 1, 1, &g_dlss, g_ngxParams, &cp);
+            double preMs = 0.0;
+            if (NVSDK_NGX_Handle* pre = AsyncTakeDlss(cp, presetHint, &preMs)) {
+                // Hotova feature z pracovniho vlakna (stejne parametry vytvoreni, jeji prikazy uz dobehly). Do
+                // g_ngxParams totez, co by zapsala obvykla tvorba (stav parametru pro vyhodnoceni beze zmeny).
+                SetDlssCreateParams(g_ngxParams, cp);
+                g_dlss = pre;
+                r = NVSDK_NGX_Result_Success;
+                adoptMs = preMs;
+            } else {
+                const bool fd = FeatureDelayBegin("DLSS feature");
+                r = NGX_VULKAN_CREATE_DLSS_EXT1(g_dev, g_initCmd, 1, 1, &g_dlss, g_ngxParams, &cp);
+                if (fd) FeatureDelayEnd("DLSS feature");
+            }
             vk.vkEndCommandBuffer(g_initCmd);
             if (NVSDK_NGX_SUCCEED(r) && g_dlss) {
                 created = true;
@@ -2274,15 +2761,17 @@ static void CreateDlss(float tryScale) {
     g_dlssFresh = true;
     g_dlaaFrames = 0;
     const double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpf.QuadPart;
+    char adoptNote[80] = "";  // feature z pracovniho vlakna: cas = jen prevzeti, tvorba zvlast
+    if (adoptMs >= 0.0) snprintf(adoptNote, sizeof adoptNote, " (prevzata z tvorby na pozadi, tvorba %.0f ms)", adoptMs);
     if (scale > 1.0f)
-        Log("DLSS feature (%s) vytvorena: vstup %ux%u -> vystup %ux%u, flags 0x%X, %.0f ms", PerfName(perf), g_rW,
-            g_rH, outW, outH, (unsigned)cp.InFeatureCreateFlags, ms);
+        Log("DLSS feature (%s) vytvorena: vstup %ux%u -> vystup %ux%u, flags 0x%X, %.0f ms%s", PerfName(perf), g_rW,
+            g_rH, outW, outH, (unsigned)cp.InFeatureCreateFlags, ms, adoptNote);
     else if (sub)
-        Log("DLSS feature (%s) vytvorena: vstup %ux%u (sub-rect %ux%u) -> vystup %ux%u, flags 0x%X, %.0f ms",
-            PerfName(perf), g_rW, g_rH, g_w, g_h, outW, outH, (unsigned)cp.InFeatureCreateFlags, ms);
+        Log("DLSS feature (%s) vytvorena: vstup %ux%u (sub-rect %ux%u) -> vystup %ux%u, flags 0x%X, %.0f ms%s",
+            PerfName(perf), g_rW, g_rH, g_w, g_h, outW, outH, (unsigned)cp.InFeatureCreateFlags, ms, adoptNote);
     else
-        Log("DLSS feature (DLAA) vytvorena: %ux%u, flags 0x%X, %.0f ms", g_rW, g_rH,
-            (unsigned)cp.InFeatureCreateFlags, ms);
+        Log("DLSS feature (DLAA) vytvorena: %ux%u, flags 0x%X, %.0f ms%s", g_rW, g_rH,
+            (unsigned)cp.InFeatureCreateFlags, ms, adoptNote);
     Log("vystup DLSS: %ux%u (%sx, %s)", outW, outH, ScaleStr(scale).c_str(), PerfName(perf));
     if (reqScale > 1.0f && scale == 1.0f && !sub) {
         char msg[256];
@@ -2481,7 +2970,8 @@ static bool FfxLoadLoader(std::string* why) {
         return g_ffxCreate != nullptr;
     }
     s_tried = true;
-    g_ffxDev = {g_dev, g_pd, vk.vkGetDeviceProcAddr};
+    NhSetup();  // [debug] FeatureDelayMode=1: ffx dostane zabalene vkGetDeviceProcAddr (zdrzeni uvnitr ffx)
+    g_ffxDev = {g_dev, g_pd, NhOn() ? NhGetDeviceProcAddr : vk.vkGetDeviceProcAddr};
     if (!g_cfg.fsrSignatureCheck) Log("WARN: kontrola podpisu DLL FSR je vypnuta ([upscale] FsrSignatureCheck=0)");
     if (g_vcrtMissing) {
         *why = s_err = g_vcrtWhy;
@@ -2622,6 +3112,7 @@ static bool CreateFsr(float tryScale) {
     uint32_t mode = wantMode, outW = g_w, outH = g_h, flags = 0;
     double ratio = 1.0;
     bool used31 = false;  // tento kontext vznikl se zalohou 3.1 (jen pro tento pokus, S5: ne globalne)
+    double adoptMs = -1.0;  // >= 0: kontext prevzaty z tvorby na pozadi (doba tvorby na pracovnim vlakne)
     for (;;) {
         const bool up = scale > 1.0f;
         outW = up ? (uint32_t)lround((double)g_w * scale) : g_w;
@@ -2678,7 +3169,16 @@ static bool CreateFsr(float tryScale) {
         ver.header.pNext = &be.header;
         if (g_fsrVersionId) be.header.pNext = &ov.header;
         g_fsr = nullptr;
+        double preMs = 0.0;
+        bool pre31 = false;
+        if (AsyncTakeFsr(flags, g_rW, g_rH, outW, outH, &g_fsr, &pre31, &preMs)) {
+            used31 = pre31;  // hotovy kontext z pracovniho vlakna (stejne parametry, stejna volba verze)
+            adoptMs = preMs;
+            break;
+        }
+        const bool fd = FeatureDelayBegin("FSR kontextu");
         ffxReturnCode_t r = g_ffxCreate(&g_fsr, &cd.header, nullptr);
+        if (fd) FeatureDelayEnd("FSR kontextu");
         if ((r != FFX_API_RETURN_OK || !g_fsr) && !g_fsrVersionId && g_fsr31Id) {
             // verze vybrana ffx API nejde (napr. FSR 4 bez rozsireni zarizeni) - zkusit FSR 3.1.x
             Log("FSR: ffxCreateContext s verzi vybranou ffx API selhal (kod %u) - zkousim %s", (unsigned)r,
@@ -2727,9 +3227,11 @@ static bool CreateFsr(float tryScale) {
     g_fsrLoggedNear = -1.0f;  // parametry kamery znovu do logu
     Log("FSR verze: %s (id 0x%llX, %s)", g_fsrVersionName.c_str(), (unsigned long long)pv.versionId,
         used31 ? "zaloha 3.1 - verze od ffx API nesla" : !g_fsrVersionId ? "vybrala ffx API" : "[upscale] FsrVersion");
-    Log("FSR kontext (%s) vytvoren: vstup %ux%u%s -> vystup %ux%u, flags 0x%X, %.0f ms", FsrModeName(g_perfQuality),
+    char adoptNote[80] = "";
+    if (adoptMs >= 0.0) snprintf(adoptNote, sizeof adoptNote, " (prevzaty z tvorby na pozadi, tvorba %.0f ms)", adoptMs);
+    Log("FSR kontext (%s) vytvoren: vstup %ux%u%s -> vystup %ux%u, flags 0x%X, %.0f ms%s", FsrModeName(g_perfQuality),
         g_rW, g_rH, sub ? " (sub-rect, cast B)" : "", outW, outH, flags,
-        (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpf.QuadPart);
+        (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpf.QuadPart, adoptNote);
     Log("vystup FSR: %ux%u (%sx, %s, pomer %.3f)", outW, outH, ScaleStr(scale).c_str(), FsrModeName(g_perfQuality),
         ratio);
     if (reqScale > 1.0f && scale == 1.0f) {
@@ -2765,15 +3267,16 @@ static void NoUpscaler(const char* msg) {
 // bez DLSS); netrvale selhani DLSS (cast B, SubFail) zustava jako dosud (proxy nic nedela, roztahuje engine).
 // XeSS zatim neni (bere se jako nedostupny). Vola se misto CreateDlss: import, zmena presetu / vstupu / S / renderu /
 // upscaleru, fallback po selhanem vyhodnoceni. GPU nic nezpracovava, zadna feature ani kontext neexistuje.
-static void CreateUpscaler(float tryScale) {
-    g_upReqRaw = g_sh->upscaler;
-    g_upReqValid = g_sh->upscalerValid;
+// fixed = pozadavek prijaty drive (vymena po tvorbe na pozadi); nullptr = aktualni pozadavek ze sdilene pameti.
+static void CreateUpscalerImpl(float tryScale, const UpReq* fixed) {
+    g_upReqRaw = fixed ? fixed->upscaler : g_sh->upscaler;
+    g_upReqValid = fixed ? fixed->upscalerValid : g_sh->upscalerValid;
     const uint32_t req = !g_upReqValid ? BMSD_UPSCALER_DLSS
                          : g_upReqRaw < BMSD_UPSCALER_COUNT ? g_upReqRaw : BMSD_UPSCALER_DLSS;
     // auto (od verze 13, vychozi): DLSS, kdyz jde, jinak FSR - bez hlasky o nahradnim upscaleru
     const bool autoSel = req == BMSD_UPSCALER_AUTO;
-    g_dlssPreset = g_sh->preset;
-    g_dlssInputMode = g_sh->inputMode;
+    g_dlssPreset = fixed ? fixed->preset : g_sh->preset;
+    g_dlssInputMode = fixed ? fixed->inputMode : g_sh->inputMode;
     g_hdrMode = BMSD_INPUT_LDR;
     g_outScale = 1.0f;
     g_outW = g_w;
@@ -2844,18 +3347,31 @@ static void CreateUpscaler(float tryScale) {
     NoUpscaler(msg);
 }
 
+// Vysledek tvorby na pozadi, ktery CreateUpscalerImpl neprevzal (jina konfigurace, upscaler vypnut, selhani), se
+// hned uvolni. Pracovni vlakno tu nikdy nebezi (volajici na nej pockal - AsyncSettle - nebo ho nespustil).
+static void CreateUpscaler(float tryScale, const UpReq* fixed = nullptr) {
+    CreateUpscalerImpl(tryScale, fixed);
+    AsyncDrop("pri tvorbe se nepouzil");
+}
+
 // Pred zmenou feature nebo obrazu: dobehnout vlastni praci na GPU s limitem (kGpuTimeoutNs), vkDeviceWaitIdle pak
 // uz jen potvrdi. false = GPU nedobehla (napr. semafor od proxy po ztrate zarizeni hry neprijde) -> g_fatal, helper
 // skonci a proxy most vypne (misto nekonecneho cekani).
 static void DeviceWaitIdleLocked() {
     VkResult r;
     {
-        std::lock_guard<std::mutex> a(g_queueMx);
+        MsLock(g_queueMx, MS_QLOCK);
+        std::lock_guard<std::mutex> a(g_queueMx, std::adopt_lock);
         if (g_presQMx != &g_queueMx) {
-            std::lock_guard<std::mutex> b(*g_presQMx);
+            MsLock(*g_presQMx, MS_QLOCK);
+            std::lock_guard<std::mutex> b(*g_presQMx, std::adopt_lock);
+            const LONGLONG w0 = MsNow();
             r = vk.vkDeviceWaitIdle(g_dev);
+            MsAdd(MS_FENCE, w0);
         } else {
+            const LONGLONG w0 = MsNow();
             r = vk.vkDeviceWaitIdle(g_dev);
+            MsAdd(MS_FENCE, w0);
         }
     }
     if (r != VK_SUCCESS) Log("WARN: vkDeviceWaitIdle -> VkResult %d%s", (int)r, r == VK_ERROR_DEVICE_LOST ? " (zarizeni helperu ztraceno)" : "");
@@ -2876,15 +3392,510 @@ static bool DrainGpu(const char* why) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Tvorba na pozadi: pracovni vlakno, planovani, vymena (popis u UpReq / AsyncJob vyse)
+// ---------------------------------------------------------------------------
+// Okno tvorby na pracovnim vlakne (k = 0 NGX, 1 ffx; popis u g_upCreating). Vstup: oznamit tvorbu, pak pockat, az
+// hlavni vlakno dokonci rozpracovane vyhodnoceni (milisekundy) - dalsi uz vynecha. Seq_cst (vychozi) poradi zapis /
+// cteni na obou stranach zaruci, ze vyhodnoceni a tvorba nikdy nebezi soucasne.
+static void CreateWindowEnter(int k) {
+    g_upCreating[k].store(1);
+    while (g_upInEval[k].load()) Sleep(0);
+}
+static void CreateWindowLeave(int k) { g_upCreating[k].store(0); }
+
+// Pracovni vlakno: jen vytvoreni podle planu v g_job. Pise jen vysledkova pole g_job; hlavni vlakno je cte az po
+// skonceni vlakna (WaitForSingleObject je bariera) a do te doby z g_job cte jen pole, ktera vlakno nemeni.
+static DWORD WINAPI AsyncProc(void*) {
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    if (g_job.kind == BMSD_UPSCALER_DLSS) {
+        const bool fd = FeatureDelayBegin("DLSS feature");
+        CreateWindowEnter(0);  // od ted hlavni vlakno EVALUATE_DLSS vynechava (vsechna volani NGX tohoto vlakna uvnitr)
+        for (const char* h : kPresetHints) NVSDK_NGX_Parameter_SetUI(g_asyncParams, h, g_job.presetHint);
+        NVSDK_NGX_Parameter_SetI(g_asyncParams, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vk.vkResetCommandBuffer(g_asyncCmd, 0);
+        vk.vkBeginCommandBuffer(g_asyncCmd, &bi);
+        NVSDK_NGX_Handle* h = nullptr;
+        LARGE_INTEGER n0, n1;
+        QueryPerformanceCounter(&n0);
+        g_job.ngxRes = NGX_VULKAN_CREATE_DLSS_EXT1(g_dev, g_asyncCmd, 1, 1, &h, g_asyncParams, &g_job.cp);
+        CreateWindowLeave(0);
+        if (fd) FeatureDelayEnd("DLSS feature");
+        QueryPerformanceCounter(&n1);
+        g_job.ngxMs = (n1.QuadPart - n0.QuadPart) * 1000.0 / g_qpf.QuadPart;
+        vk.vkEndCommandBuffer(g_asyncCmd);
+        if (NVSDK_NGX_SUCCEED(g_job.ngxRes) && h) {
+            g_job.dlss = h;
+            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &g_asyncCmd;
+            vk.vkResetFences(g_dev, 1, &g_asyncFence);
+            {
+                std::lock_guard<std::mutex> lk(g_queueMx);
+                g_job.vkRes = vk.vkQueueSubmit(g_queue, 1, &si, g_asyncFence);
+            }
+            if (g_job.vkRes == VK_SUCCESS) {
+                // Jako SubmitInitCmd: po krocich s logem, nejvys 60 s (pomale PC, nacitani). Bez BusyScope - most bezi.
+                LARGE_INTEGER g0, g1;
+                QueryPerformanceCounter(&g0);
+                g_job.vkRes = vk.vkWaitForFences(g_dev, 1, &g_asyncFence, VK_TRUE, kGpuStepNs);
+                if (g_job.vkRes == VK_TIMEOUT) {
+                    const ULONGLONG w0 = GetTickCount64() - kGpuStepNs / 1000000ull;
+                    Log("WARN: tvorba na pozadi: GPU zatim nedobehla prikazy vytvoreni DLSS (%.0f s) - cekam dal, nejvys "
+                        "60 s (pomale GPU / nacitani?)",
+                        kGpuStepNs / 1e9);
+                    while (g_job.vkRes == VK_TIMEOUT && GetTickCount64() - w0 < 60000)
+                        g_job.vkRes = vk.vkWaitForFences(g_dev, 1, &g_asyncFence, VK_TRUE, kGpuStepNs);
+                }
+                QueryPerformanceCounter(&g1);
+                g_job.gpuMs = (g1.QuadPart - g0.QuadPart) * 1000.0 / g_qpf.QuadPart;
+                g_job.lost = g_job.vkRes == VK_TIMEOUT;
+            }
+        }
+    } else {
+        // Stejny retezec popisu jako CreateFsr (verze od ffx API / [upscale] FsrVersion, pri selhani zaloha 3.1)
+        const bool fd = FeatureDelayBegin("FSR kontextu");
+        LARGE_INTEGER n0, n1;
+        QueryPerformanceCounter(&n0);
+        ffxCreateBackendVKDesc be = {};
+        be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+        be.deviceContext = g_ffxDev;
+        ffxOverrideVersion ov = {};
+        ov.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+        ov.versionId = g_fsrVersionId;
+        ffxCreateContextDescUpscaleVersion ver = {};
+        ver.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+        ver.version = FFX_UPSCALER_VERSION;
+        ffxCreateContextDescUpscale cd = {};
+        cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+        cd.flags = g_job.fsrFlags;
+        cd.maxRenderSize = {g_job.fsrRW, g_job.fsrRH};
+        cd.maxUpscaleSize = {g_job.fsrOutW, g_job.fsrOutH};
+        cd.fpMessage = FfxMsg;
+        cd.header.pNext = &ver.header;
+        ver.header.pNext = &be.header;
+        if (g_fsrVersionId) be.header.pNext = &ov.header;
+        ffxContext c = nullptr;
+        // Okno jako u DLSS: zda ffxDispatch upscaleru ceka na ffxCreateContext, neni zname - nahrazovani FSR je jen
+        // s [debug] CreateSkipEval bit 2 (vychozi vypnuto); FeatureDelayMode=1 se zdrzenim uvnitr ffx to zmeri
+        CreateWindowEnter(1);
+        ffxReturnCode_t r = g_ffxCreate(&c, &cd.header, nullptr);
+        CreateWindowLeave(1);
+        if (fd) FeatureDelayEnd("FSR kontextu");
+        if ((r != FFX_API_RETURN_OK || !c) && !g_fsrVersionId && g_fsr31Id) {
+            Log("FSR: ffxCreateContext s verzi vybranou ffx API selhal (kod %u) - zkousim %s (tvorba na pozadi)",
+                (unsigned)r, g_fsr31Name.c_str());
+            c = nullptr;
+            ov.versionId = g_fsr31Id;
+            be.header.pNext = &ov.header;
+            CreateWindowEnter(1);
+            r = g_ffxCreate(&c, &cd.header, nullptr);
+            CreateWindowLeave(1);
+            g_job.used31 = r == FFX_API_RETURN_OK && c;
+        }
+        g_job.ffxRes = r;
+        g_job.fsr = r == FFX_API_RETURN_OK ? c : nullptr;
+        QueryPerformanceCounter(&n1);
+        g_job.ngxMs = (n1.QuadPart - n0.QuadPart) * 1000.0 / g_qpf.QuadPart;
+    }
+    QueryPerformanceCounter(&t1);
+    g_job.ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpf.QuadPart;
+    return 0;
+}
+
+// Prostredky pracovniho vlakna pro DLSS (jednou, hlavni vlakno): command pool, buffer, fence a objekt parametru NGX.
+static bool AsyncPrepare() {
+    if (g_asyncFence && g_asyncParams) return true;
+    if (!g_asyncFence) {
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                       VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_qf};
+        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        bool ok = g_asyncPool || vk.vkCreateCommandPool(g_dev, &pci, nullptr, &g_asyncPool) == VK_SUCCESS;
+        VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, g_asyncPool,
+                                           VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        ok = ok && (g_asyncCmd || vk.vkAllocateCommandBuffers(g_dev, &cai, &g_asyncCmd) == VK_SUCCESS);
+        VkFence f = VK_NULL_HANDLE;
+        ok = ok && vk.vkCreateFence(g_dev, &fci, nullptr, &f) == VK_SUCCESS;
+        if (!ok) {
+            g_asyncBroken = true;
+            Log("WARN: tvorba na pozadi: command pool / buffer / fence nejde vytvorit - zmeny feature na hlavnim vlakne");
+            return false;
+        }
+        g_asyncFence = f;
+    }
+    if (!g_asyncParams) {
+        const NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_AllocateParameters(&g_asyncParams);
+        if (NVSDK_NGX_FAILED(r) || !g_asyncParams) {
+            g_asyncParams = nullptr;
+            g_asyncBroken = true;
+            Log("WARN: tvorba na pozadi: NGX AllocateParameters selhal (%s) - zmeny feature na hlavnim vlakne",
+                NgxStr(r).c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+// Primarni konfigurace pro pozadavek rq presne podle CreateDlss / CreateFsr (rezim, rozmery, priznaky; bez obrazu
+// a bez fallbacku po selhani tvorby - ty pripadne udela obvykla tvorba pri vymene). false = na pozadi ne (upscaler
+// vypnut, XeSS, upscaler nedostupny, vstup moc maly, GPU bez RGBA16F...) - zmenu udela hlavni vlakno obvykle.
+static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
+    const uint32_t req = !rq.upscalerValid                    ? (uint32_t)BMSD_UPSCALER_DLSS
+                         : rq.upscaler < BMSD_UPSCALER_COUNT ? rq.upscaler
+                                                              : (uint32_t)BMSD_UPSCALER_DLSS;
+    const bool dlssOk = g_ngxParams && !g_dlaaBroken, fsrOk = !g_fsrBroken && !g_fsrSuspended;
+    if (req == BMSD_UPSCALER_DLSS && dlssOk) j.kind = BMSD_UPSCALER_DLSS;
+    else if (req == BMSD_UPSCALER_FSR && fsrOk) j.kind = BMSD_UPSCALER_FSR;
+    else if (req == BMSD_UPSCALER_AUTO && (dlssOk || fsrOk)) j.kind = dlssOk ? BMSD_UPSCALER_DLSS : BMSD_UPSCALER_FSR;
+    else return false;
+    if (!(g_cfg.asyncCreate & (j.kind == BMSD_UPSCALER_DLSS ? 1 : 2))) return false;
+    if (g_rW < 32 || g_rH < 32) return false;
+    const bool sub = g_rW != g_w || g_rH != g_h;
+    char b[200];
+    if (j.kind == BMSD_UPSCALER_DLSS) {
+        const uint32_t wantMode = rq.inputMode < BMSD_INPUT_COUNT ? rq.inputMode : BMSD_INPUT_LDR;
+        if (wantMode != BMSD_INPUT_LDR && !g_hdrFmtOk) return false;  // obvykla tvorba prejde na LDR (s logem)
+        float scale = SanitizeScale(rq.outScale);
+        if (scale > 1.0f && (!g_upOk || sub)) scale = 1.0f;  // jako CreateDlss: bez shaderu zmenseni / cast B
+        uint32_t outW = g_w, outH = g_h;
+        int32_t perf = NVSDK_NGX_PerfQuality_Value_DLAA;
+        std::string why;
+        for (;;) {
+            const bool up = scale > 1.0f;
+            outW = g_w;
+            outH = g_h;
+            perf = NVSDK_NGX_PerfQuality_Value_DLAA;
+            if (up) {
+                outW = (uint32_t)lround((double)g_w * scale);
+                outH = (uint32_t)lround((double)g_h * scale);
+                if (outW > 16384 || outH > 16384) {
+                    scale = 1.0f;
+                    continue;
+                }
+            }
+            if ((up || sub) && !PickPerfQuality(outW, outH, &perf, &why)) {
+                if (!up) return false;  // cast B bez rezimu: SubFail udela obvykla cesta
+                scale = 1.0f;
+                continue;
+            }
+            break;
+        }
+        j.presetHint = rq.preset ? rq.preset : g_cfg.autoPresetK ? (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K : 0u;
+        j.cp = {};
+        j.cp.Feature.InWidth = g_rW;
+        j.cp.Feature.InHeight = g_rH;
+        j.cp.Feature.InTargetWidth = outW;
+        j.cp.Feature.InTargetHeight = outH;
+        j.cp.Feature.InPerfQualityValue = (NVSDK_NGX_PerfQuality_Value)perf;
+        j.cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+        if (wantMode != BMSD_INPUT_LDR) j.cp.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+        if (wantMode == BMSD_INPUT_HDR_AUTO || wantMode == BMSD_INPUT_HDR_ITM)
+            j.cp.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+        snprintf(b, sizeof b, "DLSS feature (%s) vstup %ux%u -> vystup %ux%u, flags 0x%X, preset %s", PerfName(perf),
+                 g_rW, g_rH, outW, outH, (unsigned)j.cp.InFeatureCreateFlags, PresetName(j.presetHint).c_str());
+    } else {
+        if (!LoadFfx()) return false;  // FSR nedostupne (log a helperMsg uz zapsal LoadFfx)
+        const uint32_t wantMode = g_cfg.fsrLinear ? BMSD_INPUT_HDR_AUTO : BMSD_INPUT_LDR;
+        if (wantMode != BMSD_INPUT_LDR && !g_hdrFmtOk) return false;
+        float scale = SanitizeScale(sub ? 1.0f : rq.outScale);
+        if (scale > 1.0f && !g_upOk) scale = 1.0f;
+        uint32_t outW = g_w, outH = g_h;
+        double ratio = 1.0;
+        for (;;) {
+            const bool up = scale > 1.0f;
+            outW = up ? (uint32_t)lround((double)g_w * scale) : g_w;
+            outH = up ? (uint32_t)lround((double)g_h * scale) : g_h;
+            ratio = std::max((double)outW / g_rW, (double)outH / g_rH);
+            if (outW > 16384 || outH > 16384 || ratio > 3.0001) {
+                if (!up) return false;
+                scale = 1.0f;
+                continue;
+            }
+            break;
+        }
+        j.fsrFlags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+        if (wantMode == BMSD_INPUT_LDR && g_cfg.fsrNonLinear) j.fsrFlags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
+        if (g_cfg.fsrDebug) j.fsrFlags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
+        j.fsrRW = g_rW;
+        j.fsrRH = g_rH;
+        j.fsrOutW = outW;
+        j.fsrOutH = outH;
+        snprintf(b, sizeof b, "FSR kontext (%s) vstup %ux%u -> vystup %ux%u, flags 0x%X",
+                 FsrModeName(PerfFromRatio(ratio)), g_rW, g_rH, outW, outH, j.fsrFlags);
+    }
+    j.what = b;
+    return true;
+}
+
+// Mereni hlavniho vlakna behem tvorby (g_ms, od AsyncStart do skonceni pracovniho vlakna) do logu a vypnout.
+// Kazda polozka: nejdelsi / soucet v ms a pocet (u zamku jen pripady, kdy se opravdu cekalo).
+static void MsReport() {
+    if (!g_msOn) return;
+    g_msOn = false;
+    const double win = (MsNow() - g_msT0) * g_msK;
+    auto f = [](int k) {
+        char b[64];
+        if (!g_ms[k].n) return std::string("-");
+        snprintf(b, sizeof b, "%.1f / %.1f (%u)", g_ms[k].max, g_ms[k].sum, g_ms[k].n);
+        return std::string(b);
+    };
+    Log("tvorba na pozadi: hlavni vlakno behem tvorby (%.0f ms): iteraci %u, snimku mostu %u (z toho nahrazeno "
+        "roztazenim %u), max iterace %.1f ms (zacala +%.0f ms od startu) | nejdelsi / soucet ms (pocet): evaluate "
+        "DLSS/FSR %s, DLSS-G %s, FSR FG / AFG %s, cekani na zamek fronty %s, vkQueueSubmit %s, cekani na zamek logu %s, "
+        "ostatni zamky (FG, busy) %s, fence / GPU %s, cekani na dokonceni tvorby %s, iterace celkem %.1f",
+        win, g_ms[MS_ITER].n, g_msFrames, g_msSkipped, g_ms[MS_ITER].max,
+        g_msIterMaxAt ? (g_msIterMaxAt - g_msT0) * g_msK : 0.0,
+        f(MS_EVAL).c_str(), f(MS_DLSSG).c_str(), f(MS_FFXFG).c_str(), f(MS_QLOCK).c_str(), f(MS_SUBMIT).c_str(),
+        f(MS_LOG).c_str(), f(MS_LOCK).c_str(), f(MS_FENCE).c_str(), f(MS_SETTLE).c_str(), g_ms[MS_ITER].sum);
+    // Hlavni vlakno stalo dlouho i pres tvorbu na pozadi (napr. zamek uvnitr ovladace, ktery nahrazeni vyhodnoceni
+    // neobejde): ktera merena cast mela nejdelsi jednotlive cekani
+    const double iterMax = g_ms[MS_ITER].max;
+    if (iterMax > 50.0) {
+        int best = -1;
+        for (int k = MS_ITER + 1; k < MS_COUNT; ++k)
+            if (g_ms[k].n && (best < 0 || g_ms[k].max > g_ms[best].max)) best = k;
+        const double part = best >= 0 ? g_ms[best].max : 0.0;
+        Log("WARN: tvorba na pozadi: hlavni vlakno stalo az %.0f ms (nejdelsi merena cast: %s %.1f ms%s) - most "
+            "i prezentace FG mezitim cekaly (zamek v ovladaci / NGX?)",
+            iterMax, best >= 0 ? kMsNames[best] : "zadna", part,
+            part < 0.5 * iterMax ? "; vetsina casu mimo merene casti" : "");
+    }
+}
+
+// Pracovni vlakno skoncilo: vysledek do logu, stav READY (prevezme ho CreateUpscaler pri vymene, jinak AsyncDrop)
+static void AsyncCollect() {
+    CloseHandle(g_job.thread);
+    g_job.thread = nullptr;
+    g_job.state = ASYNC_READY;
+    if (g_job.kind == BMSD_UPSCALER_DLSS) {
+        if (g_job.lost) {
+            g_asyncBroken = true;  // jeho command buffer a fence se uz nesmi znovu pouzit
+            Log("WARN: tvorba na pozadi: prikazy vytvoreni DLSS nedobehly na GPU do 60 s (pomale PC?) - feature se "
+                "nepouzije, dalsi zmeny feature na hlavnim vlakne");
+        } else if (g_job.dlss && g_job.vkRes == VK_SUCCESS) {
+            Log("tvorba na pozadi: DLSS feature hotova za %.0f ms (pracovni vlakno; volani NGX %.1f ms, prikazy "
+                "vytvoreni na GPU %.1f ms)",
+                g_job.ms, g_job.ngxMs, g_job.gpuMs);
+        } else {
+            // Behem tvorby existovala i dosavadni feature / kontext (dve soucasne): nedostatek VRAM tu muze nastat, i kdyz
+            // obvykla tvorba (nejdriv uvolnit dosavadni, pak vytvorit) projde
+            Log("tvorba na pozadi: vytvoreni DLSS feature selhalo za %.0f ms (%s, VkResult %d)%s - behem tvorby "
+                "existovaly dve feature / kontexty soucasne (dosavadni i nova); pri vymene nasleduje obvykla tvorba "
+                "(nejdriv se uvolni dosavadni)",
+                g_job.ms, NgxStr(g_job.ngxRes).c_str(), (int)g_job.vkRes,
+                g_job.ngxRes == NVSDK_NGX_Result_FAIL_OutOfGPUMemory || g_job.vkRes == VK_ERROR_OUT_OF_DEVICE_MEMORY
+                    ? " - nedostatek VRAM"
+                    : "");
+        }
+    } else if (g_job.fsr) {
+        Log("tvorba na pozadi: FSR kontext hotov za %.0f ms (pracovni vlakno%s; volani ffx %.1f ms)", g_job.ms,
+            g_job.used31 ? ", zaloha 3.1" : "", g_job.ngxMs);
+    } else {
+        Log("tvorba na pozadi: ffxCreateContext selhal za %.0f ms (kod %u)%s - behem tvorby existovaly dve feature / "
+            "kontexty soucasne (dosavadni i novy); pri vymene nasleduje obvykla tvorba (nejdriv se uvolni dosavadni)",
+            g_job.ms, (unsigned)g_job.ffxRes, g_job.ffxRes == FFX_API_RETURN_ERROR_MEMORY ? " - nedostatek pameti" : "");
+    }
+    MsReport();  // kde hlavni vlakno stalo, zatimco pracovni tvorilo
+}
+
+// Hlavni vlakno na pracovni ceka: priorita pracovniho na uroven cekajiciho (proti inverzi priorit)
+static void AsyncBoost() {
+    const int p = GetThreadPriority(GetCurrentThread());
+    if (p != THREAD_PRIORITY_ERROR_RETURN && p > THREAD_PRIORITY_NORMAL) SetThreadPriority(g_job.thread, p);
+}
+
+// Na pracovni vlakno pockat (hlavni vlakno; jen vzacne soubehy: import zdroju, zmena renderu, selhani vyhodnoceni).
+// Vysledek zustane pripraveny: nasledujici CreateUpscaler ho prevezme, kdyz sedi, jinak ho zahodi.
+static void AsyncSettle(const char* why) {
+    if (g_job.state != ASYNC_RUNNING) return;
+    if (WaitForSingleObject(g_job.thread, 0) != WAIT_OBJECT_0) {
+        BusyScope busy("(cekani na tvorbu na pozadi)");
+        const ULONGLONG t0 = GetTickCount64();
+        Log("tvorba na pozadi: cekam na dokonceni (%s)", why);
+        AsyncBoost();
+        const LONGLONG w0 = MsNow();
+        WaitForSingleObject(g_job.thread, INFINITE);
+        MsAdd(MS_SETTLE, w0);
+        Log("tvorba na pozadi: dokoncena po %.1f s cekani", (GetTickCount64() - t0) / 1000.0);
+    }
+    AsyncCollect();
+}
+
+// Konec helperu: pracovni vlakno nejvys ms dokoncit. false = jeste bezi (uvnitr NGX / ffx) - NGX neuklizet a proces
+// ukoncit bez CRT (AsyncTerminate).
+static bool AsyncWaitExit(DWORD ms) {
+    if (g_job.state != ASYNC_RUNNING) return true;
+    AsyncBoost();
+    if (WaitForSingleObject(g_job.thread, ms) != WAIT_OBJECT_0) {
+        Log("tvorba na pozadi jeste bezi (%.1f s) - koncim bez cekani na ni", (GetTickCount64() - g_job.t0) / 1000.0);
+        return false;
+    }
+    AsyncCollect();
+    return true;
+}
+
+// Konec helperu s kodem code. Pracovni vlakno jeste uvnitr NGX / ffx (AsyncWaitExit = false): bez uklidu NGX,
+// bez FgShutdown a bez navratu do CRT (ukonceni procesu by cekalo na zamky v DLL / volalo DLL_PROCESS_DETACH
+// s vlaknem uvnitr NGX - hrozi visici helper), jen log (Log ho hned zapisuje) a TerminateProcess. Na pomalem PC je
+// tvorba delsi nez cekani bezna. Jinak vraci code (volajici pokracuje obvyklym koncem).
+static int AsyncExit(int code, DWORD ms) {
+    SkipRunEnd("konec helperu");
+    if (AsyncWaitExit(ms)) return code;
+    Log("koncim bez uklidu NGX (TerminateProcess, kod %d) - tvorba na pozadi jeste bezi", code);
+    {
+        std::lock_guard<std::mutex> lk(g_logMx);
+        if (g_log) fflush(g_log);
+    }
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+    return code;  // (sem se nedojde)
+}
+
+// Zmenu (render beze zmeny) udelat na pozadi: pozadavek prijmout a potvrdit, dosavadni feature / kontext bezi dal.
+// false = podminky nesplneny (nic nebezi, vypnuto, upscaler vypnut / nedostupny...) - volajici udela zmenu obvykle.
+static bool AsyncStart(const UpReq& rq) {
+    if (!g_cfg.asyncCreate || g_asyncBroken || g_job.state != ASYNC_IDLE) return false;
+    const bool running = (g_dlss && !g_dlaaBroken) || (g_fsr && !g_fsrBroken);
+    if (!running || !g_ownOk || g_dlssRetryAt || rq.renderW != g_rReqW || rq.renderH != g_rReqH) return false;
+    AsyncJob j;
+    j.req = rq;
+    if (!AsyncPlan(rq, j)) return false;
+    if (j.kind == BMSD_UPSCALER_DLSS && !AsyncPrepare()) return false;
+    j.gen = g_gen;
+    j.t0 = GetTickCount64();
+    j.state = ASYNC_RUNNING;
+    g_job = j;
+    g_job.thread = CreateThread(nullptr, 0, AsyncProc, nullptr, 0, nullptr);
+    if (!g_job.thread) {
+        Log("WARN: tvorba na pozadi: vlakno nejde spustit (%lu) - zmena na hlavnim vlakne", GetLastError());
+        g_job = AsyncJob();
+        return false;
+    }
+    // NORMAL (ne nizsi): sdili s hlavnim vlaknem (HIGHEST) zamky g_queueMx, g_logMx a vnitrni zamky NGX - nizsi priorita
+    // by pri vytizenem CPU hrozila inverzi priorit. Kdyz na ni hlavni vlakno ceka, zvedne ji (AsyncBoost).
+    SetThreadPriority(g_job.thread, THREAD_PRIORITY_NORMAL);
+    // Mereni hlavniho vlakna po dobu tvorby (vypis v AsyncCollect -> MsReport)
+    for (MsAcc& a : g_ms) a = MsAcc();
+    g_msFrames = 0;
+    g_msSkipped = 0;
+    g_msIterMaxAt = 0;
+    g_msT0 = MsNow();
+    g_msOn = true;
+    // Pozadavek prijaty: potvrzeni pro proxy (PublishState) hned, skutecny stav (helperOutScale, ...) dal dosavadni
+    g_dlssPreset = rq.preset;
+    g_dlssInputMode = rq.inputMode;
+    g_upReqRaw = rq.upscaler;
+    g_upReqValid = rq.upscalerValid;
+    Log("tvorba na pozadi: start - %s (pracovni vlakno; dosavadni %s bezi dal)", g_job.what.c_str(),
+        g_fsr ? "FSR kontext" : "DLSS feature");
+    // Pro log proxy pri potvrzeni (napr. "pozadovano 2x nejde: ..."): skutecny stav je zatim dosavadni. Maze AsyncDrop.
+    char msg[256];
+    snprintf(msg, sizeof msg, "tvorba na pozadi: %s - zatim bezi dosavadni", g_job.what.c_str());
+    SetHelperMsg(msg);
+    return true;
+}
+
+// Casti vymeny (ms) pro log: dobehnuti GPU, uvolneni dosavadni feature / kontextu, tvorba nebo prevzeti nove
+struct SwapTimes {
+    double drain = 0.0, release = 0.0, create = 0.0;
+};
+
+// Zmena bez zmeny renderu na hlavnim vlakne (vymena po tvorbe na pozadi nebo jeji nahrada): GPU dobehnout, uvolnit
+// dosavadni feature / kontext a CreateUpscaler pro prijaty pozadavek (hotovy vysledek z pozadi prevezme, kdyz sedi).
+static void RecreateSync(const UpReq& rq, SwapTimes* st = nullptr) {
+    LARGE_INTEGER a, b, c, d;
+    QueryPerformanceCounter(&a);
+    if (!g_dlss && !g_fsr && !g_ownOk) return CreateUpscaler(g_outScaleReq, &rq);
+    if (!DrainGpu("vymena feature")) return;
+    QueryPerformanceCounter(&b);
+    TimingCollectAll();  // casy patri jeste k dosavadni feature
+    ReleaseDlss();
+    ReleaseFsr();
+    QueryPerformanceCounter(&c);
+    CreateUpscaler(g_outScaleReq, &rq);
+    QueryPerformanceCounter(&d);
+    if (st) {
+        const double k = 1000.0 / g_qpf.QuadPart;
+        st->drain = (b.QuadPart - a.QuadPart) * k;
+        st->release = (c.QuadPart - b.QuadPart) * k;
+        st->create = (d.QuadPart - c.QuadPart) * k;
+    }
+}
+
+// Radek o vymene se zapise az po prvnim snimku mostu s novou feature (BridgeMessage -> AsyncSwapLog): casti vymeny
+// a CPU cas prvniho vyhodnoceni (NGX / ffx muze pri prvnim pouziti nove feature jeste neco pripravovat) i snimku.
+static struct {
+    bool pending = false;
+    const char* head = "";   // jak vymena dopadla
+    SwapTimes st;
+    double mainMs = 0.0;     // cela prace hlavniho vlakna pri vymene
+    ULONGLONG since = 0;     // start tvorby (GetTickCount64)
+} g_swapLog;
+static double g_swapEvalMs = -1.0;  // CPU cas prvniho vyhodnoceni po vymene (ProcessFrame); -1 = snimek bez upscaleru
+
+static void AsyncSwapLog(double frameMs) {
+    g_swapLog.pending = false;
+    char ev[48] = "zadne (snimek bez upscaleru)";
+    if (g_swapEvalMs >= 0.0) snprintf(ev, sizeof ev, "%.1f ms CPU", g_swapEvalMs);
+    Log("tvorba na pozadi: vymena %s - prace hlavniho vlakna %.0f ms (dobehnuti GPU %.1f, uvolneni dosavadni %.1f, "
+        "tvorba / prevzeti nove %.1f), prvni vyhodnoceni %s, prvni snimek mostu %.1f ms, od pozadavku %.1f s",
+        g_swapLog.head, g_swapLog.mainMs, g_swapLog.st.drain, g_swapLog.st.release, g_swapLog.st.create, ev, frameMs,
+        (GetTickCount64() - g_swapLog.since) / 1000.0);
+    g_swapEvalMs = -1.0;
+}
+
+// Pred snimkem (BridgeMessage): dokoncenou tvorbu z pozadi pouzit. Pozadavek se mezitim zmenil -> vysledek zahodit
+// a tvorit znovu pro posledni pozadavek; jinak vymena (kratka prace hlavniho vlakna jako dalsi prepnuti, desitky ms).
+// Pred snimkem, ne po nem: DrainGpu pak ceka jen na minuly snimek mostu (obvykle uz hotovy), ne na prave odeslany.
+// false = pracovni vlakno jeste bezi (nic se nezmenilo).
+static bool AsyncApply() {
+    if (g_job.state == ASYNC_RUNNING) {
+        if (WaitForSingleObject(g_job.thread, 0) != WAIT_OBJECT_0) return false;
+        AsyncCollect();
+    }
+    if (g_job.state != ASYNC_READY) return false;
+    BusyScope busy("(vymena feature z pozadi)");
+    const UpReq cur = ReqNow();
+    const ULONGLONG since = g_job.t0;
+    if (!SameReq(cur, g_job.req) || g_job.gen != g_gen) {
+        Log("tvorba na pozadi: pozadavek se mezitim zmenil - vysledek zahazuji, tvorim pro posledni pozadavek");
+        AsyncDrop("mezitim jiny pozadavek");
+        if (!AsyncStart(cur)) RecreateSync(cur);
+        return true;
+    }
+    const bool have = (g_job.dlss && g_job.vkRes == VK_SUCCESS && !g_job.lost) || g_job.fsr;
+    const unsigned takes = g_asyncTakes;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    SwapTimes st;
+    RecreateSync(cur, &st);  // CreateUpscaler prevezme hotovou feature / kontext (log "... prevzata z tvorby na pozadi")
+    QueryPerformanceCounter(&t1);
+    if (g_fatal) return true;
+    if (g_swapLog.pending) AsyncSwapLog(0.0);  // (predchozi vymena bez snimku mostu mezi tim)
+    g_swapLog.pending = true;
+    g_swapLog.head = g_asyncTakes != takes ? "hotova (prevzato z pozadi)"
+                     : have                ? "obvyklou tvorbou (vysledek z pozadi se nehodil, viz vyse)"
+                                           : "obvyklou tvorbou (tvorba na pozadi selhala, viz vyse)";
+    g_swapLog.st = st;
+    g_swapLog.mainMs = (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpf.QuadPart;
+    g_swapLog.since = since;
+    g_swapEvalMs = -1.0;
+    return true;
+}
+
 // Proxy zmenila preset (Alt+F9), vstup DLSS (Alt+Insert), vystup DLSS (Alt+F3), render (cast B, zmena
 // mat_viewportscale) nebo upscaler (menu, od verze 11): pockat na GPU, uvolnit feature / kontext a vytvorit znovu
 // (obrazy velikosti vystupu si CreateDlss / CreateFsr prizpusobi, deskriptory prepise). Zmena renderu nic neimportuje
-// ani nevytvari vlastni obrazy (vsechny W x H).
+// ani nevytvari vlastni obrazy (vsechny W x H). Bez zmeny renderu a s bezicim upscalerem se nova feature / kontext
+// tvori na pozadi (AsyncStart) a vymeni az po dokonceni (AsyncApply); zmena renderu zustava na hlavnim vlakne.
 static void RecreateDlss() {
     BusyScope busy;
     const uint32_t p = g_sh->preset, im = g_sh->inputMode;
     const float os = g_sh->outScale;
     const uint32_t rw = g_sh->renderWidth, rh = g_sh->renderHeight;
+    const uint32_t ups = g_sh->upscaler, upv = g_sh->upscalerValid;
     if (g_fsrSuspended) {  // S5: po docasnem selhani FSR zkusit znovu pri kazde zmene od proxy (menu, klavesy)
         g_fsrSuspended = false;
         Log("FSR: po selhani vyhodnoceni (%d/%d) zkousim znovu pri teto zmene", g_fsrEvalFails, kFsrMaxEvalFails);
@@ -2906,6 +3917,22 @@ static void RecreateDlss() {
         Log("zmena vystupu DLSS: pozadovano %sx -> %sx", ScaleStr(SanitizeScale(g_outScaleReq)).c_str(),
             ScaleStr(SanitizeScale(os)).c_str());
     g_outScaleReq = os;
+    // Tvorba na pozadi (render beze zmeny): bezi-li uz, novy pozadavek jen prijmout (potvrzeni pro proxy) - po jejim
+    // dokonceni ho vyridi AsyncApply (vysledek zahodi a tvori pro posledni pozadavek). Jinak ji zkusit spustit:
+    // dosavadni feature / kontext bezi dal, vymena az po dokonceni.
+    const UpReq rq = {p, im, ups, upv, os, rw, rh};
+    const bool renderSame = rw == g_rReqW && rh == g_rReqH;
+    if (renderSame && g_job.state != ASYNC_IDLE) {
+        g_dlssPreset = p;
+        g_dlssInputMode = im;
+        g_upReqRaw = ups;
+        g_upReqValid = upv;
+        Log("tvorba na pozadi jeste %s (%.1f s) - novy pozadavek prijat, vyridi se po jejim dokonceni",
+            g_job.state == ASYNC_RUNNING ? "bezi" : "ceka na vymenu", (GetTickCount64() - g_job.t0) / 1000.0);
+        return;
+    }
+    AsyncSettle("zmena renderu");  // render se meni hned: nejdriv tvorbu na pozadi dokoncit (vysledek pak nesedi)
+    if (renderSame && AsyncStart(rq)) return;
     // Bez vlastnich obrazu (nebo jeste pred importem) - jen zapamatovat; CreateUpscaler jen ohlasi selhani podle casti
     // (A trvale, B SubFail), GPU nic nedela. Jinak (i bez feature po selhani v casti B nebo pri trvale nedostupnem
     // DLSS - muze jit FSR) se zkousi znovu.
@@ -2923,21 +3950,28 @@ static void RecreateDlss() {
 }
 
 // Vyhodnoceni DLSS pri S > 1 selhalo (ProcessFrame, snimek uz odeslan jako kopie): bez supersamplingu dal.
-// Pozadavek proxy zustava potvrzeny; znovu se zkusi az pri dalsi zmene S nebo reimportu.
+// Pozadavek proxy zustava potvrzeny; znovu se zkusi az pri dalsi zmene S nebo reimportu. Kdyz uz je prijaty jiny
+// pozadavek na S (zmena behem tvorby na pozadi - dosavadni feature jeste bezela se starym S), zkusi se nejdriv on:
+// selhalo jen S dosavadni feature. Jeho selhani pri vyhodnoceni pak vede sem znovu a uz na 1.0x.
 static void FallbackToNative() {
     BusyScope busy;
     const float was = g_outScale;
     const uint32_t ow = g_outW, oh = g_outH;
     const char* name = g_upActive == BMSD_UPSCALER_FSR ? "FSR" : "DLSS";
+    const float req = SanitizeScale(g_outScaleReq);
+    const bool tryReq = req != was && req > 1.0f;
+    AsyncSettle("prechod na 1.0x");  // CreateUpscaler vysledek z pozadi prevezme (sedi-li) nebo zahodi
     if (!DrainGpu("prechod na 1.0x")) return;
     TimingCollectAll();
     ReleaseDlss();
     ReleaseFsr();
     DestroyBig();  // vystup S > 1 uvolnit pred vytvorenim feature S = 1 (selhani byva nedostatek VRAM)
-    CreateUpscaler(1.0f);
+    if (tryReq) Log("vystup %sx selhal, prijaty pozadavek je %sx - zkousim nejdriv ten", ScaleStr(was).c_str(),
+                    ScaleStr(req).c_str());
+    CreateUpscaler(tryReq ? g_outScaleReq : 1.0f);
     char msg[256];
-    snprintf(msg, sizeof msg, "vyhodnoceni %s s vystupem %ux%u (%sx) selhalo - bezi 1.0x", name, ow, oh,
-             ScaleStr(was).c_str());
+    snprintf(msg, sizeof msg, "vyhodnoceni %s s vystupem %ux%u (%sx) selhalo - bezi %sx", name, ow, oh,
+             ScaleStr(was).c_str(), ScaleStr(g_dlss || g_fsr ? g_outScale : 1.0f).c_str());
     Log("%s", msg);
     if (g_dlss || g_fsr) SetHelperMsg(msg);
 }
@@ -2946,6 +3980,8 @@ static void FallbackToNative() {
 // (helperRenderOk = 0 -> proxy most nespousti, roztahuje engine). Neni trvale, viz SubFail.
 static void SubEvalFail() {
     BusyScope busy;
+    AsyncSettle("cast B bez DLSS");
+    AsyncDrop("cast B bez DLSS");  // novy pokus az pri dalsi zmene renderu (SubFail)
     if (!DrainGpu("cast B bez DLSS")) return;
     TimingCollectAll();
     ReleaseDlss();
@@ -2961,6 +3997,7 @@ static void SubEvalFail() {
 // kFsrMaxEvalFails selhanich za sebou.
 static void FsrEvalFail() {
     BusyScope busy;
+    AsyncSettle("FSR selhalo");
     if (!DrainGpu("FSR selhalo")) return;
     TimingCollectAll();
     ReleaseFsr();
@@ -2983,6 +4020,7 @@ static void FsrEvalFail() {
 // uvolnit (nedrzet VRAM) a zkusit FSR, symetricky s FsrEvalFail (D1). CreateUpscaler pri g_dlaaBroken DLSS preskoci.
 static void DlssEvalFail() {
     BusyScope busy;
+    AsyncSettle("DLSS selhalo");
     if (!DrainGpu("DLSS selhalo")) return;
     TimingCollectAll();
     ReleaseDlss();
@@ -2991,6 +4029,7 @@ static void DlssEvalFail() {
 
 static bool ImportResources() {
     BusyScope busy;
+    AsyncSettle("reimport zdroju");  // CreateUpscaler nize vysledek prevezme (stejne rozmery) nebo zahodi
     if (!DrainGpu("reimport zdroju")) return false;
     {  // test pomaleho importu (proxy na nej nesmi blokovat hru ani most vypnout): BMS_DLSS_TEST_SLOWIMPORT=ms
         static int s_slow = -1;
@@ -3476,6 +4515,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     // Upscaler: DLSS feature nebo FSR kontext (od verze 11); vse ostatni (vstupy, alfa, RCAS, zmenseni) je spolecne
     const bool fsrOn = g_fsr != nullptr && !g_fsrBroken;
     const bool dlaa = mode == BMSD_MODE_DLAA && ((g_dlss && !g_dlaaBroken) || fsrOn) && g_ownOk;
+    if (!dlaa) SkipRunEnd("snimek bez upscaleru (jiny rezim / upscaler nebezi)");  // nahrazovani skoncilo bez vyhodnoceni
     const bool mvDebug = mode == BMSD_MODE_MVDEBUG && g_ownOk;
     // Vstup DLSS v linearnim HDR (feature vytvorena s IsHDR a obrazy RGBA16F existuji)
     const bool hdr = dlaa && g_hdrMode != BMSD_INPUT_LDR && g_hdrImgOk;
@@ -3569,8 +4609,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 Log("strih kamery #%u: posun %.0f j, otoceni %.0f st -> reset historie DLSS", g_cuts, dist, angle);
         }
     }
-    const bool reset =
-        !camOk || cut || g_sh->resetHint || g_lastMode != BMSD_MODE_DLAA || g_dlssFresh || depthChanged || phasesChanged;
+    // (g_evalSkipped: minuly snimek nahradilo roztazeni - historie upscaleru na nej nenavazuje)
+    const bool reset = !camOk || cut || g_sh->resetHint || g_lastMode != BMSD_MODE_DLAA || g_dlssFresh || depthChanged ||
+                       phasesChanged || g_evalSkipped;
     // MV pohyblivych objektu (od verze 9): proxy je v tomto snimku prehrala do OBJMV_IN (objMvCount > 0). Bez platne
     // kamery se nepouziji (MV jsou nulove a historie DLSS se stejne resetuje).
     const uint32_t objReq = g_sh->objMvMode & (BMSD_OBJMV_ON | BMSD_OBJMV_VALIDATE | BMSD_OBJMV_VIEWMODEL);
@@ -3865,19 +4906,107 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             const char* upName = fsrOn ? "FSR" : "DLSS";
             bool evalOk;
             std::string evalErr;
-            if (fsrOn) {
+            LARGE_INTEGER ev0 = {};  // prvni vyhodnoceni po vymene z pozadi: CPU cas do logu (AsyncSwapLog)
+            if (g_swapLog.pending) QueryPerformanceCounter(&ev0);
+            const LONGLONG evMs0 = MsNow();  // mereni behem tvorby na pozadi (MS_EVAL)
+            // Pracovni vlakno je uvnitr tvorby NGX / ffx (g_upCreating): vyhodnoceni by cekalo na jeji konec (zamek
+            // NGX) - misto nej vstup roztazeny blitem do vystupu upscaleru, dozpracovani nize je stejne (alfa, RCAS,
+            // HDR -> sRGB, zmenseni pri S > 1), MV, snapshot FG a DLSS-G jedou dal. Dekker: g_upInEval = 1, pak
+            // g_upCreating (seq_cst); vynechane vyhodnoceni g_upInEval hned vraci.
+            const int gk = fsrOn ? 1 : 0;
+            const bool guard = (g_cfg.createSkipEval & (gk ? 2 : 1)) && g_skipBlitOk[hdr ? 1 : 0];
+            bool skipEval = false;
+            if (guard) {
+                g_upInEval[gk].store(1);
+                if (g_upCreating[gk].load()) {
+                    g_upInEval[gk].store(0);
+                    skipEval = true;
+                }
+            }
+            if (skipEval) {
+                // Vstup: HDR linearni RGBA16F (po linearize.comp), jinak COLOR_IN; oba ted v SHADER_READ_ONLY. Vystup
+                // upscaleru je od bariery "pre" v GENERAL. Vstup jen v renderu (cast B: sub-rect), vystup cely.
+                const VkImage srcImg = hdr ? g_linImg.img : in.img;
+                const VkImageAspectFlags srcAsp = hdr ? COLOR : in.aspect;
+                const VkAccessFlags XRW = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                VkImageMemoryBarrier sb[2] = {
+                    IB(srcImg, srcAsp, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, XRW, SRO, GEN),
+                    IB(dlssOut.img, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, GEN, GEN)};
+                PB(cmd, ALL, VK_PIPELINE_STAGE_TRANSFER_BIT, 2, sb);
+                if (sub) {
+                    // Cast B: LINEAR blit cte u praveho a dolniho okraje i texel tesne za sub-rectem (COLOR_IN: stary
+                    // obsah; g_linImg: linearize.comp ho pri g_rW % 8 == 0 nezapsal) - okraj sub-rectu nejdriv zopakovat
+                    // o 1 texel dal (= clamp), stejne jako copyIn. Dve kopie po sobe (zdroj radku zahrnuje cil sloupce).
+                    const VkPipelineStageFlags XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
+                    const VkImageMemoryBarrier eb = IB(srcImg, srcAsp, VK_ACCESS_TRANSFER_WRITE_BIT, XRW, GEN, GEN);
+                    VkImageCopy e = {};
+                    e.srcSubresource = {COLOR, 0, 0, 1};
+                    e.dstSubresource = {COLOR, 0, 0, 1};
+                    if (g_rW < g_w) {
+                        e.srcOffset = {(int32_t)g_rW - 1, 0, 0};
+                        e.dstOffset = {(int32_t)g_rW, 0, 0};
+                        e.extent = {1, g_rH, 1};
+                        vk.vkCmdCopyImage(cmd, srcImg, GEN, srcImg, GEN, 1, &e);
+                        PB(cmd, XFER, XFER, 1, &eb);
+                    }
+                    if (g_rH < g_h) {
+                        e.srcOffset = {0, (int32_t)g_rH - 1, 0};
+                        e.dstOffset = {0, (int32_t)g_rH, 0};
+                        e.extent = {std::min(g_rW + 1, g_w), 1, 1};
+                        vk.vkCmdCopyImage(cmd, srcImg, GEN, srcImg, GEN, 1, &e);
+                        PB(cmd, XFER, XFER, 1, &eb);
+                    }
+                }
+                VkImageBlit sbl = {};
+                sbl.srcSubresource = {COLOR, 0, 0, 1};
+                sbl.srcOffsets[1] = {(int32_t)g_rW, (int32_t)g_rH, 1};
+                sbl.dstSubresource = {COLOR, 0, 0, 1};
+                sbl.dstOffsets[1] = {(int32_t)g_outW, (int32_t)g_outH, 1};
+                vk.vkCmdBlitImage(cmd, srcImg, GEN, dlssOut.img, GEN, 1, &sbl,
+                                  g_skipLinear[hdr ? 1 : 0] ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+                // vstup zpet pro cteni ve shaderech (alfa a RCAS ctou COLOR_IN, bariera "post" ceka SHADER_READ_ONLY);
+                // zapis vystupu zviditelni bariera dozpracovani nize (MEMORY_WRITE ze vsech stupnu)
+                VkImageMemoryBarrier sr = IB(srcImg, srcAsp, XRW, VK_ACCESS_SHADER_READ_BIT, GEN, SRO);
+                PB(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, ALL, 1, &sr);
+                evalOk = true;
+                g_evalSkipped = true;
+                if (MsOn()) ++g_msSkipped;
+                if (!g_skipRun.on) {
+                    g_skipRun.on = true;
+                    g_skipRun.n = 0;
+                    g_skipRun.t0 = MsNow();
+                    g_skipRun.name = upName;
+                    Log("%s docasne nahrazeno roztazenim - nova feature / kontext se tvori na pozadi (vyhodnoceni by "
+                        "cekalo na tvorbu)",
+                        upName);
+                }
+                ++g_skipRun.n;
+                g_skipRun.last = MsNow();
+            } else if (fsrOn) {
                 const ffxReturnCode_t fr =
                     DispatchFsr(cmd, hdr ? g_linImg.img : in.img, hdr ? kHdrFormat : VK_FORMAT_B8G8R8A8_UNORM,
                                 depthPass ? g_depthImg.img : depth.img, depthPass, dlssOut.img,
                                 hdr ? kHdrFormat : kOutFormat, ep.InJitterOffsetX, ep.InJitterOffsetY, reset, dtMs,
                                 maskPass && maskFsr ? g_reactImg.img : VK_NULL_HANDLE);
+                if (guard) g_upInEval[gk].store(0);
                 evalOk = fr == FFX_API_RETURN_OK;
                 if (evalOk) g_fsrEvalFails = 0;  // S5: pocitaji se jen selhani za sebou
                 evalErr = "ffxDispatch kod " + std::to_string(fr);
             } else {
                 NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, g_dlss, g_ngxParams, &ep);
+                if (guard) g_upInEval[gk].store(0);
                 evalOk = NVSDK_NGX_SUCCEED(r);
                 if (!evalOk) evalErr = NgxStr(r);
+            }
+            if (!skipEval) {
+                g_evalSkipped = false;
+                SkipRunEnd(nullptr);  // prvni skutecne vyhodnoceni po nahrazovani
+            }
+            MsAdd(MS_EVAL, evMs0);
+            if (g_swapLog.pending) {
+                LARGE_INTEGER ev1;
+                QueryPerformanceCounter(&ev1);
+                g_swapEvalMs = (ev1.QuadPart - ev0.QuadPart) * 1000.0 / g_qpf.QuadPart;
             }
             ts(kTsDlss);
             if (!evalOk && up) {
@@ -4072,8 +5201,11 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     si.pSignalSemaphores = &g_semH;
     VkResult r;
     {
-        std::lock_guard<std::mutex> lk(g_queueMx);
+        MsLock(g_queueMx, MS_QLOCK);
+        std::lock_guard<std::mutex> lk(g_queueMx, std::adopt_lock);
+        const LONGLONG s0 = MsNow();
         r = vk.vkQueueSubmit(g_queue, 1, &si, g_fence[s]);
+        MsAdd(MS_SUBMIT, s0);
     }
     if (r != VK_SUCCESS) return Error("vkQueueSubmit selhal %d", r), false;
     g_fenceUsed[s] = true;
@@ -4146,9 +5278,18 @@ static bool BridgeMessage() {
             return false;
         }
     }
+    // Tvorba na pozadi dokoncena: vymena pred snimkem (DrainGpu ceka jen na minuly snimek mostu), nebo nova tvorba
+    // pro mezitim zmeneny pozadavek. Dokud bezi, nic (dosavadni feature / kontext pracuje dal). Stav pro proxy
+    // (PublishState) jde nize spolu se snimkem.
+    if (g_job.state != ASYNC_IDLE && AsyncApply() && g_fatal) {
+        SetEvent(g_evDone);
+        return false;
+    }
     uint64_t N = g_sh->frameValue;
     if (N) {
         const uint64_t posted = g_sh->postQpc;
+        LARGE_INTEGER tFrame;
+        QueryPerformanceCounter(&tFrame);
         if (!ProcessFrame(N, g_sh->mode)) {
             SetEvent(g_evDone);
             return false;
@@ -4156,6 +5297,8 @@ static bool BridgeMessage() {
         LARGE_INTEGER tSub;
         QueryPerformanceCounter(&tSub);
         CpuTiming(posted, tWake.QuadPart, tSub.QuadPart);
+        if (MsOn()) ++g_msFrames;
+        if (g_swapLog.pending) AsyncSwapLog((tSub.QuadPart - tFrame.QuadPart) * 1000.0 / g_qpf.QuadPart);
         ++g_framesDone;
         if (g_framesDone == 1 || g_framesDone % 3000 == 0)
             Log("snimku zpracovano: %llu", (unsigned long long)g_framesDone);
@@ -4239,6 +5382,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {
     if (wchar_t* p = wcsrchr(dir, L'\\')) *p = 0;
     if (wcsstr(cmdLine, L" present")) return PresentMain(wcstoul(cmdLine, nullptr, 10), dir);  // vlastni log
     g_dir = dir;
+    g_mainTid = GetCurrentThreadId();
     // Log minuleho spusteni se zachova jako .prev.
     MoveFileExW((g_dir + L"\\bms_dlss_helper.log").c_str(), (g_dir + L"\\bms_dlss_helper.log.prev").c_str(),
                 MOVEFILE_REPLACE_EXISTING);
@@ -4248,6 +5392,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {
         g_log = _wfsopen((g_dir + L"\\bms_dlss_helper." + std::to_wstring(GetCurrentProcessId()) + L".log").c_str(),
                          L"w", _SH_DENYNO);
     QueryPerformanceFrequency(&g_qpf);
+    g_msK = 1000.0 / (double)g_qpf.QuadPart;
 
     DWORD pid = wcstoul(cmdLine, nullptr, 10);
     g_prevUef = SetUnhandledExceptionFilter(CrashUef);
@@ -4315,6 +5460,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {
         if (g_fgPresenter && !g_ps) FgTryAttach();  // i kdyz most bezi bez prestavky (zadne periodicke probuzeni)
         if (g_fgPresenter && !waits[2] && g_fgEvFrame) waits[2] = g_fgEvFrame;
         DWORD w = WaitForMultipleObjects(waits[2] ? 3 : 2, waits, FALSE, g_fgPresenter ? 100 : 5000);
+        MsIterScope iter;  // mereni iterace behem tvorby na pozadi (bez cekani na udalost)
+        SkipRunIdleCheck();  // konec nahrazovani do logu, i kdyz dalsi snimek mostu neprisel
         if (w == WAIT_OBJECT_0 + 1) {
             Log("hra skoncila, koncim (zpracovano snimku: %llu)", (unsigned long long)g_framesDone);
             break;
@@ -4323,21 +5470,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {
             LARGE_INTEGER t;
             QueryPerformanceCounter(&t);
             FgOnPresentMsg(t.QuadPart);
-            if (g_bridgeFatal) return 1;  // zprava mostu zpracovana uvnitr selhala
+            // zprava mostu zpracovana uvnitr selhala (pracovni vlakno uvnitr NGX: AsyncExit proces ukonci primo)
+            if (g_bridgeFatal) return AsyncExit(1, 2000);
             continue;
         }
         if (w != WAIT_OBJECT_0) continue;
-        if (!BridgeMessage()) return 1;
+        if (!BridgeMessage()) return AsyncExit(1, 2000);
     }
 
+    // Uklid NGX jen kdyz pracovni vlakno nebezi (je-li jeste uvnitr NGX, AsyncExit proces ukonci bez FgShutdown, ktery
+    // uvolnuje DLSS-G, a bez uklidu NGX) a GPU dobehla (jinak by uvolnovani mohlo cekat).
+    AsyncExit(0, 3000);
     if (g_fgPresenter) FgShutdown();  // vlakno presentu ukoncit, swapchain a DLSS-G feature uvolnit
-    // Uklid NGX jen kdyz GPU dobehla (jinak by uvolnovani mohlo cekat navzdy).
     if (g_dev && WaitSlots(2000000000ull)) {
+        AsyncDrop("konec");
         DestroySized();
         if (g_ngxParams) NVSDK_NGX_VULKAN_DestroyParameters(g_ngxParams);
         g_ngxParams = nullptr;
         if (g_ngxCaps) NVSDK_NGX_VULKAN_DestroyParameters(g_ngxCaps);
         g_ngxCaps = nullptr;
+        if (g_asyncParams) NVSDK_NGX_VULKAN_DestroyParameters(g_asyncParams);
+        g_asyncParams = nullptr;
         if (g_ngxInit) NVSDK_NGX_VULKAN_Shutdown1(g_dev);
         Log("NGX ukonceno");
     } else if (g_dev) {

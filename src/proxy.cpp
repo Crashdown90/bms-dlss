@@ -71,6 +71,10 @@
 #include <intrin.h>  // _ReturnAddress (spike S2: kdo vola Present)
 
 #include "bmsd_shared.h"
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include "dxvk_interop.h"  // ID3D9VkInteropTexture (HDR-mod: Vulkan format cile UpdateSurface)
 #include "interop.h"
 #include "present.h"  // spike S2 ([present] HelperPresent, vychozi vypnuto)
 #include "res/version.h"
@@ -948,6 +952,8 @@ static const int kMaxCamCand = 8;
 static CamCand g_camCand[kMaxCamCand];
 static int g_nCamCand, g_lastCand = -1;
 static unsigned g_drawSeq;           // poradi drawu v ramci snimku (od 1)
+static unsigned g_mainDrawsTotal;    // drawy hlavniho zarizeni od startu ([debug] HdrSdrEncode: Present bez kresleni)
+unsigned Proxy_MainDrawSeq() { return g_mainDrawsTotal; }
 static unsigned g_zClearSeq;         // g_drawSeq v okamziku posledniho mazani hloubky
 static bool g_zClearValid;
 static IDirect3DSurface9* g_zClearDS;
@@ -3926,6 +3932,7 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
     if (g_sceneEndPending) FirePendingSceneEnd(d, "dalsim draw");
     ++g_statDraws;
     ++g_drawSeq;
+    ++g_mainDrawsTotal;
     if (g_capState == CAP_ACTIVE) {
         ++g_capDraws;
         CapPsState(d);
@@ -4707,9 +4714,178 @@ static inline bool MsaaStripSurf(IDirect3DDevice9* d, D3DMULTISAMPLE_TYPE& ms, D
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// DXVK HDR-mod (d3d9.enableRenderTargetUpgrades / enableBackBufferUpgrade): povysi i RT UI hry (Qt / ANGLE na vedlejsim
+// zarizeni D3D9Ex) a sdilene textury mezi nim a hrou. UpdateSurface / UpdateTexture ze systemove pameti do povyseneho
+// RT HDR-mod kopiruje podle formatu cile (8 B na texel) ze zdroje se 4 B na texel -> cteni za koncem zdroje, pad hry
+// v memcpy (ucrtbase) v hlavnim menu. Proxy proto RT vedlejsich zarizeni a sdilene RT vytvori bez upgradu (exporty
+// HDR-modu DXVK_D3D9_HDR_Disable/EnableRenderTargetUpgrade = globalni priznak cteny pri vytvoreni textury; pod zamkem,
+// aby RT hlavniho zarizeni vytvorene soucasne v jinem vlakne upgrade dostaly) a UpdateSurface / UpdateTexture do
+// povyseneho RT se zdrojem s jinou velikosti texelu preskoci (WARN v logu). Bez techto exportu (jine DXVK) nebo bez
+// prosle brany verze DXVK se nic nemeni.
+// ---------------------------------------------------------------------------
+typedef bool(__stdcall* PFN_HdrRtToggle)();
+typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateTex)(IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL,
+                                                   IDirect3DTexture9**, HANDLE*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_UpdateSurface)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*,
+                                                       IDirect3DSurface9*, const POINT*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_UpdateTexture)(IDirect3DDevice9*, IDirect3DBaseTexture9*,
+                                                       IDirect3DBaseTexture9*);
+static PFN_HdrRtToggle g_hdrRtOff, g_hdrRtOn;  // nullptr = DXVK bez HDR-modu
+static CRITICAL_SECTION g_hdrRtCs;
+static volatile LONG g_hdrRtLogged, g_hdrUpdLogged;
+static PFN_CreateTex o_CreateTex;
+static PFN_UpdateSurface o_UpdateSurface;
+static PFN_UpdateTexture o_UpdateTexture;
+
+// Reset hlavniho zarizeni prave bezi (novy backbuffer musi dostat upgrade): RT vedlejsich zarizeni se mezitim vytvori
+// bez prepnuti priznaku (s upgradem; pripadny upload do nich zachyti pojistka UpdateSurface / UpdateTexture). Zamek se
+// pres Reset nedrzi: Reset posila zpravy oknu a vlakno okna muze mezitim cekat na zamek (zablokovani).
+static volatile LONG g_hdrMainReset;
+
+// Vytvoreni RT: pod zamkem; vedlejsi zarizeni a sdilene prostredky bez upgradu formatu
+struct HdrRtScope {
+    bool locked = false, off = false;
+    HdrRtScope(IDirect3DDevice9* d, HANDLE* sh, const char* what, UINT w, UINT h, D3DFORMAT f) {
+        if (!g_hdrRtOff) return;
+        // vedlejsi zarizeni behem Resetu hlavniho: chvili pockat mimo zamek (Reset muze cekat na zpravy tohoto vlakna)
+        for (int i = 0; i < 500 && d != g_main && InterlockedCompareExchange(&g_hdrMainReset, 0, 0); ++i) Sleep(1);
+        EnterCriticalSection(&g_hdrRtCs);
+        locked = true;
+        off = (d != g_main || sh != nullptr) && !(d != g_main && InterlockedCompareExchange(&g_hdrMainReset, 0, 0));
+        if (off) g_hdrRtOff();
+        if (off && what && InterlockedIncrement(&g_hdrRtLogged) <= 6)
+            Log("DXVK HDR-mod: %s %ux%u D3DFMT %d na %s zarizeni%s - bez upgradu formatu", what, w, h, (int)f,
+                d == g_main ? "hlavnim" : "vedlejsim", sh ? ", sdileny" : "");
+    }
+    ~HdrRtScope() {
+        if (off) g_hdrRtOn();
+        if (locked) LeaveCriticalSection(&g_hdrRtCs);
+    }
+};
+
+// Reset (a ResetEx) hlavniho zarizeni: oznacit a pockat, az dobehne pripadne vytvareni RT vedlejsiho zarizeni
+// s vypnutym upgradem (to je kratke a na hlavni vlakno neceka); samotny Reset uz bez zamku
+struct HdrResetScope {
+    bool on = false;
+    explicit HdrResetScope(IDirect3DDevice9* d) {
+        if (!g_hdrRtOff || d != g_main) return;
+        on = true;
+        InterlockedIncrement(&g_hdrMainReset);
+        EnterCriticalSection(&g_hdrRtCs);
+        LeaveCriticalSection(&g_hdrRtCs);
+    }
+    ~HdrResetScope() {
+        if (on) InterlockedDecrement(&g_hdrMainReset);
+    }
+};
+
+// Bajty na texel nekomprimovaneho D3D formatu (0 = neznamy / komprimovany: nekontroluje se)
+static unsigned D3dFmtBytes(D3DFORMAT f) {
+    switch (f) {
+    case D3DFMT_A8: case D3DFMT_L8: case D3DFMT_P8: case D3DFMT_A4L4: case D3DFMT_R3G3B2:
+        return 1;
+    case D3DFMT_R5G6B5: case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5: case D3DFMT_A4R4G4B4: case D3DFMT_X4R4G4B4:
+    case D3DFMT_A8R3G3B2: case D3DFMT_A8L8: case D3DFMT_A8P8: case D3DFMT_L16: case D3DFMT_V8U8: case D3DFMT_L6V5U5:
+    case D3DFMT_R16F:
+        return 2;
+    case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: case D3DFMT_A8B8G8R8: case D3DFMT_X8B8G8R8: case D3DFMT_A2R10G10B10:
+    case D3DFMT_A2B10G10R10: case D3DFMT_G16R16: case D3DFMT_G16R16F: case D3DFMT_R32F: case D3DFMT_X8L8V8U8:
+    case D3DFMT_Q8W8V8U8: case D3DFMT_V16U16: case D3DFMT_A2W10V10U10:
+        return 4;
+    case D3DFMT_A16B16G16R16: case D3DFMT_A16B16G16R16F: case D3DFMT_G32R32F: case D3DFMT_Q16W16V16U16:
+        return 8;
+    case D3DFMT_A32B32G32R32F:
+        return 16;
+    default:
+        return 0;
+    }
+}
+
+// Cil kopie je RT povyseny HDR-modem na format s jinou velikosti texelu nez zdroj (HDR-mod by cetl za koncem zdroje)
+static bool HdrUpdMismatch(IUnknown* dst, D3DFORMAT srcFmt) {
+    const unsigned srcBytes = D3dFmtBytes(srcFmt);
+    if (!srcBytes) return false;
+    ID3D9VkInteropTexture* t = nullptr;
+    if (!dst || FAILED(dst->QueryInterface(__uuidof(ID3D9VkInteropTexture), (void**)&t)) || !t) {
+        IDirect3DSurface9* s = nullptr;  // povrch textury: rozhrani ma kontejner
+        IDirect3DBaseTexture9* parent = nullptr;
+        if (dst && SUCCEEDED(dst->QueryInterface(__uuidof(IDirect3DSurface9), (void**)&s)) && s) {
+            if (SUCCEEDED(s->GetContainer(__uuidof(IDirect3DBaseTexture9), (void**)&parent)) && parent) {
+                if (FAILED(parent->QueryInterface(__uuidof(ID3D9VkInteropTexture), (void**)&t))) t = nullptr;
+                parent->Release();
+            }
+            s->Release();
+        }
+        if (!t) return false;
+    }
+    VkImage img = VK_NULL_HANDLE;
+    VkImageLayout l = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    const bool ok = SUCCEEDED(t->GetVulkanImageInfo(&img, &l, &ci));
+    t->Release();
+    if (!ok) return false;
+    // jen formaty, na ktere HDR-mod RT povysuje (u ostatnich odpovida Vulkan format D3D formatu jako bez HDR-modu)
+    unsigned dstBytes = 0;
+    switch (ci.format) {
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        dstBytes = 4;
+        break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM:
+        dstBytes = 8;
+        break;
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+        dstBytes = 16;
+        break;
+    default:
+        return false;
+    }
+    return dstBytes != srcBytes;
+}
+
+static void HdrUpdSkipLog(IDirect3DDevice9* d, const char* what, D3DFORMAT f) {
+    if (InterlockedIncrement(&g_hdrUpdLogged) <= 4)
+        Log("WARN: DXVK HDR-mod: %s do povyseneho RT (D3DFMT %d, %s zarizeni) - preskoceno (HDR-mod by kopiroval "
+            "podle formatu cile a cetl za koncem zdroje)", what, (int)f, d == g_main ? "hlavni" : "vedlejsi");
+}
+
+static HRESULT STDMETHODCALLTYPE H_CreateTex(IDirect3DDevice9* d, UINT w, UINT h, UINT lv, DWORD usage, D3DFORMAT f,
+                                             D3DPOOL pool, IDirect3DTexture9** out, HANDLE* sh) {
+    if (!(usage & D3DUSAGE_RENDERTARGET)) return o_CreateTex(d, w, h, lv, usage, f, pool, out, sh);  // jen RT
+    HdrRtScope hs(d, sh, "RT textura", w, h, f);
+    return o_CreateTex(d, w, h, lv, usage, f, pool, out, sh);
+}
+
+static HRESULT STDMETHODCALLTYPE H_UpdateSurface(IDirect3DDevice9* d, IDirect3DSurface9* src, const RECT* sr,
+                                                 IDirect3DSurface9* dst, const POINT* dp) {
+    D3DSURFACE_DESC sd = {};
+    if (g_hdrRtOff && src && dst && SUCCEEDED(src->GetDesc(&sd)) && HdrUpdMismatch(dst, sd.Format))
+        return HdrUpdSkipLog(d, "UpdateSurface", sd.Format), D3D_OK;
+    return o_UpdateSurface(d, src, sr, dst, dp);
+}
+
+static HRESULT STDMETHODCALLTYPE H_UpdateTexture(IDirect3DDevice9* d, IDirect3DBaseTexture9* src,
+                                                 IDirect3DBaseTexture9* dst) {
+    if (g_hdrRtOff && src && dst) {
+        D3DSURFACE_DESC sd = {};
+        IDirect3DTexture9* t2 = nullptr;
+        IDirect3DCubeTexture9* tc = nullptr;
+        if (SUCCEEDED(src->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&t2)) && t2) {
+            if (FAILED(t2->GetLevelDesc(0, &sd))) sd.Format = D3DFMT_UNKNOWN;
+            t2->Release();
+        } else if (SUCCEEDED(src->QueryInterface(__uuidof(IDirect3DCubeTexture9), (void**)&tc)) && tc) {
+            if (FAILED(tc->GetLevelDesc(0, &sd))) sd.Format = D3DFMT_UNKNOWN;
+            tc->Release();
+        }
+        if (HdrUpdMismatch(dst, sd.Format)) return HdrUpdSkipLog(d, "UpdateTexture", sd.Format), D3D_OK;
+    }
+    return o_UpdateTexture(d, src, dst);
+}
+
 static HRESULT STDMETHODCALLTYPE H_CreateRT(IDirect3DDevice9* d, UINT w, UINT h, D3DFORMAT f, D3DMULTISAMPLE_TYPE ms,
                                             DWORD q, BOOL lock, IDirect3DSurface9** out, HANDLE* sh) {
     MsaaStripSurf(d, ms, q, "CreateRenderTarget", w, h);
+    HdrRtScope hs(d, sh, "CreateRenderTarget", w, h, f);
     return o_CreateRT(d, w, h, f, ms, q, lock, out, sh);
 }
 
@@ -4723,6 +4899,7 @@ static HRESULT STDMETHODCALLTYPE H_CreateRTEx(IDirect3DDevice9Ex* d, UINT w, UIN
                                               D3DMULTISAMPLE_TYPE ms, DWORD q, BOOL lock, IDirect3DSurface9** out,
                                               HANDLE* sh, DWORD usage) {
     MsaaStripSurf((IDirect3DDevice9*)d, ms, q, "CreateRenderTargetEx", w, h);
+    HdrRtScope hs((IDirect3DDevice9*)d, sh, "CreateRenderTargetEx", w, h, f);
     return o_CreateRTEx(d, w, h, f, ms, q, lock, out, sh, usage);
 }
 
@@ -4754,6 +4931,7 @@ static HRESULT S2Reset(IDirect3DDevice9* d9, D3DPRESENT_PARAMETERS* pp, D3DDISPL
 }
 
 static HRESULT STDMETHODCALLTYPE H_Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
+    HdrResetScope hs(d);  // HDR-mod: novy backbuffer hlavniho zarizeni s upgradem
     const bool mine = d == g_main && t_inReset++ == 0;
     if (mine) BeforeDeviceReset();
     D3DPRESENT_PARAMETERS* const gamePP = pp;
@@ -4775,6 +4953,7 @@ static HRESULT STDMETHODCALLTYPE H_Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMET
 
 static HRESULT STDMETHODCALLTYPE H_ResetEx(IDirect3DDevice9Ex* d, D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* m) {
     IDirect3DDevice9* d9 = (IDirect3DDevice9*)d;
+    HdrResetScope hs(d9);  // HDR-mod: novy backbuffer hlavniho zarizeni s upgradem
     const bool mine = d9 == g_main && t_inReset++ == 0;
     if (mine) BeforeDeviceReset();
     D3DPRESENT_PARAMETERS* const gamePP = pp;
@@ -4868,6 +5047,12 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
         HookVtbl(d, 28, (PFN_CreateRT)H_CreateRT, o_CreateRT, "Device::CreateRenderTarget");
         HookVtbl(d, 29, (PFN_CreateDS)H_CreateDS, o_CreateDS, "Device::CreateDepthStencilSurface");
     }
+    if (g_hdrRtOff) {  // DXVK HDR-mod: RT vedlejsich zarizeni a sdilene bez upgradu, UpdateSurface / UpdateTexture
+        HookVtbl(d, 23, (PFN_CreateTex)H_CreateTex, o_CreateTex, "Device::CreateTexture");
+        HookVtbl(d, 28, (PFN_CreateRT)H_CreateRT, o_CreateRT, "Device::CreateRenderTarget");
+        HookVtbl(d, 30, (PFN_UpdateSurface)H_UpdateSurface, o_UpdateSurface, "Device::UpdateSurface");
+        HookVtbl(d, 31, (PFN_UpdateTexture)H_UpdateTexture, o_UpdateTexture, "Device::UpdateTexture");
+    }
 
     IDirect3DDevice9Ex* ex = nullptr;
     if (SUCCEEDED(d->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void**)&ex)) && ex) {
@@ -4877,6 +5062,8 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
             HookVtbl(ex, 129, (PFN_CreateRTEx)H_CreateRTEx, o_CreateRTEx, "DeviceEx::CreateRenderTargetEx");
             HookVtbl(ex, 131, (PFN_CreateDSEx)H_CreateDSEx, o_CreateDSEx, "DeviceEx::CreateDepthStencilSurfaceEx");
         }
+        if (g_hdrRtOff)
+            HookVtbl(ex, 129, (PFN_CreateRTEx)H_CreateRTEx, o_CreateRTEx, "DeviceEx::CreateRenderTargetEx");
         ex->Release();
     }
     IDirect3DSwapChain9* sc = nullptr;
@@ -5199,14 +5386,26 @@ static std::string DxvkVersion(const std::wstring& path) {
     size_t r;
     while ((r = fread(buf, 1, sizeof buf, f)) > 0 && t.size() < (64u << 20)) t.append(buf, r);
     fclose(f);
+    // Retezec verze DXVK (git describe): "v3.1.1", "v3.2" (vydani bez tretiho cisla), forky s priponou za '-' / '+'
+    // ("v3.1-HDR-mod-v0.3.4", "v3.2-5-gabcdef+"). Hleda se samostatny retezec "\0v<cislo>.<cislo>[.<cislo>][pripona]\0";
+    // prvni zacinajici "v3." ma prednost (jine retezce tvaru verze v knihovne by jinak mohly branu zmast).
     auto dig = [](char c) { return c >= '0' && c <= '9'; };
-    for (size_t i = 1; i + 6 < t.size(); ++i) {
+    auto sfx = [&](char c) { return dig(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' ||
+                                    c == '_' || c == '+'; };
+    std::string first;
+    for (size_t i = 1; i + 4 < t.size(); ++i) {
         if (t[i] != 'v' || t[i - 1] != 0 || !dig(t[i + 1])) continue;
         size_t j = i + 1, dots = 0;
         while (j < t.size() && (dig(t[j]) || t[j] == '.') && j - i < 16) dots += t[j++] == '.';
-        if (dots == 2 && j < t.size() && t[j] == 0 && t[j - 1] != '.') return t.substr(i, j - i);
+        if (dots < 1 || dots > 2 || t[j - 1] == '.' || j >= t.size()) continue;
+        size_t k = j;
+        if (t[k] == '-' || t[k] == '+')
+            while (k < t.size() && sfx(t[k]) && k - i < 64) ++k;
+        if (k >= t.size() || t[k] != 0) continue;
+        if (t.compare(i, 3, "v3.") == 0) return t.substr(i, k - i);
+        if (first.empty()) first = t.substr(i, k - i);
     }
-    return "";
+    return first;
 }
 
 // Hlavicka logu: verze modu, datum, Windows, napajeni (pro hlaseni chyb)
@@ -5301,7 +5500,10 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         UpdateJitterState();
 
         std::wstring real = std::wstring(g_dir) + L"\\d3d9_dxvk.dll";
-        {  // Rozhrani interop (dxvk_interop.h) je podle DXVK 3.x: jina hlavni verze -> interop nepouzivat (mod vypnuty)
+        bool dxvkGateOk = false;  // brana verze prosla (nebo AllowUnknownDxvk): jen pak hacky pro HDR-mod
+        {  // Rozhrani interop (dxvk_interop.h) je podle DXVK 3.x: jina hlavni verze -> interop nepouzivat (mod vypnuty).
+            // Plati i pro 3.x bez tretiho cisla (v3.2) a forky s priponou (HDR-mod v3.1-HDR-mod-v0.3.4): hlavicka
+            // rozhrani je ve v3.0-v3.2 i v HDR-mod 3.x stejna. 2.x (rozhrani stejne, jinak neovereno) jen s AllowUnknownDxvk.
             const std::string dv = DxvkVersion(real);
             const bool known = dv.size() > 2 && dv[1] == '3' && dv[2] == '.';
             const bool allow = GetPrivateProfileIntW(L"bridge", L"AllowUnknownDxvk", 0, IniPath().c_str()) != 0;
@@ -5309,6 +5511,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
                 known ? "" : allow ? " - WARNING: unknown version, [bridge] AllowUnknownDxvk=1: used anyway"
                                    : " - WARNING: unknown version: DLSS / FSR and Frame Generation are off "
                                      "([bridge] AllowUnknownDxvk=1 tries anyway)");
+            dxvkGateOk = known || allow;
             if (!known && !allow && GetFileAttributesW(real.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 Interop_BlockVk();
                 g_dxvkWarn = true;
@@ -5323,6 +5526,16 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
                 b.empty() || kb ? "" : " - WARN: mod not verified on this game build (a game update may affect it)");
         }
         g_real = LoadLibraryW(real.c_str());
+        if (g_real && dxvkGateOk) {  // DXVK HDR-mod: exporty pro vypnuti upgradu RT (viz HdrRtScope)
+            g_hdrRtOff = (PFN_HdrRtToggle)GetProcAddress(g_real, "DXVK_D3D9_HDR_DisableRenderTargetUpgrade");
+            g_hdrRtOn = (PFN_HdrRtToggle)GetProcAddress(g_real, "DXVK_D3D9_HDR_EnableRenderTargetUpgrade");
+            if (g_hdrRtOff && g_hdrRtOn) {
+                InitializeCriticalSection(&g_hdrRtCs);
+                Log("DXVK: HDR-mod - RT vedlejsich zarizeni (UI) a sdilene RT bez upgradu formatu");
+            } else {
+                g_hdrRtOff = g_hdrRtOn = nullptr;
+            }
+        }
         if (!g_real) {
             g_dxvkWarn = true;
             Log("CHYBA: nelze nacist %ls (err %lu), zkousim systemovy d3d9.dll", real.c_str(), GetLastError());

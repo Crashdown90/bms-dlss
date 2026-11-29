@@ -1,0 +1,1 @@
+Replaces Black Mesa's anti-aliasing with NVIDIA DLSS / DLAA or AMD FSR and adds frame generation (DLSS-G up to 6x on RTX 50, FSR up to 6x on any Vulkan GPU, adaptive modes). Cleaner fences and wires, smooth high frame rates. Also works with Blue Shift.

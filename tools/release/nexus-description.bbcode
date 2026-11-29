@@ -26,6 +26,7 @@ Download: the Files tab here, or [url=https://github.com/Crashdown90/bms-dlss/re
 [size=4][b]Requirements[/b][/size]
 [list]
 [*]Black Mesa from Steam, current Windows version. Linux / Steam Deck (Proton) is not supported.
+[*]Also works with [b]Black Mesa: Blue Shift[/b] (Steam Workshop version): it runs on Black Mesa's own engine files, so just install the mod into Black Mesa as usual. The F4 hotkey is not set up for Blue Shift.
 [*]Graphics card with Vulkan. DLSS / DLAA: NVIDIA RTX. DLSS Frame Generation: RTX 40+ (more than 2×: RTX 50). FSR: any Vulkan GPU.
 [*]For DLSS-G: Windows hardware-accelerated GPU scheduling on.
 [*]In-game anti-aliasing (MSAA) [b]off[/b], in-game V-Sync off (use the mod's FPS cap).
@@ -57,12 +58,18 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [*]If the game image stays on the screen after Alt+Tab, set [i][present] DxvkFse=0[/i] in bms_dlss.ini and please report it with the logs.
 [*]Tested on one PC only (RTX 5080, 1440p, 165 Hz VRR). Not verified: AMD, Intel and other NVIDIA cards, monitors without VRR, 4K with the adaptive modes, adaptive modes when the game alone runs just below the target (about 75–85 % of it), the monitor mode switch with other resolutions or more monitors, Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen), a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap). Slow PCs were only emulated.
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed. The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may still warn; SHA256 checksums are included.
-[*]SHA256 of bms-dlss-1.2.0.zip: 8a2f9d9a35a33ea6b2e932dd9c0b6a3045d18e5242cb7a6ebdea848b6eb3d773
-[*]VirusTotal scan of bms-dlss-1.2.0.zip: [b]0 / 67[/b] – [url=https://www.virustotal.com/gui/file/8a2f9d9a35a33ea6b2e932dd9c0b6a3045d18e5242cb7a6ebdea848b6eb3d773]report[/url]
+[*]DXVK HDR-mod: the upscaler and frame generation work in 8-bit SDR, so with Windows HDR on, values above SDR white are clipped in the upscaled scene and in generated frames (full HDR output is not done yet). With the back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
+[*]SHA256 of bms-dlss-1.2.1.zip: 51469f8d21b42bd7b9596e00bd16890fb370f28f5eac00e92d553def67e5c1cd
 [*]Do not use in multiplayer.
 [/list]
 
 [size=4][b]Changelog[/b][/size]
+[b]1.2.1[/b]
+[list]
+[*]Switching the DLSS preset (or output size / upscaler) while playing no longer freezes the game: the new DLSS feature is created in the background; while the NVIDIA library is busy the image is briefly stretched instead of upscaled.
+[*]Any DXVK 3.x is accepted (3.2 tested); 2.x only with [i][bridge] AllowUnknownDxvk=1[/i].
+[*]DXVK HDR-mod render target / back buffer upgrades (RGBA16F): upscaling and frame generation work, a crash of HDR-mod in the game's menu is avoided.
+[/list]
 [b]1.2.0[/b]
 [list]
 [*]Steadier frame generation (NVIDIA with administrator rights): much more even display intervals with 2×–4× and the adaptive modes (about 0.5–2.5 ms more input latency); 5× and 6× trade some real frames for even pacing.
@@ -101,6 +108,8 @@ Unofficial mod, not affiliated with or endorsed by Crowbar Collective, NVIDIA or
 [size=4][b]Česky[/b][/size]
 Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD FSR[/b] a přidá [b]generování snímků[/b] (DLSS-G až 6× na RTX 50, FSR 2× a 3×–6× na všech kartách s Vulkanem, adaptivní režimy a násobek Auto do 4×). Instalace: rozbal celý zip do složky hry, spusť [b]bms-dlss\install.bat[/b] a hru spouštěj volbou Steamu [b]„DXVK“[/b] („Hrát DXVK“). Ve hře [b]Alt+N[/b] = menu (česky). Klávesa [b]F4[/b] = experimentální úsporný režim (instalace přidá řádek do autoexec.cfg, odinstalace vrátí původní přiřazení F4). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel. Když mod nic nedělá, spouštěj hru volbou „DXVK“; logy [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] jsou v bin\thirdparty\dxvk-windows-x86. Zdrojový kód: [url=https://github.com/Crashdown90/bms-dlss]GitHub[/url]. Podrobnosti v README.md v balíku.
 
-Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce. V nižším rozlišení než monitor spouštěj hru se zapnutou Frame Generation (při přepnutí režimu monitoru může být obrazovka až asi sekundu černá). Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+Funguje i s [b]Black Mesa: Blue Shift[/b] z Workshopu (stačí mod nainstalovat do Black Mesa; klávesa F4 tam není nastavená). Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce. V nižším rozlišení než monitor spouštěj hru se zapnutou Frame Generation (při přepnutí režimu monitoru může být obrazovka až asi sekundu černá). Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+
+[b]Změny 1.2.1:[/b] přepnutí presetu DLSS za hry už hru nezasekne (nová DLSS feature se tvoří na pozadí), přijme se jakékoli DXVK 3.x (testováno 3.2), upscaling a Frame Generation fungují s upgrady render targetů / backbufferu z DXVK HDR-modu (výstup zatím SDR).
 
 [b]Změny 1.2.0:[/b] výrazně rovnoměrnější Frame Generation (2×–4× a adaptivní režimy, NVIDIA s právy správce), násobek Auto a adaptivní režimy nejvýš 4×, Frame Generation i v nižším rozlišení než monitor (mod přepne režim monitoru, [i][present] FgModeSwitch[/i]), opravy adaptivních režimů (uvíznutí v generování, zkouška jen se skutečnými snímky), uklizené menu (Běžné / Pokročilé, Enter = výchozí, přepsané nápovědy), snížení odezvy zapnuté a doporučené. Obsahuje i změny 1.1.0 (DLSS-G adaptivní, FSR až 6×, libovolný cíl výstupu, spolehlivý Alt+Tab).

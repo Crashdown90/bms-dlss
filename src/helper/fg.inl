@@ -2005,6 +2005,9 @@ static bool FgWaitGpuIdle() {
 // helper nedela ani DLSS, takze hra pri zapnuti FG na tak dlouho stala. Nepouzita se uvolni po 30 s (FgKeepTick).
 static ULONGLONG g_fgKeepTick;
 static void FgReleaseFeature(const char* why, bool keepDlssg = false) {
+    // Uvolneni DLSS-G (NGX) / FSR FG (ffx) nesmi bezet soubezne s tvorbou DLSS / FSR na pozadi (helper.cpp, AsyncJob).
+    // Volajici na ni cekaji uz pred FgWaitGpuIdle; tady jen pojistka (jinak hned zpet).
+    if ((g_dlssg && !keepDlssg) || g_ffg) AsyncSettle("uvolneni generatoru FG");
     if (g_afgOk) {  // adaptivni FSR (vlastni AFG): GPU je v klidu (volajici)
         AfgDestroy();
         g_afgOk = false;
@@ -2823,6 +2826,7 @@ static bool FgImport() {
     FgBusyScope busy;
     BmsdPresentShared* ps = g_ps;
     const int32_t gen = ps->generation;
+    if (g_ffg) AsyncSettle("import obrazu presentu");  // uvolneni FSR FG nize ne soubezne s tvorbou na pozadi
     FgQuiesce();
     const bool idle = FgWaitGpuIdle();
     if (!idle) {
@@ -3240,6 +3244,24 @@ static void FgEnsureFeature(uint32_t mode) {
     }
     if (g_fgSlowUntil[mode] && GetTickCount64() < g_fgSlowUntil[mode]) return;  // odstup po selhani z pomalosti
     g_fgSlowUntil[mode] = 0;
+    // Tvorba / uvolneni DLSS-G (NGX: AllocateParameters, CREATE_DLSSG, ReleaseFeature) a FSR FG (ffx) nesmi bezet
+    // soubezne s tvorbou DLSS / FSR na pozadi (helper.cpp, AsyncJob). Necekat (blokovalo by most i prezentaci po celou
+    // tvorbu, i sekundy): odlozit - FgEnsureFeature se vola s kazdou zpravou presentu, po dokonceni tvorby probehne.
+    // Mezitim bez generatoru noveho rezimu (jen skutecne snimky). Soubeh tvorby s vyhodnocenim zustava zamerne.
+    {
+        static bool s_deferLogged;
+        if (g_job.state == ASYNC_RUNNING) {
+            if (!s_deferLogged) {
+                s_deferLogged = true;
+                Log("FG: tvorba generatoru odlozena - na pozadi se tvori DLSS feature / FSR kontext (az dobehne)");
+            }
+            return;
+        }
+        if (s_deferLogged) {
+            s_deferLogged = false;
+            Log("FG: tvorba na pozadi dobehla - generator se vytvori ted");
+        }
+    }
     FgBusyScope busy;
     if (!g_fgOutStorage) return FgFail("format backbufferu %d neumi STORAGE (vystup generatoru)", (int)g_fgFmt);
     if (g_fgFmt != VK_FORMAT_B8G8R8A8_UNORM && g_fgFmt != VK_FORMAT_R8G8B8A8_UNORM)
@@ -3496,7 +3518,10 @@ static NVSDK_NGX_Result FgRecordDlssg(VkCommandBuffer cmd, int k, int j, const F
     op.depthSubrectSize = {sn.rW, sn.rH};
     NVSDK_NGX_Parameter_SetULL(g_fgParams, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, g_fgFrameId);
     NVSDK_NGX_Parameter_SetUI(g_fgParams, NVSDK_NGX_DLSSG_Parameter_MvecJittered, 0);
-    return NGX_VK_EVALUATE_DLSSG(cmd, g_dlssg, g_fgParams, &ep, &op);
+    const LONGLONG e0 = MsNow();  // mereni behem tvorby na pozadi (MS_DLSSG)
+    const NVSDK_NGX_Result r = NGX_VK_EVALUATE_DLSSG(cmd, g_dlssg, g_fgParams, &ep, &op);
+    MsAdd(MS_DLSSG, e0);
+    return r;
 }
 
 // Vyhodnoceni FSR FG do cmd (ffxConfigure + PrepareV2 + FrameGeneration; vse se jen zaznamenava do naseho cmd, zadny
@@ -5019,7 +5044,9 @@ static void FgOnPresentMsg(LONGLONG tWake) {
             FgRestart(ps);
         }
     }
-    if (g_fgDead && g_dlssg && g_fgKeepTick && GetTickCount64() - g_fgKeepTick > 30000 && FgWaitGpuIdle())
+    // (behem tvorby DLSS / FSR na pozadi neuvolnovat - NGX soubezne ne; uvolni se po jejim dokonceni, bez cekani)
+    if (g_fgDead && g_dlssg && g_fgKeepTick && GetTickCount64() - g_fgKeepTick > 30000 && g_job.state != ASYNC_RUNNING &&
+        FgWaitGpuIdle())
         FgReleaseFeature("FG vypnuta pres 30 s");
     if (!ps || g_fgDead) return;
     MemoryBarrier();
@@ -5191,7 +5218,8 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     for (int spin = 0; spin < 12; ++spin) {  // proxy jeste cte vystupy (FGO_READING) a nic neceka ve fronte: chvili pockat (~3 ms)
         bool freeSlot = false, reading = false;
         {
-            std::lock_guard<std::mutex> lk(g_fgMx);
+            MsLock(g_fgMx, MS_LOCK);
+            std::lock_guard<std::mutex> lk(g_fgMx, std::adopt_lock);
             for (const FgOut& o : g_fgOut) freeSlot = freeSlot || o.state == FGO_FREE, reading = reading || o.state == FGO_READING;
             if (g_fgQn > 0) freeSlot = true;  // nejstarsi polozka se zahodi (jako driv)
         }
@@ -5201,7 +5229,8 @@ static void FgOnPresentMsg(LONGLONG tWake) {
         while (FgMs(t0, FgQpc()) < 0.25) YieldProcessor();
     }
     {
-        std::lock_guard<std::mutex> lk(g_fgMx);
+        MsLock(g_fgMx, MS_LOCK);
+        std::lock_guard<std::mutex> lk(g_fgMx, std::adopt_lock);
         for (int i = 0; i < kFgOut && j < 0; ++i) {
             const int c = (g_fgNextOut + i) % kFgOut;
             if (g_fgOut[c].state == FGO_FREE) j = c;
@@ -5223,7 +5252,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     const int c = g_fgSlot;
     g_fgSlot = (g_fgSlot + 1) % kSlots;
     if (g_fgFenceUsed[c]) {
-        if (vk.vkWaitForFences(g_dev, 1, &g_fgFence[c], VK_TRUE, kGpuTimeoutNs) != VK_SUCCESS) {
+        if (MsWaitFence(vk.vkWaitForFences, g_dev, g_fgFence[c], kGpuTimeoutNs) != VK_SUCCESS) {
             if (j >= 0) {
                 std::lock_guard<std::mutex> lk(g_fgMx);
                 g_fgOut[j].state = FGO_FREE;
@@ -5249,7 +5278,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     // rusi sve pohledy na MV a hloubku minuleho snimku (tools/spike_ffg). Bezne uz davno dobehly (snimek stary ~13 ms);
     // fence se tu jen ceka, vynuluje se az pri pristim pouziti slotu.
     if (gen && fsrGen && !fsrMulti && g_ffgLastSlot >= 0 && g_ffgLastSlot != c && g_fgFenceUsed[g_ffgLastSlot] &&
-        vk.vkWaitForFences(g_dev, 1, &g_fgFence[g_ffgLastSlot], VK_TRUE, kGpuTimeoutNs) != VK_SUCCESS) {
+        MsWaitFence(vk.vkWaitForFences, g_dev, g_fgFence[g_ffgLastSlot], kGpuTimeoutNs) != VK_SUCCESS) {
         {
             std::lock_guard<std::mutex> lk(g_fgMx);
             g_fgOut[j].state = FGO_FREE;
@@ -5259,7 +5288,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     }
     // AFG: nejvys 3 pary v letu (pohledy FFX) - stejne jako u FSR FG pockat na minuly par (bezne davno hotovy)
     if (gen && afg && g_afgLastSlot >= 0 && g_afgLastSlot != c && g_fgFenceUsed[g_afgLastSlot] &&
-        vk.vkWaitForFences(g_dev, 1, &g_fgFence[g_afgLastSlot], VK_TRUE, kGpuTimeoutNs) != VK_SUCCESS) {
+        MsWaitFence(vk.vkWaitForFences, g_dev, g_fgFence[g_afgLastSlot], kGpuTimeoutNs) != VK_SUCCESS) {
         {
             std::lock_guard<std::mutex> lk(g_fgMx);
             g_fgOut[j].state = FGO_FREE;
@@ -5301,7 +5330,10 @@ static void FgOnPresentMsg(LONGLONG tWake) {
             }
             if (afg) {
                 const char* stage = "";
-                if (!FgRecordAfg(cmd, k, j, *sn, reset, hl && FgHlGen(), apl, &stage)) {
+                const LONGLONG a0 = MsNow();  // mereni behem tvorby na pozadi (MS_FFXFG)
+                const bool aok = FgRecordAfg(cmd, k, j, *sn, reset, hl && FgHlGen(), apl, &stage);
+                MsAdd(MS_FFXFG, a0);
+                if (!aok) {
                     // cmd buffer je v neznamem stavu: zahodit a snimek poslat jen jako kopii
                     FgFail("vyhodnoceni adaptivniho FSR selhalo: %s - %s", stage, AfgLastError());
                     gen = false;
@@ -5311,7 +5343,9 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                 g_afgLastSlot = c;
             } else if (fsrGen) {
                 const char* stage = "";
+                const LONGLONG f0 = MsNow();
                 const ffxReturnCode_t fr = FgRecordFsr(cmd, k, j, *sn, reset, hl && FgHlGen(), &stage);
+                MsAdd(MS_FFXFG, f0);
                 if (fr != FFX_API_RETURN_OK) {
                     // cmd buffer je v neznamem stavu: zahodit a snimek poslat jen jako kopii
                     FgFail("vyhodnoceni FSR FG selhalo: %s -> kod %u", stage, (unsigned)fr);
@@ -5434,8 +5468,11 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     si.pSignalSemaphores = sigS;
     VkResult r;
     {
-        std::lock_guard<std::mutex> lk(g_queueMx);
+        MsLock(g_queueMx, MS_QLOCK);
+        std::lock_guard<std::mutex> lk(g_queueMx, std::adopt_lock);
+        const LONGLONG s0 = MsNow();
         r = vk.vkQueueSubmit(g_queue, 1, &si, g_fgFence[c]);
+        MsAdd(MS_SUBMIT, s0);
     }
     if (r != VK_SUCCESS) {
         if (j >= 0) {
@@ -5467,7 +5504,8 @@ static void FgOnPresentMsg(LONGLONG tWake) {
         g_fgFresh = true;  // po kazdem snimku bez vyhodnoceni historie neplati
     }
     if (j >= 0) {
-        std::lock_guard<std::mutex> lk(g_fgMx);
+        MsLock(g_fgMx, MS_LOCK);
+        std::lock_guard<std::mutex> lk(g_fgMx, std::adopt_lock);
         // vlakno presentu nestiha: nejstarsi polozku zahodit (rozvrh A drzi polozky do jejich casu zobrazeni: az 3)
         if (g_fgQn >= (adapt && apl.fixedTimes ? 3 : 2)) {
             g_fgOut[g_fgQ[0].slot].state = FGO_FREE;

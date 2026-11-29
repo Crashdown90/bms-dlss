@@ -35,7 +35,8 @@ wires and grates, and smooth high frame rates. Made by **Crashdown**. Česky ní
 ## Requirements
 - Black Mesa from Steam, current Windows version (the game folder must contain
   `bin\thirdparty\dxvk-windows-x86\d3d9.dll` – it ships with the game). Windows only; Linux / Steam Deck (Proton) is
-  not supported.
+  not supported. The mod runs on top of the game's DXVK; a replaced DXVK works if it is version 3.x (e.g. 3.2 or the
+  DXVK HDR-mod 3.x).
 - Graphics card with Vulkan. DLSS / DLAA: NVIDIA GeForce RTX. DLSS Frame Generation: RTX 40 or newer
   (more than 2×: RTX 50). FSR upscaling and FSR frame generation: any card with Vulkan.
 - Windows 10/11, hardware-accelerated GPU scheduling on (Windows Settings > Display > Graphics) for DLSS-G.
@@ -123,9 +124,20 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
   (including the steadier pacing without administrator rights at the default cap). Slow PCs were only emulated (fewer
   CPU cores, paused helper).
 - A game that does not respond (long loading) is minimized late after Alt+Tab; its last image stays until then.
+- DXVK HDR-mod: the upscaler and frame generation work in 8-bit SDR, so with Windows HDR on, values above SDR white are
+  clipped in the upscaled scene and in generated frames (full HDR output through the mod is not done yet). With the
+  back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental
+  `[debug] HdrSdrEncode=1` brings it close to normal without frame generation. HDR output was not tested.
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.2.1**
+- Switching the DLSS preset (or output size / upscaler) while playing no longer freezes the game: the new DLSS feature
+  is created in the background; while the NVIDIA library is busy the image is briefly stretched instead of upscaled.
+- Any DXVK 3.x is accepted (3.2 tested); 2.x only with `[bridge] AllowUnknownDxvk=1`.
+- DXVK HDR-mod render target / back buffer upgrades (RGBA16F): upscaling and frame generation work, a crash of HDR-mod in
+  the game's menu is avoided.
+
 **1.2.0**
 - Steadier frame generation (NVIDIA with administrator rights): much more even display intervals with 2×–4× and the
   adaptive modes (about 0.5–2.5 ms more input latency); 5× and 6× trade some real frames for even pacing.
@@ -210,7 +222,7 @@ a mříže a plynulé vysoké FPS. Autor: **Crashdown**.
 ## Požadavky
 - Black Mesa ze Steamu, aktuální verze pro Windows (ve složce hry musí být
   `bin\thirdparty\dxvk-windows-x86\d3d9.dll` – je součástí hry). Jen Windows; Linux / Steam Deck (Proton) není
-  podporovaný.
+  podporovaný. Mod běží nad DXVK hry; vyměněné DXVK funguje, pokud je to verze 3.x (např. 3.2 nebo DXVK HDR-mod 3.x).
 - Grafická karta s Vulkanem. DLSS / DLAA: NVIDIA GeForce RTX. DLSS Frame Generation: RTX 40 a novější (víc než 2×:
   RTX 50). FSR a FSR Frame Generation: libovolná karta s Vulkanem.
 - Windows 10/11, pro DLSS-G zapnuté hardwarově akcelerované plánování GPU (Nastavení > Obrazovka > Grafika).
@@ -292,9 +304,20 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
   (nekontrolováno na obrazovce), účet Windows bez práv správce (i rovnoměrnější snímky bez práv správce s výchozím
   stropem). Pomalá PC byla jen napodobena (méně jader CPU, pozastavený helper).
 - Hra, která zrovna neodpovídá (dlouhé načítání), se po Alt+Tabu minimalizuje pozdě; do té doby je vidět její obraz.
+- DXVK HDR-mod: upscaler i Frame Generation pracují v 8bitovém SDR, takže se zapnutým HDR ve Windows se hodnoty nad
+  bílou SDR v upscalované scéně a v generovaných snímcích oříznou (plný HDR výstup přes mod zatím není). S upgradem
+  backbufferu a vypnutým HDR ve Windows je obraz tmavší, i bez modu; pokusné `[debug] HdrSdrEncode=1` ho bez Frame
+  Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.2.1**
+- Přepnutí presetu DLSS (nebo velikosti výstupu / upscaleru) za hry už hru nezasekne: nová DLSS feature se tvoří na
+  pozadí; dokud je knihovna NVIDIA zaneprázdněná, obraz se na chvíli jen roztáhne místo upscalingu.
+- Přijme se jakékoli DXVK 3.x (testováno 3.2); 2.x jen s `[bridge] AllowUnknownDxvk=1`.
+- Upgrady render targetů / backbufferu z DXVK HDR-modu (RGBA16F): upscaling i Frame Generation fungují, pád HDR-modu
+  v menu hry je ošetřený.
+
 **1.2.0**
 - Rovnoměrnější Frame Generation (NVIDIA s právy správce): výrazně pravidelnější intervaly zobrazení při 2×–4×
   a v adaptivních režimech (odezva asi o 0,5–2,5 ms delší); 5× a 6× dávají přednost rovnoměrnosti před počtem
