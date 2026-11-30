@@ -39,3 +39,7 @@ kept. Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use t
 SHA256 of `bms-dlss-1.2.2.zip`: `71f05a0dc5bccda3879500bbee3132ea518046ea412ddf90c986ae9efb67abd7`
 
 VirusTotal: 0 / 66 (https://www.virustotal.com/gui/file/71f05a0dc5bccda3879500bbee3132ea518046ea412ddf90c986ae9efb67abd7)
+
+## Known issues (found after release)
+- **Lens flares / sun glare flicker with DLSS and FSR** when the light source is partly covered (e.g. at the edge of a wall); the flicker also shows on the area around the glare. This affects all versions. Workaround: turn off lens flares in the game's video settings. A fix is planned.
+- **The experimental F4 power saving modes (lower render resolution) will be removed in the next version.** In this engine the image is much blurrier than DLAA, and lights, shadows and effects don't match everywhere. Please use DLAA (default) or supersampling (Alt+F3).

@@ -16,9 +16,9 @@ Install
 2. Steam > Black Mesa > Manage > Browse local files. Extract this zip into that folder
    (you get a "bms-dlss" folder next to bms.exe).
 3. Run bms-dlss\install.bat. It renames the game's DXVK d3d9.dll to d3d9_dxvk.dll
-   (backup d3d9.dll.original), copies the mod next to it and adds the F4 key for the
-   experimental power saving mode (bms\cfg\bms_dlss_upscale.cfg + one line in
-   autoexec.cfg; a previous F4 binding is replaced and restored on uninstall).
+   (backup d3d9.dll.original), copies the mod next to it and adds
+   bms\cfg\bms_dlss_upscale.cfg + one line in autoexec.cfg (native render resolution
+   at game start; the F4 key is no longer bound).
 4. Start the game with the Steam launch option "Play DXVK". If Steam does not ask:
    Black Mesa > Properties > General > Launch options / "Selected launch option" > DXVK.
    With the default option ("Play Black Mesa") the game does not use DXVK and the mod
@@ -40,7 +40,7 @@ ReShade
 Uninstall
 - Close the game and run bms-dlss\uninstall.bat. It restores the original DXVK (a newer
   DXVK from a Steam update is left unchanged), removes the DLSS / FSR libraries and the
-  F4 line from autoexec.cfg. Settings, logs and d3d9.dll.original stay. Fallback: Steam >
+  mod's line from autoexec.cfg. Settings, logs and d3d9.dll.original stay. Fallback: Steam >
   Verify integrity of game files (then remove "exec bms_dlss_upscale" from autoexec.cfg).
   If the image stays blurry, type mat_viewportscale 1 in the game console.
 
@@ -71,9 +71,9 @@ Instalace
 2. Steam > Black Mesa > Spravovat > Prochazet mistni soubory. Do teto slozky rozbal zip
    (vznikne slozka "bms-dlss" vedle bms.exe).
 3. Spust bms-dlss\install.bat. Prejmenuje d3d9.dll z DXVK hry na d3d9_dxvk.dll (zaloha
-   d3d9.dll.original), zkopiruje vedle nej mod a prida klavesu F4 pro usporny rezim
-   (bms\cfg\bms_dlss_upscale.cfg + jeden radek v autoexec.cfg; predchozi prirazeni F4
-   nahradi a odinstalace ho vrati).
+   d3d9.dll.original), zkopiruje vedle nej mod a prida bms\cfg\bms_dlss_upscale.cfg
+   + jeden radek v autoexec.cfg (nativni rozliseni renderu po startu hry; klavesa F4
+   se uz nenastavuje).
 4. Hru spoustej volbou Steamu "Hrat DXVK" ("Play DXVK"). Kdyz se Steam nepta:
    Black Mesa > Vlastnosti > Obecne > Moznosti spusteni / "Zvolena moznost spusteni" > DXVK.
    Pri vychozi volbe ("Hrat Black Mesa") hra DXVK nepouzije a mod se vubec nenacte
@@ -94,7 +94,7 @@ ReShade
 
 Odinstalace
 - Zavri hru a spust bms-dlss\uninstall.bat. Vrati puvodni DXVK (novejsi DXVK z aktualizace
-  Steamu necha), odebere knihovny DLSS / FSR a radek F4 z autoexec.cfg. Nastaveni, logy
+  Steamu necha), odebere knihovny DLSS / FSR a radek modu z autoexec.cfg. Nastaveni, logy
   a d3d9.dll.original zustanou. Nouzove: Steam > Overit integritu souboru hry (pak smaz
   radek "exec bms_dlss_upscale" z autoexec.cfg). Kdyz zustane obraz rozmazany, zadej
   v konzoli hry mat_viewportscale 1.

@@ -30,7 +30,6 @@ wires and grates, and smooth high frame rates. Made by **Crashdown**. Česky ní
 - Latency reduction similar to NVIDIA Reflex when the GPU is the bottleneck (on by default, recommended).
 - In-game menu (**Alt+N**), Czech and English: the basics on the Common page, the rest on the Advanced page; Enter sets
   a number item to its default. Settings are saved to `bms_dlss.ini`.
-- **F4** toggles an experimental power saving mode (lower render resolution, reconstructed by DLSS) – see below.
 
 ## Requirements
 - Black Mesa from Steam, current Windows version (the game folder must contain
@@ -47,7 +46,7 @@ wires and grates, and smooth high frame rates. Made by **Crashdown**. Česky ní
 2. Steam > Black Mesa > Manage > Browse local files. Extract the **whole** zip into that folder (a `bms-dlss` folder
    appears next to `bms.exe`).
 3. Run `bms-dlss\install.bat`. It keeps the game's DXVK as `d3d9_dxvk.dll` (backup `d3d9.dll.original`), copies the
-   mod next to it and sets up the F4 key (one line in `bms\cfg\autoexec.cfg`, see below).
+   mod next to it and adds one line to `bms\cfg\autoexec.cfg` (see below).
 4. **Start the game with the Steam launch option "DXVK"** (Steam shows "Play DXVK"). If Steam does not ask:
    Black Mesa > Properties > General > Selected launch option > DXVK. With the default "Play Black Mesa" the mod is
    not loaded at all (no error, just no effect).
@@ -57,20 +56,21 @@ After a game update or "Verify integrity of game files", Steam may restore the o
 `install.bat` again – your settings are kept.
 
 **Uninstall:** close the game and run `bms-dlss\uninstall.bat`. It restores the game's DXVK (if Steam has already
-put a newer DXVK back, it is left unchanged), removes the mod's libraries, the F4 line from `autoexec.cfg` and gives
-F4 back its previous binding. Settings, logs and the backup `d3d9.dll.original` stay in
+put a newer DXVK back, it is left unchanged), removes the mod's libraries and its line from `autoexec.cfg` (an F4
+binding replaced by an older version of the mod is restored). Settings, logs and the backup `d3d9.dll.original` stay in
 `bin\thirdparty\dxvk-windows-x86`; delete them and the `bms-dlss` folder manually if you want. As a fallback you can
-also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays (remove the line
+also verify the game files in Steam – the mod's line in `autoexec.cfg` then stays (remove the line
 `exec bms_dlss_upscale` by hand); with ReShade connected this fallback does not work (see ReShade below).
 
-## F4 power saving mode and autoexec.cfg
-- **F4** cycles native → Quality (render 0.667) → Balanced (render 0.58). The game renders fewer pixels and DLSS
-  reconstructs the full image – less GPU load, slightly softer image. Experimental. After a game start the render is
-  always native.
+## autoexec.cfg and the removed F4 power saving mode
+- The experimental power saving mode (F4: Quality / Balanced, a lower render resolution reconstructed by DLSS) was
+  removed – it caused ghosting and misplaced shadows and lights. The mod always works at the native render resolution
+  (DLAA, optionally supersampling).
 - The installer copies `bms\cfg\bms_dlss_upscale.cfg` and adds the line `exec bms_dlss_upscale` to
-  `bms\cfg\autoexec.cfg`. If F4 was bound to another command, the installer says so, remembers it and the uninstaller
-  restores it.
-- If the image stays blurry after uninstalling, type `mat_viewportscale 1` in the game console.
+  `bms\cfg\autoexec.cfg`. It only sets the native render resolution at every game start; F4 is no longer bound.
+- If F4 is still bound to the old mode from an earlier version, the key does nothing.
+  Bind F4 to anything else in the game's keyboard options if you want to use it.
+- If the image is blurry (also after uninstalling), type `mat_viewportscale 1` in the game console.
 
 ## Recommended settings
 - **Image:** DLSS preset K at native (DLAA) or supersampling 4/3–1.5×. Preset L (experimental) at 2× gives the
@@ -101,6 +101,10 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
   name).
 
 ## ReShade
+> **Known problem:** with ReShade for Direct3D 9 connected in front of the mod, the image in motion is worse than
+> without it (the crosshair leaves ghost copies, mostly over bright objects, and FSR looks smeared). Until this is
+> fixed, play without ReShade if you notice it. ReShade for Vulkan without frame generation is not affected.
+
 - **Recommended:** ReShade **6.7.1 or newer** for **Direct3D 9**. In ReShade setup pick `bms.exe` and
   "Microsoft DirectX 9", then run bms-dlss `install.bat` (again). The order does not matter – `install.bat` finds
   ReShade and connects it to the mod: game → ReShade → bms-dlss → DXVK. After reinstalling ReShade or bms-dlss, or
@@ -118,9 +122,7 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
   stays on top of the effects; depth-based effects (MXAO, DOF, fog) get the game's depth.
 - **Depth:** with the default native resolution (DLAA) the depth fits without any setting. Keep
   `RESHADE_DEPTH_INPUT_IS_REVERSED=0` (ReShade setup sets it for Black Mesa).
-  - *Experimental F4 modes only (no further support):* the depth has the lower render resolution and sits in the
-    top left corner. In ReShade (Home → Edit global preprocessor definitions) set `RESHADE_DEPTH_INPUT_X_SCALE` and
-    `RESHADE_DEPTH_INPUT_Y_SCALE` to 1.5 for Quality (render 0.667) or 1.724 for Balanced (render 0.58); 1 = native.
+  Leave `RESHADE_DEPTH_INPUT_X_SCALE` and `RESHADE_DEPTH_INPUT_Y_SCALE` at 1.
 - **ReShade for Vulkan** (installed with the API "Vulkan") works only without frame generation. With frame generation
   its effects are not visible but still cost GPU time; the mod then writes a warning to `bms_dlss.log` and shows a short
   note in the game. Fix: uninstall it in ReShade setup, install ReShade for Direct3D 9 and run `install.bat` again.
@@ -171,12 +173,19 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
   is being worked on. With the
   back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental
   `[debug] HdrSdrEncode=1` brings it close to normal without frame generation. HDR output was not tested.
+- With ReShade for Direct3D 9 connected in front of the mod, the image in motion is worse (see "ReShade").
+- Thin shiny edges (e.g. on the weapon) can shimmer slightly with DLSS / FSR; without them they show aliasing instead.
 - Do not use the mod in multiplayer.
 
 ## Changelog
-**Next version (not released yet)**
-- ReShade for Direct3D 9 is connected in front of the mod by `install.bat` (effects also in generated frames), see
-  "ReShade". Note: the `uninstall.bat` of 1.2.2 and older leaves such a chain behind.
+**1.2.4**
+- The experimental F4 power saving modes (lower render resolution, Quality / Balanced) were removed: the image was
+  much blurrier than DLAA and lights, shadows and effects did not match everywhere. F4 no longer does anything; use
+  DLAA (default) or supersampling (Alt+F3).
+- With ReShade, keys used in the mod menu (arrows, Enter, Esc) no longer reach the game (the camera turned with the
+  arrows).
+- Lens flares, the sun glow, lamps and glowing crystals no longer flicker with DLSS / FSR while the light is partly
+  hidden (`[upscale] SceneEndSkipModel`, `[upscale] OcclusionSmooth`).
 **1.2.3** (pre-release)
 - ReShade for Direct3D 9 is connected in front of the mod by `install.bat` (effects also in frames made by frame
   generation; before, ReShade for Direct3D 9 silently ran the game without DXVK and without the mod). See "ReShade".
@@ -275,7 +284,6 @@ a mříže a plynulé vysoké FPS. Autor: **Crashdown**.
 - Snížení latence podobné NVIDIA Reflex, když brzdí grafická karta (výchozí zapnuto, doporučeno).
 - Menu ve hře (**Alt+N**), česky a anglicky: základ na stránce Běžné, zbytek na stránce Pokročilé; Enter vrátí číselnou
   položku na výchozí hodnotu. Nastavení se ukládá do `bms_dlss.ini`.
-- **F4** přepíná experimentální úsporný režim (nižší rozlišení renderu dopočítané DLSS) – viz níže.
 
 ## Požadavky
 - Black Mesa ze Steamu, aktuální verze pro Windows (ve složce hry musí být
@@ -291,7 +299,7 @@ a mříže a plynulé vysoké FPS. Autor: **Crashdown**.
 2. Steam > Black Mesa > Spravovat > Procházet místní soubory. Do této složky rozbal **celý** zip (vznikne `bms-dlss`
    vedle `bms.exe`).
 3. Spusť `bms-dlss\install.bat`. DXVK hry ponechá jako `d3d9_dxvk.dll` (záloha `d3d9.dll.original`), vedle něj
-   nakopíruje mod a nastaví klávesu F4 (jeden řádek v `bms\cfg\autoexec.cfg`, viz níže).
+   nakopíruje mod a přidá jeden řádek do `bms\cfg\autoexec.cfg` (viz níže).
 4. **Hru spouštěj volbou Steamu „DXVK“** (Steam ukazuje „Hrát DXVK“). Když se Steam neptá: Black Mesa > Vlastnosti >
    Obecné > Zvolená možnost spuštění > DXVK. Při výchozí volbě „Hrát Black Mesa“ se mod vůbec nenačte (žádná chyba,
    jen nic nedělá).
@@ -301,17 +309,20 @@ Po aktualizaci hry nebo „Ověřit integritu souborů“ může Steam vrátit p
 (nastavení zůstane).
 
 **Odinstalace:** zavři hru a spusť `bms-dlss\uninstall.bat`. Vrátí DXVK hry (když už Steam vrátil novější DXVK,
-nechá ho), odebere knihovny modu, řádek F4 z `autoexec.cfg` a klávese F4 vrátí původní přiřazení. Nastavení, logy
-a záloha `d3d9.dll.original` zůstanou v `bin\thirdparty\dxvk-windows-x86`; ty a složku `bms-dlss` můžeš smazat ručně.
-Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `autoexec.cfg` pak zůstane (řádek
+nechá ho), odebere knihovny modu a jeho řádek z `autoexec.cfg` (přiřazení F4, které nahradila starší verze modu,
+vrátí). Nastavení, logy a záloha `d3d9.dll.original` zůstanou v `bin\thirdparty\dxvk-windows-x86`; ty a složku
+`bms-dlss` můžeš smazat ručně.
+Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `autoexec.cfg` pak zůstane (řádek
 `exec bms_dlss_upscale` smaž ručně); se zapojeným ReShade to nestačí (viz ReShade níže).
 
-## Úsporný režim F4 a autoexec.cfg
-- **F4** přepíná nativní → Quality (render 0,667) → Balanced (render 0,58). Hra kreslí méně pixelů a DLSS dopočítá
-  celý obraz – menší zátěž GPU, obraz o něco měkčí. Experimentální. Po startu hry je render vždy nativní.
+## autoexec.cfg a odstraněný úsporný režim F4
+- Experimentální úsporný režim (F4: Quality / Balanced, nižší rozlišení renderu dopočítané DLSS) byl odstraněn –
+  dělal duchy a posunuté stíny a světla. Mod pracuje vždy v nativním rozlišení renderu (DLAA, volitelně supersampling).
 - Instalace nakopíruje `bms\cfg\bms_dlss_upscale.cfg` a do `bms\cfg\autoexec.cfg` přidá řádek
-  `exec bms_dlss_upscale`. Když byla na F4 jiná akce, instalace to ohlásí, zapamatuje si ji a odinstalace ji vrátí.
-- Když po odinstalaci zůstane obraz rozmazaný, zadej v konzoli hry `mat_viewportscale 1`.
+  `exec bms_dlss_upscale`. Ten jen při každém startu hry nastaví nativní rozlišení renderu; klávesa F4 se už nenastavuje.
+- Když má F4 ze starší verze ještě přiřazený starý režim, klávesa nic nedělá. Jinou akci
+  jí přiřadíš v nastavení kláves hry.
+- Když je obraz rozmazaný (i po odinstalaci), zadej v konzoli hry `mat_viewportscale 1`.
 
 ## Doporučené nastavení
 - **Obraz:** preset K nativně (DLAA) nebo se supersamplem 4/3–1,5×. Preset L (experimentální) při 2× dává
@@ -341,6 +352,10 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
   logy. Logy obsahují verzi Windows, GPU, ovladač a cestu ke složce hry (může v ní být jméno uživatele Windows).
 
 ## ReShade
+> **Známý problém:** s ReShade pro Direct3D 9 zapojeným před modem je obraz v pohybu horší než bez něj (zaměřovací
+> kříž nechává duchy, hlavně na světlých objektech, a FSR je rozmazané). Než se to opraví, hraj bez ReShade, pokud
+> to vidíš. ReShade pro Vulkan bez generování snímků se to netýká.
+
 - **Doporučeno:** ReShade **6.7.1 nebo novější** pro **Direct3D 9**. V instalátoru ReShade vyber `bms.exe`
   a „Microsoft DirectX 9“, pak spusť `install.bat` modu (znovu). Na pořadí nezáleží – `install.bat` ReShade najde
   a zapojí ho před mod: hra → ReShade → bms-dlss → DXVK. Po přeinstalaci ReShade nebo modu a po aktualizaci hry spusť
@@ -357,9 +372,7 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
   nad efekty; efekty z hloubky (MXAO, DOF, mlha) dostanou hloubku hry.
 - **Hloubka:** ve výchozím nativním rozlišení (DLAA) sedí bez nastavování. `RESHADE_DEPTH_INPUT_IS_REVERSED=0`
   nech (instalátor ReShade ho pro Black Mesa nastaví sám).
-  - *Jen pro experimentální režimy F4 (bez další podpory):* hloubka má nižší rozlišení renderu a je v levém horním
-    rohu. V ReShade (Home → Edit global preprocessor definitions) nastav `RESHADE_DEPTH_INPUT_X_SCALE`
-    a `RESHADE_DEPTH_INPUT_Y_SCALE` na 1,5 pro Quality (render 0,667) nebo 1,724 pro Balanced (render 0,58); 1 = nativní.
+  `RESHADE_DEPTH_INPUT_X_SCALE` a `RESHADE_DEPTH_INPUT_Y_SCALE` nech na 1.
 - **ReShade pro Vulkan** (instalace s API „Vulkan“) funguje jen bez frame generation. S ní efekty nejsou vidět, ale
   stojí výkon; mod pak zapíše varování do `bms_dlss.log` a krátce ho ukáže ve hře. Řešení: v instalátoru ReShade ho
   odinstaluj, nainstaluj ReShade pro Direct3D 9 a spusť znovu `install.bat`.
@@ -407,12 +420,18 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
   se připravuje. S upgradem
   backbufferu a vypnutým HDR ve Windows je obraz tmavší, i bez modu; pokusné `[debug] HdrSdrEncode=1` ho bez Frame
   Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
+- S ReShade pro Direct3D 9 zapojeným před modem je obraz v pohybu horší (viz „ReShade“).
+- Tenké lesklé hrany (např. na zbrani) se s DLSS / FSR mohou mírně mihotat; bez nich je tam místo toho aliasing.
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
-**Příští verze (zatím nevydaná)**
-- ReShade pro Direct3D 9 zapojí `install.bat` před mod (efekty i ve vygenerovaných snímcích), viz „ReShade“.
-  Pozor: `uninstall.bat` z 1.2.2 a starších takový řetěz nechá.
+**1.2.4**
+- Experimentální úsporné režimy F4 (nižší rozlišení renderu, Quality / Balanced) byly odstraněny: obraz byl proti
+  DLAA výrazně rozmazanější a světla, stíny a efekty nesedí všude. F4 už nic nedělá; použijte DLAA (výchozí) nebo
+  supersampling (Alt+F3).
+- S ReShade se klávesy z menu modu (šipky, Enter, Esc) už nedostanou do hry (šipky otáčely kamerou).
+- Lens flares, záře slunce, lamp a svítící krystaly už s DLSS / FSR neblikají, když je zdroj světla zčásti zakrytý
+  (`[upscale] SceneEndSkipModel`, `[upscale] OcclusionSmooth`).
 **1.2.3** (pre-release)
 - ReShade pro Direct3D 9 zapojí `install.bat` před mod (efekty i ve snímcích z frame generation; dřív ReShade pro
   Direct3D 9 potichu spustil hru bez DXVK i bez modu). Viz „ReShade“.

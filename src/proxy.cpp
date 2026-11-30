@@ -205,12 +205,27 @@ struct Config {
     bool lightsBDetect = false;
     // [upscale] LightsBSunFix: v casti B zare slunce (grfinal_ps30) pres upravenou kopii shaderu (O1); 0 = puvodni bod 4
     bool lightsBSunFix = true;
+    // [debug] ExperimentalLowRes (vychozi 0): cast B (zmenseny render pres mat_viewportscale < 1, drive klavesa F4) je
+    // z bezneho pouziti odstranena (duchy, posunute stiny a svetla). 0 = zmenseny render se nezpracovava (DetectRender),
+    // stara vazba F4 se hre nepredava a sekce menu je skryta; 1 = puvodni chovani pro ladeni.
+    bool expLowRes = false;
     // [upscale] Upscaler=auto|dlss|fsr|xess|off (UPS_*, vychozi auto = DLSS, kdyz jde, jinak FSR): cim most dopocitava
     // obraz; off = most po startu vypnuty (prebije StartMode). XeSS se pripravuje (UpscalerAvailable).
     int upscaler = 4;
     // [upscale] SkipGameFxaa: FXAA hry (soucast engine_post_ps30, bezi az po mostu) neutralizovat, kdyz snimek prosel
     // DLSS / FSR (FxaaPre); upscaler vyp / most vypnuty = FXAA hry beze zmeny
     bool skipGameFxaa = true;
+    // [upscale] OcclusionSmooth: vysledky okluznich dotazu hry, ktere se kreslily s jitterem (viditelnost zare slunce
+    // a svetel), vyhladit prumerem pres faze jitteru (OcclSm*); bez jitteru beze zmeny
+    bool occlSmooth = true;
+    // [upscale] SceneEndSkipModel: draw shaderu sceny (ma clip-matici), ktery ji ma zrovna bez perspektivy (obdelnik
+    // zare v souradnicich obrazovky uprostred sceny), neni konec sceny, kdyz ho v poslednich snimcich spoustel
+    // post-process shader. Jinak konec sceny preskakuje mezi snimky a zare i okoli blika.
+    bool seSkipModel = true;
+    // [debug] OcclusionTest=1: ZKOUSKA - nenulovy vysledek dotazu kresleneho s jitterem se nahradi pevnou hodnotou
+    // (zare pak nemuze blikat kvuli dotazum; kdyz blika dal, pricina je jinde). 0 = vypnuto.
+    int occlTest = 0;
+    bool occlLog = false;  // [debug] OcclusionLog: radek "okluzni dotazy:" se statistikou vyhlazeni ~5 s
     // [upscale] StripMsaa: s aktivnim modem (upscaler != vyp pri vytvoreni prostredku) MSAA hry odebrat (backbuffer,
     // RT a hloubka bez vzorku) - s MSAA most kazdy snimek vynecha
     bool stripMsaa = true;
@@ -353,6 +368,48 @@ static float IniFloat(const wchar_t* sec, const wchar_t* key, float def) {
 static void LatLoadConfig();  // src\latency.inl
 static void MenuLoadConfig();  // src\menu.inl
 
+// Zmenseny render (cast B) bez [debug] ExperimentalLowRes=1, viz Config::expLowRes
+static std::atomic<bool> g_f4Block;  // hola F4 se hre nepredava (zustala vazba F4 na dlss_vp); MkDecide v menu.inl
+static std::atomic<bool> g_f4Note;   // F4 spolknuta: zprava na obrazovce a jednou log (OnFrameEnd)
+static bool g_lowResBlocked;         // hra kresli zmenseny render, ale cast B je vypnuta: snimky bez mostu
+
+// Soubor cfg hry obsahuje vazbu F4 na alias dlss_vp (starsi bms_dlss_upscale.cfg, nebo ji hra ulozila do config.cfg).
+static bool CfgBindsF4(const std::wstring& path) {
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while (s.size() < (1u << 20) && (n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    fclose(f);
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    for (size_t p = 0; (p = s.find("\"f4\"", p)) != std::string::npos; p += 4) {
+        size_t q = p + 4;
+        while (q < s.size() && (s[q] == ' ' || s[q] == '\t')) ++q;
+        if (!s.compare(q, 9, "\"dlss_vp\"")) return true;
+    }
+    return false;
+}
+
+// [debug] ExperimentalLowRes a stara vazba F4 (cfg hry se jen ctou: slozka bms.exe, podslozka bms/cfg)
+static void LowResLoadConfig() {
+    g_cfg.expLowRes = wcstol(IniStr(L"debug", L"ExperimentalLowRes", L"0").c_str(), nullptr, 0) != 0;
+    if (g_cfg.expLowRes) {
+        Log("config [debug]: ExperimentalLowRes=1 (zmenseny render / cast B povolen, jen pro ladeni)");
+        return;
+    }
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (wchar_t* s = wcsrchr(exe, L'\\')) *s = 0;
+    const std::wstring cfg = std::wstring(exe) + L"\\bms\\cfg\\";
+    const bool inCfg = CfgBindsF4(cfg + L"config.cfg"), inMod = CfgBindsF4(cfg + L"bms_dlss_upscale.cfg");
+    g_f4Block.store(inCfg || inMod, std::memory_order_relaxed);
+    if (inCfg || inMod)
+        Log("usporny rezim (nizsi rozliseni renderu, F4) byl odstranen: klavesa F4 ma v %s jeste starou vazbu dlss_vp - "
+            "stisk se hre nepredava, mod bezi v nativnim rozliseni (DLAA / supersampling)",
+            inMod ? "bms_dlss_upscale.cfg" : "config.cfg");
+}
+
 static void LoadConfig() {
     g_cfg.captureKey = (int)wcstol(IniStr(L"keys", L"CaptureKey", L"0x79").c_str(), nullptr, 0);
     g_cfg.jitterKey = (int)wcstol(IniStr(L"keys", L"JitterKey", L"0x7A").c_str(), nullptr, 0);
@@ -434,6 +491,7 @@ static void LoadConfig() {
     g_cfg.lightsBDetect = wcstol(IniStr(L"upscale", L"LightsBDetect", L"0").c_str(), nullptr, 0) != 0;
     if (g_cfg.lightsBDetect) Log("config [upscale]: LightsBDetect=1 (v casti B hledat shadery s konstantami podle renderu)");
     g_cfg.lightsBSunFix = wcstol(IniStr(L"upscale", L"LightsBSunFix", L"1").c_str(), nullptr, 0) != 0;
+    LowResLoadConfig();
     if (!g_cfg.lightsBSunFix) Log("config [upscale]: LightsBSunFix=0 (zare slunce v casti B bez upravene kopie shaderu)");
     Log("config [upscale]: LightsB=%d (opravy svetel, stinu slunce, castic a refrakce v casti B, zaplata client.dll)", g_cfg.lightsB ? 1 : 0);
     {
@@ -445,8 +503,18 @@ static void LoadConfig() {
     }
     g_cfg.skipGameFxaa = wcstol(IniStr(L"upscale", L"SkipGameFxaa", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.stripMsaa = wcstol(IniStr(L"upscale", L"StripMsaa", L"1").c_str(), nullptr, 0) != 0;
-    Log("config [upscale]: SkipGameFxaa=%d (FXAA hry po DLSS / FSR vynechat) StripMsaa=%d (MSAA hry odebrat)",
-        (int)g_cfg.skipGameFxaa, (int)g_cfg.stripMsaa);
+    g_cfg.occlSmooth = wcstol(IniStr(L"upscale", L"OcclusionSmooth", L"1").c_str(), nullptr, 0) != 0;
+    g_cfg.occlLog = wcstol(IniStr(L"debug", L"OcclusionLog", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.seSkipModel = wcstol(IniStr(L"upscale", L"SceneEndSkipModel", L"1").c_str(), nullptr, 0) != 0;
+    Log("config [upscale]: SceneEndSkipModel=%d (draw shaderu sceny bez perspektivy neni konec sceny)",
+        (int)g_cfg.seSkipModel);
+    g_cfg.occlTest = (int)wcstol(IniStr(L"debug", L"OcclusionTest", L"0").c_str(), nullptr, 0);
+    if (g_cfg.occlTest)
+        Log("WARN: [debug] OcclusionTest=%d - ZKOUSKA: vysledky okluznich dotazu s jitterem nahrazeny pevnou hodnotou",
+            g_cfg.occlTest);
+    Log("config [upscale]: SkipGameFxaa=%d (FXAA hry po DLSS / FSR vynechat) StripMsaa=%d (MSAA hry odebrat) "
+        "OcclusionSmooth=%d (vyhlazeni okluznich dotazu pod jitterem)",
+        (int)g_cfg.skipGameFxaa, (int)g_cfg.stripMsaa, (int)g_cfg.occlSmooth);
     g_cfg.reactiveMask = wcstol(IniStr(L"upscale", L"ReactiveMask", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.reactiveGlass = wcstol(IniStr(L"upscale", L"ReactiveGlass", L"0").c_str(), nullptr, 0) != 0;
     Log("config [upscale]: ReactiveMask=%d ReactiveGlass=%d (maska reaktivity z pruhlednych a aditivnich draw pro "
@@ -545,6 +613,7 @@ typedef HRESULT(STDMETHODCALLTYPE* PFN_SetStreamSourceFreq)(IDirect3DDevice9*, U
 typedef HRESULT(STDMETHODCALLTYPE* PFN_SetIndices)(IDirect3DDevice9*, IDirect3DIndexBuffer9*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateQuery)(IDirect3DDevice9*, D3DQUERYTYPE, IDirect3DQuery9**);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_QueryIssue)(IDirect3DQuery9*, DWORD);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_QueryGetData)(IDirect3DQuery9*, void*, DWORD, DWORD);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_Reset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_ResetEx)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
 // MSAA hry ([upscale] StripMsaa): RT a hloubka (vtable[28], [29]; Ex [129], [131])
@@ -594,6 +663,7 @@ static PFN_SetStreamSourceFreq o_SetStreamSourceFreq;
 static PFN_SetIndices o_SetIndices;
 static PFN_CreateQuery o_CreateQuery;
 static PFN_QueryIssue o_QueryIssue;
+static PFN_QueryGetData o_QueryGetData;
 static PFN_Reset o_Reset;
 static PFN_ResetEx o_ResetEx;
 static PFN_VBLock o_VBLock;
@@ -797,7 +867,12 @@ static bool g_frameUpscaled;  // tento snimek: most odeslal vysledek DLSS / FSR 
 // by se do dotazu zapocitaly, kazdy kos histogramu by dostal pixely navic a expozice by tmavla (pohled do slunce,
 // Surface Tension s animovanymi NPC). Takovy konec sceny se proto odlozi za Issue(END) dotazu.
 static IDirect3DQuery9* g_occlOpen[16];
+static bool g_occlOpenJit[16];  // do dotazu se kreslilo s jitterem (PreDraw) -> vysledek se vyhladi (OcclSm*)
 static int g_nOcclOpen;
+static uint64_t g_seRealFrame;            // posledni snimek, kde konec sceny spustil shader bez clip-matice
+static bool g_seRealSeen;
+static unsigned g_seSkipN;                // [upscale] SceneEndSkipModel: preskocene draw
+static ULONGLONG g_seSkipLogMs;
 static bool g_sceneEndPending;            // konec sceny odlozen (spusti ho Issue(END), jinak dalsi volani)
 static std::string g_sceneEndPendingWhy;
 
@@ -2451,6 +2526,13 @@ static void OnFrameEnd() {
     g_nOcclOpen = 0;  // dotaz otevreny pres Present se dal nesleduje (jen se pak konec sceny neodlozi)
     Interop_OnPresent();  // cas snimku (Present -> Present), radek "vykon" do logu
     PartBFrameEnd();
+    if (g_f4Note.exchange(false, std::memory_order_relaxed)) {  // stara vazba F4 (g_f4Block): stisk spolknut, bez zpravy na obrazovce
+        static bool s_logged;
+        if (!s_logged) {
+            s_logged = true;
+            Log("klavesa F4: usporny rezim (nizsi rozliseni renderu) byl odstranen - stisk se hre nepredava");
+        }
+    }
     RmFrameEnd();
     LightsPatchUpdate();  // cast B: svetla enginu ([upscale] LightsB, jinak jen pocitadlo)
     if (g_main) ApplyMipBias(g_main, false);  // hodnoty hry zpet (Present = mimo scenu)
@@ -2663,6 +2745,25 @@ static void DetectRender() {
     const bool full = !x && !y && w == g_sceneW && h == g_sceneH;
     const bool sub = !full && !mixed && !x && !y && w <= g_sceneW && h <= g_sceneH && w >= 32 && h >= 32;
     const bool bad = !full && !sub;
+    // Zmenseny render je z bezneho pouziti odstraneny ([debug] ExperimentalLowRes=0): cesta zustava A a snimek jde
+    // bez mostu (roztahne ho engine, dalsi snimky pak bez jitteru). Pri prechodu jednou do logu a na obrazovku.
+    if (sub && !g_cfg.expLowRes) {
+        if (!g_lowResBlocked) {
+            g_lowResBlocked = true;
+            Log("WARN: hra kresli scenu zmensenou (mat_viewportscale < 1: render %ux%u v %ux%u). Rezimy nizsiho "
+                "rozliseni renderu byly odstraneny - takove snimky DLSS / FSR nezpracovava a roztahuje je engine. "
+                "Pro DLAA vrat v konzoli mat_viewportscale 1.",
+                w, h, g_sceneW, g_sceneH);
+            swprintf(g_osdRender, 96, L"%ls", Tr(S_OSD_LOWRES_OFF));
+            OsdNotify(OSD_RENDER);
+        }
+        g_pathBad = true;
+        return;
+    }
+    if (g_lowResBlocked) {
+        g_lowResBlocked = false;
+        Log("render: zpet cely povrch sceny %ux%u - DLSS / FSR snimky zase zpracovava", g_sceneW, g_sceneH);
+    }
     // Draw hlavniho pohledu s jinym viewportem nez render (jitter se pro ne pocita zvlast)
     unsigned other = g_vpHistOver;
     for (int i = 0; i < g_nVpHist; ++i)
@@ -4000,7 +4101,23 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
     // zapis vysledku mostu neprepise; jako "draw po kopii sceny" se nepocita (kopie se po mostu zopakuje).
     if (!g_sceneEndDone && !g_sceneEndPending && g_sceneRT && g_rt0 == g_sceneRT && !perspClip && si &&
         si->hasCtab) {
-        if (g_sceneWiped) {
+        if (!si->nClip) {
+            g_seRealFrame = g_frame;
+            g_seRealSeen = true;
+        }
+        if (g_cfg.seSkipModel && si->nClip && g_seRealSeen && g_frame - g_seRealFrame <= 8) {
+            // Shader sceny s clip-matici zrovna bez perspektivy (obdelnik zare / prekryv v souradnicich obrazovky),
+            // kresleny pred post-processem: kresli se jen v nekterych snimcich, konec sceny by preskakoval mezi nim
+            // a post-process shaderem a vse mezi nimi by bylo stridave pred mostem a za nim (blikani).
+            ++g_seSkipN;
+            const ULONGLONG now = GetTickCount64();
+            if (!g_seSkipLogMs || now - g_seSkipLogMs > 30000) {
+                Log("konec sceny: draw shaderu sceny bez perspektivy pred post-processem neni konec sceny [%u x] (%s; "
+                    "[upscale] SceneEndSkipModel=0 vypne)", g_seSkipN, si->text.c_str());
+                g_seSkipLogMs = now;
+            }
+            if (g_capState == CAP_ACTIVE) Cap("# konec sceny NE: shader sceny bez perspektivy pred post-processem");
+        } else if (g_sceneWiped) {
             // Barva sceny je smazana a obraz je jen v kopii: tento draw scenu z kopii teprve sklada. Konec sceny az
             // dalsi takovy draw (nebo pojistka v SetRenderTarget) - most pak dostane slozeny obraz.
             ++g_sceneWipedN;
@@ -4105,6 +4222,8 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
         if (sceneColor && persp && si->clipKind[i] == CK_VIEWPROJ) NoteCamera(s);
         // Jitter jen do konce sceny: perspektivni drawy po mostu (za bloomem) uz DLAA nevyhladi.
         if (g_jitterActive && mainView && persp && !g_sceneEndDone) {
+            // draw uvnitr okluzniho dotazu hry (test viditelnosti zare): pocet pixelu zavisi na fazi jitteru
+            for (int k = 0; k < g_nOcclOpen; ++k) g_occlOpenJit[k] = true;
             // Posun v clip prostoru: podle sub-rectu jen u draw, ktery kresli presne do renderu casti B (viewport od
             // 0,0 velikosti renderu - kamera sceny, zbran v ruce i linearni hloubka); vsechno ostatni (a cela cast A)
             // podle celeho povrchu jako pred verzi 10. Pri zmene jitterovane matice v zarizeni neplati -> nahrat znovu.
@@ -4393,6 +4512,291 @@ static HRESULT STDMETHODCALLTYPE H_SetIndices(IDirect3DDevice9* d, IDirect3DInde
     return o_SetIndices(d, ib);
 }
 
+// Vyhlazeni vysledku okluznich dotazu hry pod jitterem ([upscale] OcclusionSmooth, vychozi 1).
+// Engine meri viditelnost zare (slunce, svetla, lens flare) okluznimi dotazy: maly obdelnik kresli jednou s testem
+// hloubky a jednou bez nej a jas zare nastavi podle pomeru poctu pixelu. Obdelnik je perspektivni draw hlavniho
+// pohledu, takze dostava jitter jako scena (i hloubka, proti ktere se testuje, je s jitterem): na hrane zakrytu
+// a u maleho obdelniku se pocet pixelu meni s fazi jitteru a zare blika i pri stojici kamere.
+// Oprava: dotazu, do ktereho se kreslilo s jitterem, se z GetData vraci prumer pres vsechny faze jitteru.
+//  * Jedno mereni = skupina K objektu dotazu: engine je strida dokola (kazdy dostane vysledek jednou za K snimku;
+//    K se zjisti z odstupu Issue tehoz objektu, namereno 4) a vytvari je po K za sebou (CreateQuery), skupina je
+//    tedy poradi vytvoreni / K. Skupina plati, jen dokud jeji objekty prichazeji snimek po snimku dokola.
+//  * Vysledek se uklada podle faze jitteru. Jitter je periodicky: ve stojici scene da stejna faze stejny pocet
+//    pixelu, at je rozkmit mezi fazemi jakkoli velky. Novy vysledek se proto porovnava s vysledkem TEZE faze
+//    z minuleho cyklu: lisi-li se, scena se zmenila (otoceni, zakryt) - historie se zahodi a vraci se syrova
+//    hodnota, zare tedy reaguje hned. Jinak se vraci prumer platnych fazi.
+// Dotazy bez jitteru (histogram expozice, most vypnuty, snimek bez jitteru) zustavaji beze zmeny.
+struct OcclSm {
+    IDirect3DQuery9* q;
+    uint32_t seq;       // poradi vytvoreni mezi okluznimi dotazy hlavniho zarizeni
+    uint32_t frame;     // snimek posledniho Issue(END) s jitterem
+    uint32_t out;       // naposledy vraceny vyhlazeny vysledek (opakovane GetData vraci totez)
+    uint16_t phase, phases;
+    bool live;          // okluzni dotaz hlavniho zarizeni (adresa muze po zaniku patrit jinemu dotazu)
+    bool ended;         // frame plati
+    bool pending;       // Issue(END) probehl, vysledek jeste nebyl precten
+    bool have;          // out plati
+    bool jitRes;        // posledni vysledek je z dotazu kresleneho s jitterem ([debug] OcclusionTest)
+};
+struct OcclSlot {
+    uint32_t v, frame;  // frame 0 = prazdny
+};
+struct OcclGrp {
+    uint32_t tag;       // seq / K
+    uint32_t validFrom; // starsi vysledky neplati
+    uint32_t lastFrame, lastSeq;
+    uint16_t phases;
+    uint8_t k;
+    bool used, hasLast;
+    OcclSlot slot[64];
+    // statistika pro log
+    uint32_t dN, dSm, dResets, dRawMin, dRawMax, dOutMin, dOutMax, dValid;
+};
+static const int kOcclSmCap = 16384, kOcclGrpCap = 1024;
+static OcclSm g_occlSm[kOcclSmCap];  // hash podle adresy objektu (otevrene adresovani, zaznamy se nemazou)
+static OcclGrp g_occlGrp[kOcclGrpCap];
+static int g_occlSmCount;
+static uint32_t g_occlSeq;
+static int g_occlK, g_occlGapCand, g_occlGapRun;  // K = odstup Issue tehoz objektu ve snimcich (0 = zatim nevime)
+static SRWLOCK g_occlSmLock = SRWLOCK_INIT;
+static std::atomic<bool> g_occlSmAny{false};
+static bool g_occlSmLogged;
+// statistika pro log ([debug] OcclusionLog)
+static ULONGLONG g_occlDiagMs;
+static unsigned g_occlDEnds, g_occlDSamples, g_occlDSmooth, g_occlDResets, g_occlDIrreg, g_occlDLost, g_occlDGap[6];
+
+static OcclSm* OcclSmFind(IDirect3DQuery9* q, bool create) {
+    uint32_t h = ((uint32_t)((uintptr_t)q >> 3) * 2654435761u) >> 18;  // 14 bitu
+    for (int n = 0; n < kOcclSmCap; ++n, h = (h + 1) & (kOcclSmCap - 1)) {
+        OcclSm& e = g_occlSm[h];
+        if (e.q == q) return &e;
+        if (!e.q) {
+            if (!create) return nullptr;
+            e.q = q;
+            ++g_occlSmCount;
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+// CreateQuery (vsechna zarizeni a typy - spolecna vtable): okluzni dotaz hlavniho zarizeni dostane poradi vytvoreni,
+// jiny dotaz na adrese zanikleho zaznam zneplatni.
+static void OcclSmCreated(IDirect3DQuery9* q, bool occlMain) {
+    AcquireSRWLockExclusive(&g_occlSmLock);
+    if (occlMain && g_occlSmCount > kOcclSmCap * 3 / 4) {
+        // tabulka se plni adresami zaniklych dotazu: nechat jen zive
+        std::vector<OcclSm> keep;
+        for (const OcclSm& e : g_occlSm)
+            if (e.q && e.live) keep.push_back(e);
+        memset(g_occlSm, 0, sizeof g_occlSm);
+        g_occlSmCount = 0;
+        if (keep.size() < (size_t)kOcclSmCap / 2)
+            for (const OcclSm& e : keep) *OcclSmFind(e.q, true) = e;
+    }
+    OcclSm* e = OcclSmFind(q, occlMain);
+    if (e) {
+        memset(e, 0, sizeof *e);
+        e->q = q;
+        e->live = occlMain;
+        if (occlMain) e->seq = g_occlSeq++;
+    }
+    ReleaseSRWLockExclusive(&g_occlSmLock);
+}
+
+static OcclGrp* OcclGrpOf(uint32_t seq, bool create) {
+    if (g_occlK <= 0) return nullptr;
+    const uint32_t tag = seq / (uint32_t)g_occlK;
+    OcclGrp& g = g_occlGrp[tag % kOcclGrpCap];
+    if (g.used && g.tag == tag && g.k == g_occlK) return &g;
+    if (!create) return nullptr;
+    memset(&g, 0, sizeof g);
+    g.used = true;
+    g.tag = tag;
+    g.k = (uint8_t)g_occlK;
+    g.dRawMin = g.dOutMin = 0xFFFFFFFFu;
+    return &g;
+}
+
+// Issue(END) dotazu hlavniho zarizeni; jit = do dotazu se kreslilo s jitterem.
+static void OcclSmEnd(IDirect3DQuery9* q, bool jit) {
+    if (!jit && !g_occlSmAny.load(std::memory_order_relaxed)) return;
+    const uint32_t f = (uint32_t)g_frame;
+    AcquireSRWLockExclusive(&g_occlSmLock);
+    OcclSm* e = OcclSmFind(q, false);
+    if (e && e->live) {
+        if (!jit) {  // tentokrat bez jitteru: vysledek beze zmeny, rada skupiny je prerusena
+            e->pending = e->have = e->ended = e->jitRes = false;
+            if (OcclGrp* g = OcclGrpOf(e->seq, false)) {
+                g->validFrom = f + 1;
+                g->hasLast = false;
+            }
+        } else {
+            g_occlSmAny.store(true, std::memory_order_relaxed);
+            ++g_occlDEnds;
+            if (e->pending) ++g_occlDLost;  // minuly vysledek hra neprecetla
+            if (e->ended) {
+                const uint32_t gap = f - e->frame;  // po kolika snimcich prisel tentyz objekt znovu
+                ++g_occlDGap[gap < 5 ? gap : 5];
+                if (gap >= 1 && gap <= 8) {
+                    if ((int)gap == g_occlGapCand) {
+                        if (++g_occlGapRun >= 256) {
+                            g_occlK = (int)gap;
+                            g_occlGapRun = 0;
+                        }
+                    } else {
+                        g_occlGapCand = (int)gap;
+                        g_occlGapRun = 1;
+                    }
+                }
+            }
+            e->frame = f;
+            e->ended = true;
+            e->have = false;
+            e->pending = true;
+            e->jitRes = true;
+            e->phases = (uint16_t)std::min(g_phases, 0xFFFF);
+            e->phase = (uint16_t)(g_frame % (uint64_t)std::max(1, g_phases));
+            if (OcclGrp* g = OcclGrpOf(e->seq, true)) {
+                // objekty skupiny musi prichazet dokola snimek po snimku, jinak faze nesedi a historie neplati
+                const uint32_t first = g->tag * g->k;
+                const uint32_t prev = e->seq == first ? first + g->k - 1 : e->seq - 1;
+                const bool regular = g->k == 1 ? (g->hasLast && g->lastFrame + 1 == f)
+                                               : (g->hasLast && g->lastFrame + 1 == f && g->lastSeq == prev);
+                if (!regular || g->phases != e->phases) {
+                    if (g->hasLast) ++g_occlDIrreg;
+                    g->validFrom = f;
+                    g->phases = e->phases;
+                }
+                g->lastFrame = f;
+                g->lastSeq = e->seq;
+                g->hasLast = true;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_occlSmLock);
+}
+
+// Radek statistiky ~5 s (pod zamkem jen sestavi text). true = text je pripraven.
+static bool OcclSmDiag(char* buf, size_t cap) {
+    const ULONGLONG now = GetTickCount64();
+    if (!g_occlDiagMs) g_occlDiagMs = now;
+    if (now - g_occlDiagMs < 5000) return false;
+    g_occlDiagMs = now;
+    int grpAct = 0, grpSm = 0;
+    for (const OcclGrp& g : g_occlGrp) {
+        if (g.used && g.dN) ++grpAct;
+        if (g.used && g.dSm) ++grpSm;
+    }
+    int len = snprintf(buf, cap,
+                       "okluzni dotazy: za 5 s Issue(END) s jitterem %u, vysledku %u (vyhlazeno %u, syrove %u), "
+                       "zmena sceny %u, prerusena rada %u, neprectenych %u; K=%d, fazi %d, zaznamu %d, skupin %d "
+                       "(vyhlazenych %d); tentyz objekt znovu po snimcich 1:%u 2:%u 3:%u 4:%u 5+:%u",
+                       g_occlDEnds, g_occlDSamples, g_occlDSmooth, g_occlDSamples - g_occlDSmooth, g_occlDResets,
+                       g_occlDIrreg, g_occlDLost, g_occlK, g_phases, g_occlSmCount, grpAct, grpSm, g_occlDGap[1],
+                       g_occlDGap[2], g_occlDGap[3], g_occlDGap[4], g_occlDGap[5]);
+    // priklady: skupiny s nejvetsim rozkmitem syrovych hodnot
+    for (int shown = 0; shown < 8 && len > 0 && (size_t)len < cap; ++shown) {
+        int best = -1;
+        float bestSpan = -1.0f;
+        for (int i = 0; i < kOcclGrpCap; ++i) {
+            const OcclGrp& g = g_occlGrp[i];
+            if (!g.used || g.dN < 8 || !g.dRawMax) continue;
+            const float span = (float)(g.dRawMax - g.dRawMin) / (float)g.dRawMax;  // relativni: i male dotazy
+            if (span > bestSpan) {
+                bestSpan = span;
+                best = i;
+            }
+        }
+        if (best < 0) break;
+        OcclGrp& g = g_occlGrp[best];
+        len += snprintf(buf + len, cap - len, "%s#%u n=%u syrove %u..%u vraceno %u..%u zmen %u fazi %u/%u",
+                        shown ? ", " : "; nejvetsi relativni rozkmit: ", g.tag, g.dN, g.dRawMin, g.dRawMax, g.dOutMin,
+                        g.dOutMax, g.dResets, g.dValid, (unsigned)g.phases);
+        g.dN = 0;
+    }
+    for (OcclGrp& g : g_occlGrp) {
+        g.dN = g.dSm = g.dResets = g.dRawMax = g.dOutMax = 0;
+        g.dRawMin = g.dOutMin = 0xFFFFFFFFu;
+    }
+    g_occlDEnds = g_occlDSamples = g_occlDSmooth = g_occlDResets = g_occlDIrreg = g_occlDLost = 0;
+    memset(g_occlDGap, 0, sizeof g_occlDGap);
+    return true;
+}
+
+static HRESULT STDMETHODCALLTYPE H_QueryGetData(IDirect3DQuery9* q, void* data, DWORD size, DWORD fl) {
+    const HRESULT hr = o_QueryGetData(q, data, size, fl);
+    // S_FALSE = vysledek jeste neni; jine typy dotazu (spolecna vtable) a dotazy bez zaznamu beze zmeny
+    if (hr != S_OK || !data || size < sizeof(DWORD) || !g_occlSmAny.load(std::memory_order_relaxed)) return hr;
+    char diag[1280];
+    bool haveDiag = false, first = false;
+    AcquireSRWLockExclusive(&g_occlSmLock);
+    OcclSm* e = OcclSmFind(q, false);
+    const uint32_t raw = *(DWORD*)data;
+    if (e && e->live) {
+        if (e->pending) {
+            e->pending = false;
+            e->have = false;
+            const uint32_t v = raw;
+            ++g_occlDSamples;
+            OcclGrp* g = OcclGrpOf(e->seq, false);
+            if (g) {
+                ++g->dN;
+                g->dRawMin = std::min(g->dRawMin, v);
+                g->dRawMax = std::max(g->dRawMax, v);
+            }
+            const uint32_t P = e->phases;
+            if (g && P >= 2 && P <= 64 && g->phases == P && e->phase < P && e->frame >= g->validFrom) {
+                OcclSlot& sl = g->slot[e->phase];
+                // stejna faze v minulem cyklu: ve stojici scene stejny pocet pixelu
+                if (sl.frame && sl.frame >= g->validFrom && e->frame - sl.frame <= 2 * P) {
+                    const uint32_t d = v > sl.v ? v - sl.v : sl.v - v;
+                    if (d > 4 + std::max(v, sl.v) / 16) {
+                        g->validFrom = e->frame;  // scena se zmenila: zacit znovu od tohoto vysledku
+                        ++g->dResets;
+                        ++g_occlDResets;
+                    }
+                }
+                sl.v = v;
+                sl.frame = e->frame;
+                uint64_t sum = 0;
+                uint32_t cnt = 0;
+                for (uint32_t i = 0; i < P; ++i) {
+                    const OcclSlot& c = g->slot[i];
+                    if (!c.frame || c.frame < g->validFrom || c.frame > e->frame || e->frame - c.frame > 2 * P)
+                        continue;
+                    sum += c.v;
+                    ++cnt;
+                }
+                if (cnt) {
+                    e->out = (uint32_t)((sum + cnt / 2) / cnt);
+                    e->have = true;
+                    g->dValid = cnt;
+                    if (cnt > 1) {
+                        ++g->dSm;
+                        ++g_occlDSmooth;
+                        if (!g_occlSmLogged) g_occlSmLogged = first = true;
+                    }
+                }
+            }
+            if (g) {
+                const uint32_t o = e->have ? e->out : v;
+                g->dOutMin = std::min(g->dOutMin, o);
+                g->dOutMax = std::max(g->dOutMax, o);
+            }
+        }
+        if (e->have) *(DWORD*)data = e->out;
+        if (g_cfg.occlTest == 1 && e->jitRes) *(DWORD*)data = raw ? 100000u : 0u;
+    }
+    if (g_cfg.occlLog && g_occlDSamples) haveDiag = OcclSmDiag(diag, sizeof diag);
+    ReleaseSRWLockExclusive(&g_occlSmLock);
+    if (first)
+        Log("okluzni dotazy: vysledky dotazu kreslenych s jitterem se vyhlazuji (prumer pres faze jitteru, zare slunce "
+            "a svetel neblika; [upscale] OcclusionSmooth=0 vypne)");
+    if (haveDiag) Log("%s", diag);
+    return hr;
+}
+
 // Okluzni dotazy hry: sledovani BEGIN/END kvuli odlozenemu konci sceny (g_occlOpen). Vtable dotazu ma DXVK jednu pro
 // vsechny typy, hook proto propousti ostatni typy (i event/timestamp dotazy regulatoru latence) beze zmeny.
 static HRESULT STDMETHODCALLTYPE H_QueryIssue(IDirect3DQuery9* q, DWORD fl) {
@@ -4408,8 +4812,14 @@ static HRESULT STDMETHODCALLTYPE H_QueryIssue(IDirect3DQuery9* q, DWORD fl) {
     if (fl & D3DISSUE_BEGIN) {  // BEGIN na zacatem dotazu ho jen restartuje
         if (i == g_nOcclOpen && g_nOcclOpen < (int)(sizeof g_occlOpen / sizeof g_occlOpen[0]))
             g_occlOpen[g_nOcclOpen++] = q;
-    } else if (i < g_nOcclOpen) {
-        g_occlOpen[i] = g_occlOpen[--g_nOcclOpen];
+        if (i < g_nOcclOpen) g_occlOpenJit[i] = false;
+    } else if (i == g_nOcclOpen) {
+        if (g_cfg.occlSmooth) OcclSmEnd(q, false);  // nesledovany dotaz: vysledek beze zmeny
+    } else {
+        if (g_cfg.occlSmooth) OcclSmEnd(q, g_occlOpenJit[i]);
+        --g_nOcclOpen;
+        g_occlOpen[i] = g_occlOpen[g_nOcclOpen];
+        g_occlOpenJit[i] = g_occlOpenJit[g_nOcclOpen];
         // Dotaz je uzavreny (prikaz END je v DXVK pred vsim, co most ted zaradi): odlozeny konec sceny
         if (g_nOcclOpen == 0 && g_sceneEndPending) FirePendingSceneEnd(g_main, "Issue(END)");
     }
@@ -4418,7 +4828,12 @@ static HRESULT STDMETHODCALLTYPE H_QueryIssue(IDirect3DQuery9* q, DWORD fl) {
 static HRESULT STDMETHODCALLTYPE H_CreateQuery(IDirect3DDevice9* d, D3DQUERYTYPE t, IDirect3DQuery9** out) {
     const HRESULT hr = o_CreateQuery(d, t, out);
     if (SUCCEEDED(hr) && out && *out && t == D3DQUERYTYPE_OCCLUSION && d == g_main)
+    {
         HookVtbl(*out, 6, (PFN_QueryIssue)H_QueryIssue, o_QueryIssue, "Query::Issue");
+        if (g_cfg.occlSmooth)
+            HookVtbl(*out, 7, (PFN_QueryGetData)H_QueryGetData, o_QueryGetData, "Query::GetData");
+    }
+    if (SUCCEEDED(hr) && out && *out && g_cfg.occlSmooth) OcclSmCreated(*out, t == D3DQUERYTYPE_OCCLUSION && d == g_main);
     return hr;
 }
 

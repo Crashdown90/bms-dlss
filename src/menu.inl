@@ -20,7 +20,11 @@
 //   * otevrene menu: spolkne se kazdy stisk krome F4 (dlss_vp, Alt+F4), klaves Win, PrintScreen a multimedii,
 //   * uvolneni klavesy (WM_KEYUP) se propousti vzdy, jinak by klavesa drzena pri otevreni zustala ve hre zaseknuta,
 //   * klavesa spolknuta pri stisku se polyka az do sveho uvolneni (drzeny Esc pri zavirani neotevre menu hry).
-// Kdyz ma hra registrovany raw input klavesnice (MenuRawCheck, radek v logu), pridava se WH_GETMESSAGE, ktery
+// Navratovou hodnotu WH_KEYBOARD muze zahodit cizi modul v procesu, ktery SetWindowsHookEx obaluje vlastni funkci
+// (ReShade 6.x: po nenulovem vysledku vola CallNextHookEx a vraci jeho 0) - menu pak klavesu zpracuje, ale dostane
+// ji i hra. Proto se vzdy instaluje i WH_GETMESSAGE (cizi modul ho neobaluje): WM_KEYDOWN / WM_SYSKEYDOWN klavesy,
+// kterou MenuKbdProc prave spolkl a ktera presto prisla, prepise na WM_NULL (MenuGetMsgProc).
+// Kdyz ma hra registrovany raw input klavesnice (MenuRawCheck, radek v logu), tentyz WH_GETMESSAGE
 // WM_INPUT klavesnice se stejnym rozhodnutim prepise na WM_NULL. Bez hacku (instalace selhala, [menu] NoHook=1)
 // menu ovlada GetAsyncKeyState: Alt+N, I/K, J/L, O - ty ale dostane i hra.
 //
@@ -181,6 +185,8 @@ static const uint32_t kMkQueue = 64;
 static uint16_t g_mkBuf[kMkQueue];
 static std::atomic<uint32_t> g_mkHead{0}, g_mkTail{0};
 static std::atomic<uint32_t> g_mkDropped{0}, g_mkSwallowed{0}, g_mkRawSwallowed{0};
+// WM_KEYDOWN, ktere prosly pres navratovou hodnotu 1 hacku WH_KEYBOARD a zahodil je az hacek zprav
+static std::atomic<uint32_t> g_mkLateSwallowed{0};
 static std::atomic_flag g_mkWriteLock = ATOMIC_FLAG_INIT;
 static std::atomic<bool> g_menuOpen{false};    // zapisuje jen vlakno Present, hacek cte
 // GetTickCount posledniho snimku s otevrenym menu. Kdyz Present stoji dele nez 2 s (nahravani, zaseknuti), menu
@@ -191,6 +197,7 @@ static inline bool MkMenuActive() {
            GetTickCount() - g_menuFrameTick.load(std::memory_order_relaxed) < 2000u;
 }
 static std::atomic<bool> g_menuHookOn{false};  // hacky maji rozhodovat (jinak vse propousteji)
+static std::atomic<bool> g_rawKbdSeen{false};  // hra ma registrovany raw input klavesnice (kopie g_rawKbd pro hacek)
 static std::atomic<bool> g_rawNoLegacy{false}; // raw input klavesnice s RIDEV_NOLEGACY: udalosti dava hacek zprav
 static std::atomic<uint32_t> g_mkHeldKbd[8];   // klavesy spolknute pri stisku (do uvolneni), WH_KEYBOARD
 static std::atomic<uint32_t> g_mkHeldRaw[8];   // totez pro WM_INPUT
@@ -271,6 +278,12 @@ static bool MkDecide(UINT vk, bool down, bool repeatFlag, bool haveRepeat, bool 
     if ((int)vk == g_menuCfg.key && MkMenuModDown(altCtx, async, mods)) {
         if (!repeat && push) MkPush(MK_TOGGLE);
         swallow = true;
+    } else if (vk == VK_F4 && g_f4Block.load(std::memory_order_relaxed) && !altCtx && !(mods & MKM_ALT) &&
+               !((async ? GetAsyncKeyState(VK_MENU) : GetKeyState(VK_MENU)) & 0x8000)) {
+        // stara vazba F4 = dlss_vp (zmenseny render, odstraneno): stisk hra nedostane, jen zapis do logu
+        // (OnFrameEnd). Alt+F4 se propousti dal.
+        if (!repeat) g_f4Note.store(true, std::memory_order_relaxed);
+        swallow = true;
     } else if (MkMenuActive()) {
         if (!MkPassWhenOpen(vk)) {
             if (push && !MkIsModifier(vk)) MkPush((uint16_t)(vk | (repeat ? MK_REPEAT : 0)));
@@ -309,12 +322,27 @@ static LRESULT CALLBACK MenuKbdProc(int code, WPARAM wp, LPARAM lp) {
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
-// WH_GETMESSAGE (jen kdyz ma hra registrovany raw input klavesnice): odebirany WM_INPUT klavesnice, ktery se ma
-// spolknout, se prepise na WM_NULL. Udalosti do fronty dava jen pri RIDEV_NOLEGACY (jinak je dava MenuKbdProc).
+// WH_GETMESSAGE:
+//   * pojistka k WH_KEYBOARD: MenuKbdProc bezi pri odebrani zpravy z fronty tesne pred timto hackem a rozhodnuti
+//     nechava v g_mkHeldKbd (bit klavesy = posledni stisk spolknut, MkDecide ho pri propusteni maze). Kdyz stisk
+//     s nastavenym bitem presto dorazi sem, navratovou hodnotu 1 nekdo zahodil -> zprava se prepise na WM_NULL
+//     driv, nez ji dostane TranslateMessage a WndProc hry. Bez ciziho obalu sem spolknuty stisk nedojde a nic se
+//     nemeni. Uvolneni (WM_KEYUP) se propousti jako v MkDecide,
+//   * raw input klavesnice (jen kdyz ho hra ma registrovany): odebirany WM_INPUT klavesnice, ktery se ma
+//     spolknout, se prepise na WM_NULL. Udalosti do fronty dava jen pri RIDEV_NOLEGACY (jinak je dava MenuKbdProc).
 static LRESULT CALLBACK MenuGetMsgProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && wp == PM_REMOVE && lp && g_menuHookOn.load(std::memory_order_relaxed)) {
         MSG* m = (MSG*)lp;
-        if (m->message == WM_INPUT) {
+        if (m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN) {
+            const UINT vk = (UINT)m->wParam;
+            if (vk > 0 && vk < 255 &&
+                (g_mkHeldKbd[vk >> 5].load(std::memory_order_relaxed) & (1u << (vk & 31))) != 0) {
+                m->message = WM_NULL;
+                m->wParam = 0;
+                m->lParam = 0;
+                g_mkLateSwallowed.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (m->message == WM_INPUT && g_rawKbdSeen.load(std::memory_order_relaxed)) {
             RAWINPUTHEADER hd;
             UINT n = sizeof hd;
             if (GetRawInputData((HRAWINPUT)m->lParam, RID_HEADER, &hd, &n, sizeof hd) == sizeof hd &&
@@ -360,13 +388,13 @@ static uint32_t g_rawSig = ~0u;
 static bool g_mhookFailLogged;
 
 static void MenuHookGetMsg(MenuHook& h) {
-    if (h.getMsg || !g_rawKbd) return;
+    if (h.getMsg) return;
     h.getMsg = SetWindowsHookExW(WH_GETMESSAGE, MenuGetMsgProc, nullptr, h.tid);
     if (h.getMsg)
-        Log("menu: hacek zprav (WH_GETMESSAGE, raw input klavesnice) pro vlakno %lu", h.tid);
+        Log("menu: hacek zprav (WH_GETMESSAGE, pojistka k WH_KEYBOARD a raw input klavesnice) pro vlakno %lu", h.tid);
     else
         Log("WARN: menu: hacek zprav (WH_GETMESSAGE) pro vlakno %lu nejde nainstalovat (chyba %lu) - raw input "
-            "klavesnice se za otevreneho menu nepolyka",
+            "klavesnice se za otevreneho menu nepolyka a chybi pojistka k WH_KEYBOARD",
             h.tid, GetLastError());
 }
 
@@ -508,6 +536,7 @@ static void MenuRawCheck(const char* when) {
     if (sig == g_rawSig) return;
     g_rawSig = sig;
     g_rawKbd = kbd;
+    g_rawKbdSeen.store(kbd, std::memory_order_relaxed);
     g_rawNoLegacy.store(noLegacy, std::memory_order_relaxed);
     if (kbd)
         Log("menu: raw input (%s): %u zarizeni [%s] - klavesnice JE registrovana (flags 0x%lX%s): WM_INPUT klavesnice "
@@ -2024,7 +2053,8 @@ static const MenuSection kMenuSections[] = {
     {S_SEC_FG, kItemsFgMisc, MENU_N(kItemsFgMisc), nullptr, PAGE_ADVANCED},
     {S_SEC_FG_ADAPT, kItemsFgAdv, MENU_N(kItemsFgAdv), FgAdaptSel, PAGE_ADVANCED},
     {S_SEC_LATENCY, kItemsLatency, MENU_N(kItemsLatency), nullptr, PAGE_ADVANCED},
-    {S_SEC_ECO, kItemsEco, MENU_N(kItemsEco), nullptr, PAGE_ADVANCED},
+    {S_SEC_ECO, kItemsEco, MENU_N(kItemsEco), []() { return g_cfg.expLowRes; },
+     PAGE_ADVANCED},  // jen [debug] ExperimentalLowRes=1
     {S_SEC_DLSS, kItemsDlss, MENU_N(kItemsDlss), nullptr, PAGE_ADVANCED},
     {S_SEC_DIAG, kItemsDiag, MENU_N(kItemsDiag), nullptr, PAGE_ADVANCED},
     {S_SEC_DEBUG, kItemsDebug, MENU_N(kItemsDebug), []() { return g_cfg.debugKeys; }, PAGE_ADVANCED},  // jen [keys] DebugKeys=1
@@ -2504,6 +2534,17 @@ static void MenuClose(const char* why) {
     Log("menu: zavreno (%s); hacek zatim spolkl %u zprav klavesnice a %u WM_INPUT, ztraceno udalosti %u", why,
         g_mkSwallowed.load(std::memory_order_relaxed), g_mkRawSwallowed.load(std::memory_order_relaxed),
         g_mkDropped.load(std::memory_order_relaxed));
+    // Jiny modul v procesu zahazuje navratovou hodnotu hacku WH_KEYBOARD: jednou do logu, pocet pri kazdem zavreni
+    const uint32_t late = g_mkLateSwallowed.load(std::memory_order_relaxed);
+    if (late) {
+        static bool s_lateLogged;
+        if (!s_lateLogged) {
+            s_lateLogged = true;
+            Log("menu: hacek WH_KEYBOARD zpravy nezahazuje (jiny modul v procesu obaluje hacky klavesnice, napr. "
+                "ReShade) - spolknute stisky zahazuje hacek zprav WH_GETMESSAGE");
+        }
+        Log("menu: hacek zprav zatim zahodil %u stisku, ktere WH_KEYBOARD propustil", late);
+    }
     MenuSaveChanges();
 }
 

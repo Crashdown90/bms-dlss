@@ -76,10 +76,9 @@ try {
 Write-Host ''
 if ($Action -eq 'install') {
     Write-Host 'Done. Start the game with the Steam launch option "Play DXVK" (without it the mod is not loaded).'
-    Write-Host 'Turn off anti-aliasing (MSAA) in the game options. In game: Alt+N = bms-dlss menu, Alt+F8 = mod on/off,'
-    Write-Host 'F4 = power saving mode (experimental).'
+    Write-Host 'Turn off anti-aliasing (MSAA) in the game options. In game: Alt+N = bms-dlss menu, Alt+F8 = mod on/off.'
     Write-Host 'CZ: Hotovo. Hru spoustej volbou Steamu "Hrat DXVK" (bez ni se mod nenacte). Ve hre vypni vyhlazovani (MSAA).'
-    Write-Host 'CZ: Ve hre: Alt+N = menu modu, Alt+F8 = mod zap/vyp, F4 = usporny rezim (experimentalni).'
+    Write-Host 'CZ: Ve hre: Alt+N = menu modu, Alt+F8 = mod zap/vyp.'
 } else {
     Write-Host 'Done. bms-dlss is uninstalled. The bms-dlss folder next to bms.exe can be deleted.'
     Write-Host 'CZ: Hotovo, mod je odinstalovany. Slozku bms-dlss vedle bms.exe muzes smazat.'

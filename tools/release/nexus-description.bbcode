@@ -20,7 +20,6 @@ Download: the Files tab here, or [url=https://github.com/Crashdown90/bms-dlss/re
 [*]Motion vectors for moving objects and the weapon in hand (less ghosting).
 [*]Latency reduction similar to NVIDIA Reflex when the GPU is the bottleneck.
 [*]In-game menu ([b]Alt+N[/b]) in English and Czech, basics on the Common page, the rest on the Advanced page.
-[*][b]F4[/b]: experimental power saving mode (lower render resolution reconstructed by DLSS). The installer adds one line to bms\cfg\autoexec.cfg; a previous F4 binding is restored on uninstall.
 [/list]
 
 [size=4][b]Requirements[/b][/size]
@@ -59,12 +58,20 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [*]Tested on one PC only (RTX 5080, 1440p, 165 Hz VRR). Not verified: AMD, Intel and other NVIDIA cards, monitors without VRR, 4K with the adaptive modes, adaptive modes when the game alone runs just below the target (about 75–85 % of it), the monitor mode switch with other resolutions or more monitors, Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen), a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap). Slow PCs were only emulated.
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed. The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may still warn; SHA256 checksums are included.
 [*][b]HDR output is not supported yet.[/b] DXVK HDR-mod: the upscaler and frame generation work in 8-bit SDR, so with Windows HDR on, values above SDR white are clipped in the upscaled scene and in generated frames. NVIDIA DLSS frame generation cannot produce frames in HDR-mod's scRGB format at all; HDR output for upscaling and FSR frame generation is being worked on. With the back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
-[*]SHA256 of bms-dlss-1.2.2.zip: 71f05a0dc5bccda3879500bbee3132ea518046ea412ddf90c986ae9efb67abd7
-[*]VirusTotal scan of bms-dlss-1.2.2.zip: [b]0 / 66[/b] – [url=https://www.virustotal.com/gui/file/71f05a0dc5bccda3879500bbee3132ea518046ea412ddf90c986ae9efb67abd7]report[/url]
+[*]SHA256 of bms-dlss-1.2.4.zip: f3a1a33022f96b5e22ba77f17f3b2e4ddc68d5301aeb1ad8db681366e9cae57c
+[*]VirusTotal scan of bms-dlss-1.2.4.zip: VTPLACEHOLDER
+[*]ReShade for Direct3D 9 is supported (install.bat connects it in front of the mod), but with it the image in motion is currently worse (crosshair ghosting, smeared FSR). ReShade for Vulkan without frame generation is not affected.
 [*]Do not use in multiplayer.
 [/list]
 
 [size=4][b]Changelog[/b][/size]
+[b]1.2.4[/b]
+[list]
+[*]Lens flares, the sun glow, lamps and glowing crystals no longer flicker with DLSS / FSR while the light is partly hidden.
+[*]The experimental F4 power saving modes (lower render resolution) were removed: the image was much blurrier than DLAA and lights and effects did not match everywhere. Use DLAA (default) or supersampling (Alt+F3).
+[*]With ReShade, keys used in the mod menu (arrows, Enter, Esc) no longer reach the game.
+[*]From 1.2.3 (GitHub pre-release): ReShade for Direct3D 9 is connected in front of the mod by install.bat (effects also in generated frames); ReShade itself costs about 10 % frame rate.
+[/list]
 [b]1.2.2[/b]
 [list]
 [*]Black Mesa: Blue Shift started from the Add-ons menu: the engine restarts inside the running game with a new window, and the mod stayed off there and after switching back. The mod now starts the game again as a new process with the same options, so DLSS / FSR and frame generation work in both games ([i][bridge] RelaunchOnGameSwitch[/i], default 1).
@@ -114,7 +121,9 @@ Unofficial mod, not affiliated with or endorsed by Crowbar Collective, NVIDIA or
 [size=4][b]Česky[/b][/size]
 Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD FSR[/b] a přidá [b]generování snímků[/b] (DLSS-G až 6× na RTX 50, FSR 2× a 3×–6× na všech kartách s Vulkanem, adaptivní režimy a násobek Auto do 4×). Instalace: rozbal celý zip do složky hry, spusť [b]bms-dlss\install.bat[/b] a hru spouštěj volbou Steamu [b]„DXVK“[/b] („Hrát DXVK“). Ve hře [b]Alt+N[/b] = menu (česky). Klávesa [b]F4[/b] = experimentální úsporný režim (instalace přidá řádek do autoexec.cfg, odinstalace vrátí původní přiřazení F4). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel. Když mod nic nedělá, spouštěj hru volbou „DXVK“; logy [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] jsou v bin\thirdparty\dxvk-windows-x86. Zdrojový kód: [url=https://github.com/Crashdown90/bms-dlss]GitHub[/url]. Podrobnosti v README.md v balíku.
 
-Funguje i s [b]Black Mesa: Blue Shift[/b] z Workshopu (stačí mod nainstalovat do Black Mesa; klávesa F4 tam není nastavená). Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce. V nižším rozlišení než monitor spouštěj hru se zapnutou Frame Generation (při přepnutí režimu monitoru může být obrazovka až asi sekundu černá). Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+Funguje i s [b]Black Mesa: Blue Shift[/b] z Workshopu (stačí mod nainstalovat do Black Mesa). Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce. V nižším rozlišení než monitor spouštěj hru se zapnutou Frame Generation (při přepnutí režimu monitoru může být obrazovka až asi sekundu černá). Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+
+[b]Změny 1.2.4:[/b] Lens flares, záře slunce, lamp a svítící krystaly už s DLSS / FSR neblikají, když je světlo zčásti zakryté. Experimentální úsporné režimy F4 (nižší rozlišení renderu) byly odstraněny – obraz byl proti DLAA rozmazaný a světla a efekty nesedí všude. S ReShade se klávesy menu modu už nedostanou do hry. Z 1.2.3: ReShade pro Direct3D 9 zapojí install.bat před mod; zatím ale s ním je obraz v pohybu horší (duchy kříže, rozmazané FSR).
 
 [b]Změny 1.2.2:[/b] Blue Shift spuštěný z nabídky Add-ons: mod hru spustí znovu jako nový proces, takže DLSS / FSR a Frame Generation fungují v Blue Shift i po návratu do Black Mesa; v kapitole Endgame už pozadí při řeči G-Mana nezčerná.
 

@@ -12,8 +12,9 @@ Install
 2. Steam > Black Mesa > Manage > Browse local files. Extract this zip into that folder and
    confirm overwriting. When updating the mod, do NOT overwrite your
    bin\thirdparty\dxvk-windows-x86\bms_dlss.ini if you changed settings.
-3. Optional (F4 = upscaling mode): add the line "exec bms_dlss_upscale" to
-   bms\cfg\autoexec.cfg (create the file if it does not exist).
+3. Optional (only needed if an older version of the mod left the image blurry): add the
+   line "exec bms_dlss_upscale" to bms\cfg\autoexec.cfg (create the file if it does not
+   exist). It sets the native render resolution at game start.
 4. Start the game with the Steam launch option "Play DXVK". With the default option the
    mod is not loaded.
 5. In game: Alt+N opens the bms-dlss menu, Alt+F8 turns the mod on/off.
@@ -36,8 +37,9 @@ Instalace
 2. Steam > Black Mesa > Spravovat > Prochazet mistni soubory. Do teto slozky rozbal zip
    a potvrd prepsani. Pri aktualizaci modu NEPREPISUJ svuj
    bin\thirdparty\dxvk-windows-x86\bms_dlss.ini, pokud jsi menil nastaveni.
-3. Volitelne (F4 = usporny rezim): do bms\cfg\autoexec.cfg pridej radek
-   "exec bms_dlss_upscale" (soubor pripadne vytvor).
+3. Volitelne (jen kdyz po starsi verzi modu zustal obraz rozmazany): do
+   bms\cfg\autoexec.cfg pridej radek "exec bms_dlss_upscale" (soubor pripadne vytvor).
+   Po startu hry nastavi nativni rozliseni renderu.
 4. Hru spoustej volbou Steamu "Hrat DXVK". Pri vychozi volbe se mod nenacte.
 5. Ve hre: Alt+N otevre menu modu, Alt+F8 mod zapne / vypne.
 

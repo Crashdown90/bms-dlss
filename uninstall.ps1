@@ -54,7 +54,7 @@ try {
         try { $t = $r.ReadToEnd(); $enc = $r.CurrentEncoding } finally { $r.Close() }
         $m = [regex]::Match($t, '(?m)^// bms-dlss: previous F4 binding: (.*?)\r?$')
         if ($m.Success) { $prevF4 = $m.Groups[1].Value }
-        $n = $t -replace '(?m)^// bms-dlss: (upscaling \(cast B\)|power saving mode|previous F4 binding).*\r?\n?', '' -replace '(?m)^[ \t]*exec[ \t]+bms_dlss_upscale\b.*\r?\n?', ''
+        $n = $t -replace '(?m)^// bms-dlss: (upscaling \(cast B\)|power saving mode|startup settings|previous F4 binding).*\r?\n?', '' -replace '(?m)^[ \t]*exec[ \t]+bms_dlss_upscale\b.*\r?\n?', ''
         if ($n -ne $t) {
             if ($n -notmatch '(?m)^// bms-dlss (odinstalovan|uninstalled)') {
                 if ($n.Length -gt 0 -and -not $n.EndsWith("`n")) { $n += "`r`n" }

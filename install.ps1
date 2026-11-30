@@ -90,8 +90,8 @@ if (Test-Path "$dst\bms_dlss.ini") {
 } else {
     Copy-Item $ini "$dst\bms_dlss.ini" -Force
 }
-# Cast B (skutecny upscaling): cfg s aliasy a klavesou F4 + radek exec v autoexec.cfg. Po startu hry vzdy nativni
-# rozliseni (mat_viewportscale se uklada do config.cfg, bez modu by zmenseny render jen roztahl engine).
+# cfg modu + radek exec v autoexec.cfg: po startu hry vzdy nativni rozliseni renderu (mat_viewportscale se uklada do
+# config.cfg; rezimy zmenseneho renderu a klavesa F4 byly odstraneny, cfg uz F4 nenastavuje).
 $cfgDir = Join-Path $GameDir 'bms\cfg'
 if (Test-Path $cfgDir) {
     Copy-Item (Join-Path $PSScriptRoot 'bms_dlss_upscale.cfg') (Join-Path $cfgDir 'bms_dlss_upscale.cfg') -Force
@@ -103,35 +103,21 @@ if (Test-Path $cfgDir) {
         $r = New-Object IO.StreamReader($ae, $enc, $true)
         try { $t = $r.ReadToEnd(); $enc = $r.CurrentEncoding } finally { $r.Close() }
     }
-    # Hrac mel na F4 vlastni prikaz (config.cfg): nas cfg ho prepise - upozornit a puvodni bind si zapamatovat
-    # v komentari autoexec.cfg; uninstall.ps1 ho vrati do config.cfg
-    $prevF4 = $null
-    $cc = Join-Path $cfgDir 'config.cfg'
-    if (Test-Path $cc) {
-        $b = Select-String -Path $cc -Encoding UTF8 -Pattern '^\s*bind\s+"F4"\s+"([^"]*)"' | Select-Object -First 1
-        if ($b -and $b.Matches[0].Groups[1].Value -ne 'dlss_vp') {
-            $prevF4 = 'bind "F4" "' + $b.Matches[0].Groups[1].Value + '"'
-            Write-Host "WARNING: F4 was bound to '$($b.Matches[0].Groups[1].Value)' - it is now bound to the power saving mode (uninstall restores it)."
-        }
-    }
+    # Klavesa F4 se uz nenastavuje. Komentar "previous F4 binding" ze starsi instalace v autoexec.cfg zustava
+    # (uninstall.ps1 podle nej vrati puvodni prirazeni).
     $changed = $false
     # Znovu po odinstalaci: radek "mat_viewportscale 1" z uninstall.ps1 uz neni potreba (cfg modu vraci nativni render)
     $n = $t -replace '(?m)^// bms-dlss uninstalled:.*\r?\n(mat_viewportscale 1\r?\n)?', ''
     if ($n -ne $t) { $t = $n; $changed = $true }
     if ($t -notmatch '(?m)^[ \t]*exec[ \t]+bms_dlss_upscale\b') {
         if ($t.Length -gt 0 -and -not $t.EndsWith("`n")) { $t += "`r`n" }
-        $t += "// bms-dlss: power saving mode (key F4); removed by uninstall.bat`r`n$line`r`n"
+        $t += "// bms-dlss: startup settings (native render resolution); removed by uninstall.bat`r`n$line`r`n"
         $changed = $true
-        Write-Host "autoexec.cfg: added line '$line' (key F4: native -> Quality -> Balanced, experimental)."
-    }
-    if ($prevF4 -and $t -notmatch '(?m)^// bms-dlss: previous F4 binding:') {
-        if (-not $t.EndsWith("`n")) { $t += "`r`n" }
-        $t += "// bms-dlss: previous F4 binding: $prevF4`r`n"
-        $changed = $true
+        Write-Host "autoexec.cfg: added line '$line' (native render resolution at game start)."
     }
     if ($changed) { [IO.File]::WriteAllText($ae, $t, $enc) }
 } else {
-    Write-Host "WARNING: $cfgDir not found - the F4 power saving mode is not set up."
+    Write-Host "WARNING: $cfgDir not found - the line 'exec bms_dlss_upscale' was not added to autoexec.cfg."
 }
 if ($rsSetup) { Install-RsChain $rsSetup $src }
 Write-Host "Done: bms-dlss installed to $dst"

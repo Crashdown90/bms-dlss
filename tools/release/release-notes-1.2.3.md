@@ -54,3 +54,9 @@ kept. Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use t
 SHA256 of `bms-dlss-1.2.3.zip`: `82e538f4d018d9c4e06a70a7d637bb4d5b6d1ab21ace80a686494f987007e5cc`
 
 VirusTotal: 0 / 66 (https://www.virustotal.com/gui/file/82e538f4d018d9c4e06a70a7d637bb4d5b6d1ab21ace80a686494f987007e5cc)
+
+## Known issues (found after release)
+- **Lens flares / sun glare flicker with DLSS and FSR** when the light source is partly covered (e.g. at the edge of a wall); the flicker also shows on the area around the glare. This affects all versions. Workaround: turn off lens flares in the game's video settings. A fix is planned.
+- **ReShade for Direct3D 9:** with ReShade connected in front of the mod, the image in motion gets worse: the crosshair leaves ghost copies (mostly over bright objects) and FSR looks smeared. Until this is fixed, don't use ReShade with the mod. ReShade for Vulkan without frame generation is not affected.
+- **ReShade:** keys used in the mod menu (arrows, Enter, Esc) also reach the game, so the arrows turn the camera. Fixed for the next version.
+- **The experimental F4 power saving modes (lower render resolution) will be removed in the next version.** In this engine the image is much blurrier than DLAA, and lights, shadows and effects don't match everywhere. Please use DLAA (default) or supersampling (Alt+F3).

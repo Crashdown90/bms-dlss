@@ -400,6 +400,9 @@
       L"The last session ended with an error – Frame Generation is off for now (it can be turned on in the menu)")  \
     X(S_OSD_RENDER, L"Render (úsporný režim)", L"Render (power saving)")                                             \
     X(S_OSD_RENDER_NATIVE, L"nativní", L"native")                                                                    \
+    X(S_OSD_F4_OFF, L"Úsporný režim (F4) byl odstraněn", L"Power saving mode (F4) was removed")                      \
+    X(S_OSD_LOWRES_OFF, L"Nižší rozlišení renderu bylo odstraněno – v konzoli zadej mat_viewportscale 1",            \
+      L"Lower render resolution was removed – type mat_viewportscale 1 in the console")                              \
     X(S_OSD_REPORT, L"Hlášení chyby uloženo vedle d3d9.dll: ", L"Bug report saved next to d3d9.dll: ")              \
     X(S_OSD_REPORT_FAIL, L"Hlášení chyby nejde uložit: ", L"The bug report could not be saved: ")                    \
     X(S_OSD_DXVK, L"bms-dlss: DXVK hry chybí nebo má neznámou verzi – mod je vypnutý (viz bms_dlss.log)",            \
