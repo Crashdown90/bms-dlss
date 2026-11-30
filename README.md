@@ -61,7 +61,7 @@ put a newer DXVK back, it is left unchanged), removes the mod's libraries, the F
 F4 back its previous binding. Settings, logs and the backup `d3d9.dll.original` stay in
 `bin\thirdparty\dxvk-windows-x86`; delete them and the `bms-dlss` folder manually if you want. As a fallback you can
 also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays (remove the line
-`exec bms_dlss_upscale` by hand).
+`exec bms_dlss_upscale` by hand); with ReShade connected this fallback does not work (see ReShade below).
 
 ## F4 power saving mode and autoexec.cfg
 - **F4** cycles native → Quality (render 0.667) → Balanced (render 0.58). The game renders fewer pixels and DLSS
@@ -100,6 +100,47 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
   The logs contain your Windows version, GPU, driver and the game folder path (which may include your Windows user
   name).
 
+## ReShade
+- **Recommended:** ReShade **6.7.1 or newer** for **Direct3D 9**. In ReShade setup pick `bms.exe` and
+  "Microsoft DirectX 9", then run bms-dlss `install.bat` (again). The order does not matter – `install.bat` finds
+  ReShade and connects it to the mod: game → ReShade → bms-dlss → DXVK. After reinstalling ReShade or bms-dlss, or
+  after a game update, run `install.bat` once more.
+- **Check:** after starting the game, `bin\thirdparty\dxvk-windows-x86\bms_dlss.log` must contain the line
+  `ReShade: D3D9 chained`. If the Alt+N menu is missing, the chain is not working (see below).
+- **Why `install.bat` is needed:** ReShade setup puts its `d3d9.dll` into `bin\`. The game loads it before the mod's
+  folder, so on its own ReShade runs the game on Windows' Direct3D 9 – without DXVK and without bms-dlss (no Alt+N
+  menu). `install.bat` changes only these keys in the `ReShade.ini` that ReShade reads (normally `bin\ReShade.ini`):
+  `[PROXY] EnableProxyLibrary=1`, `ProxyLibrary=…\bms_dlss_d3d9.dll` (a copy of the mod in its folder) and
+  `[INSTALL] MaxEffectRuntimes=1` (effects only for the game window – without it ReShade adds `ReShade2.ini` /
+  `ReShade3.ini` for hidden windows of the game's menu). Other ReShade settings, presets and shaders stay as they are.
+  ReShade older than 6.7.1 ignores `[PROXY]` – `install.bat` warns about it.
+- **Result:** the effects are drawn before frame generation, so they are also in the generated frames; the mod menu
+  stays on top of the effects; depth-based effects (MXAO, DOF, fog) get the game's depth.
+- **Depth:** with the default native resolution (DLAA) the depth fits without any setting. Keep
+  `RESHADE_DEPTH_INPUT_IS_REVERSED=0` (ReShade setup sets it for Black Mesa).
+  - *Experimental F4 modes only (no further support):* the depth has the lower render resolution and sits in the
+    top left corner. In ReShade (Home → Edit global preprocessor definitions) set `RESHADE_DEPTH_INPUT_X_SCALE` and
+    `RESHADE_DEPTH_INPUT_Y_SCALE` to 1.5 for Quality (render 0.667) or 1.724 for Balanced (render 0.58); 1 = native.
+- **ReShade for Vulkan** (installed with the API "Vulkan") works only without frame generation. With frame generation
+  its effects are not visible but still cost GPU time; the mod then writes a warning to `bms_dlss.log` and shows a short
+  note in the game. Fix: uninstall it in ReShade setup, install ReShade for Direct3D 9 and run `install.bat` again.
+- **Performance warning: ReShade costs frame rate, even with all effects off.** In the test (RTX 5080, 2560×1440,
+  DLAA) the game went from 146 to 132 FPS (about −10 %) just by having ReShade in front of the mod; that is ReShade's
+  own work per frame (0.7 ms without frame generation, 1.7 ms with it), not the mod's. Every effect you turn on costs
+  more on top. In the adaptive frame generation modes the generator can then start earlier. ReShade for Vulkan costs
+  frame rate too, also while its effects are not visible with frame generation.
+- **Limitations:** with frame generation the image without HUD is not used while ReShade is in front of the mod
+  (`[fg] HudLessReShade=0`, the HUD then moves with the scene in generated frames). The ReShade overlay (Home) is also
+  in the generated frames. Effects that read depth may shimmer slightly (DLSS jitter). Sharpening in ReShade adds to
+  the mod's sharpening (`[upscale]`).
+- **Removing:** `uninstall.bat` puts the `[PROXY]` keys back as they were (ReShade then again runs the game on
+  Windows' Direct3D 9). With ReShade connected, "Verify integrity of game files" in Steam does **not** remove the mod –
+  ReShade keeps loading `bms_dlss_d3d9.dll`. To remove it by hand: in `bin\ReShade.ini` set `EnableProxyLibrary=0`
+  and `ProxyLibrary=` (empty), then delete `bms_dlss_d3d9.dll`. If you uninstall ReShade with ReShade setup, bms-dlss
+  keeps working; `install.bat` then removes the leftover `bms_dlss_d3d9.dll`.
+- **Older versions:** the `uninstall.bat` of bms-dlss 1.2.2 and older does not know this chain – uninstall with the
+  `uninstall.bat` of the version that set it up (or newer).
+
 ## Known limitations
 - Frame generation shows a thin halo around the weapon and hands during fast turns (the background behind the
   weapon has to be guessed). Less visible with more real frames.
@@ -133,6 +174,15 @@ also verify the game files in Steam – the F4 line in `autoexec.cfg` then stays
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**Next version (not released yet)**
+- ReShade for Direct3D 9 is connected in front of the mod by `install.bat` (effects also in generated frames), see
+  "ReShade". Note: the `uninstall.bat` of 1.2.2 and older leaves such a chain behind.
+**1.2.3** (pre-release)
+- ReShade for Direct3D 9 is connected in front of the mod by `install.bat` (effects also in frames made by frame
+  generation; before, ReShade for Direct3D 9 silently ran the game without DXVK and without the mod). See "ReShade".
+- ReShade for Vulkan with frame generation: warning in the log and a short note in the game (effects not visible).
+- ReShade costs frame rate even with effects off (about −10 % in the test).
+
 **1.2.2**
 - Black Mesa: Blue Shift started from the Add-ons menu: the engine restarts inside the running game with a new window,
   and the mod stayed off there and after switching back. The mod now starts the game again as a new process with the
@@ -254,7 +304,7 @@ Po aktualizaci hry nebo „Ověřit integritu souborů“ může Steam vrátit p
 nechá ho), odebere knihovny modu, řádek F4 z `autoexec.cfg` a klávese F4 vrátí původní přiřazení. Nastavení, logy
 a záloha `d3d9.dll.original` zůstanou v `bin\thirdparty\dxvk-windows-x86`; ty a složku `bms-dlss` můžeš smazat ručně.
 Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `autoexec.cfg` pak zůstane (řádek
-`exec bms_dlss_upscale` smaž ručně).
+`exec bms_dlss_upscale` smaž ručně); se zapojeným ReShade to nestačí (viz ReShade níže).
 
 ## Úsporný režim F4 a autoexec.cfg
 - **F4** přepíná nativní → Quality (render 0,667) → Balanced (render 0,58). Hra kreslí méně pixelů a DLSS dopočítá
@@ -290,6 +340,45 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
 - **Nahlášení chyby:** na Nexus Mods nebo GitHubu (odkaz níže) – popiš, co jsi dělal, jakou máš kartu, a přilož oba
   logy. Logy obsahují verzi Windows, GPU, ovladač a cestu ke složce hry (může v ní být jméno uživatele Windows).
 
+## ReShade
+- **Doporučeno:** ReShade **6.7.1 nebo novější** pro **Direct3D 9**. V instalátoru ReShade vyber `bms.exe`
+  a „Microsoft DirectX 9“, pak spusť `install.bat` modu (znovu). Na pořadí nezáleží – `install.bat` ReShade najde
+  a zapojí ho před mod: hra → ReShade → bms-dlss → DXVK. Po přeinstalaci ReShade nebo modu a po aktualizaci hry spusť
+  `install.bat` ještě jednou.
+- **Kontrola:** po spuštění hry musí být v `bin\thirdparty\dxvk-windows-x86\bms_dlss.log` řádek
+  `ReShade: D3D9 chained`. Když chybí menu Alt+N, řetěz nefunguje (viz níže).
+- **Proč je `install.bat` potřeba:** instalátor ReShade dá svůj `d3d9.dll` do `bin\`. Hra ho načte dřív než složku
+  modu, takže sám ReShade spustí hru na Direct3D 9 Windows – bez DXVK a bez modu (menu Alt+N chybí). `install.bat`
+  změní jen tyto klíče v `ReShade.ini`, který ReShade čte (obvykle `bin\ReShade.ini`): `[PROXY] EnableProxyLibrary=1`,
+  `ProxyLibrary=…\bms_dlss_d3d9.dll` (kopie modu v jeho složce) a `[INSTALL] MaxEffectRuntimes=1` (efekty jen pro
+  okno hry – jinak ReShade přidá `ReShade2.ini` / `ReShade3.ini` pro skrytá okna menu hry). Ostatní nastavení,
+  presety a shadery ReShade zůstanou. ReShade starší než 6.7.1 `[PROXY]` nezná – `install.bat` na to upozorní.
+- **Výsledek:** efekty se kreslí před frame generation, takže jsou i ve vygenerovaných snímcích; menu modu zůstane
+  nad efekty; efekty z hloubky (MXAO, DOF, mlha) dostanou hloubku hry.
+- **Hloubka:** ve výchozím nativním rozlišení (DLAA) sedí bez nastavování. `RESHADE_DEPTH_INPUT_IS_REVERSED=0`
+  nech (instalátor ReShade ho pro Black Mesa nastaví sám).
+  - *Jen pro experimentální režimy F4 (bez další podpory):* hloubka má nižší rozlišení renderu a je v levém horním
+    rohu. V ReShade (Home → Edit global preprocessor definitions) nastav `RESHADE_DEPTH_INPUT_X_SCALE`
+    a `RESHADE_DEPTH_INPUT_Y_SCALE` na 1,5 pro Quality (render 0,667) nebo 1,724 pro Balanced (render 0,58); 1 = nativní.
+- **ReShade pro Vulkan** (instalace s API „Vulkan“) funguje jen bez frame generation. S ní efekty nejsou vidět, ale
+  stojí výkon; mod pak zapíše varování do `bms_dlss.log` a krátce ho ukáže ve hře. Řešení: v instalátoru ReShade ho
+  odinstaluj, nainstaluj ReShade pro Direct3D 9 a spusť znovu `install.bat`.
+- **Upozornění na výkon: ReShade bere FPS, i když jsou všechny efekty vypnuté.** V testu (RTX 5080, 2560×1440, DLAA)
+  klesla hra ze 146 na 132 FPS (asi −10 %) jen tím, že byl ReShade zapojený před modem; je to vlastní práce ReShade
+  na každý snímek (0,7 ms bez frame generation, 1,7 ms s ní), ne modu. Každý zapnutý efekt stojí ještě něco navíc.
+  V adaptivních režimech frame generation pak může generátor naskočit dřív. Výkon bere i ReShade pro Vulkan, a to
+  i ve chvíli, kdy jeho efekty s frame generation nejsou vidět.
+- **Omezení:** s frame generation se obraz bez HUD nepoužije, když je ReShade před modem (`[fg] HudLessReShade=0`,
+  HUD se pak ve vygenerovaných snímcích pohybuje se scénou). Overlay ReShade (Home) je i ve vygenerovaných snímcích.
+  Efekty z hloubky mohou mírně blikat (jitter DLSS). Ostření v ReShade se sčítá s ostřením modu (`[upscale]`).
+- **Odebrání:** `uninstall.bat` vrátí klíče `[PROXY]` do původního stavu (ReShade pak zase spouští hru na Direct3D 9
+  Windows). Se zapojeným ReShade **neodebere** mod ani „Ověřit integritu souborů“ ve Steamu – ReShade dál načítá
+  `bms_dlss_d3d9.dll`. Ručně: v `bin\ReShade.ini` nastav `EnableProxyLibrary=0` a `ProxyLibrary=` (prázdné), pak smaž
+  `bms_dlss_d3d9.dll`. Když ReShade odinstaluješ jeho instalátorem, mod dál funguje; `install.bat` pak smaže
+  zbylý `bms_dlss_d3d9.dll`.
+- **Starší verze:** `uninstall.bat` z bms-dlss 1.2.2 a starších o řetězu neví – odinstaluj `uninstall.bat` verze,
+  která ho nastavila (nebo novější).
+
 ## Známá omezení
 - Při rychlém otáčení je s Frame Generation kolem zbraně a rukou tenký lem (pozadí za zbraní se musí dopočítat).
   S více skutečnými snímky je menší.
@@ -321,6 +410,15 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek F4 v `au
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**Příští verze (zatím nevydaná)**
+- ReShade pro Direct3D 9 zapojí `install.bat` před mod (efekty i ve vygenerovaných snímcích), viz „ReShade“.
+  Pozor: `uninstall.bat` z 1.2.2 a starších takový řetěz nechá.
+**1.2.3** (pre-release)
+- ReShade pro Direct3D 9 zapojí `install.bat` před mod (efekty i ve snímcích z frame generation; dřív ReShade pro
+  Direct3D 9 potichu spustil hru bez DXVK i bez modu). Viz „ReShade“.
+- ReShade pro Vulkan s frame generation: varování v logu a krátká poznámka ve hře (efekty nejsou vidět).
+- ReShade bere FPS i s vypnutými efekty (v testu asi −10 %).
+
 **1.2.2**
 - Black Mesa: Blue Shift spuštěný z nabídky Add-ons: engine se restartuje uvnitř běžící hry s novým oknem a mod tam
   i po návratu zůstal vypnutý. Mod teď hru spustí znovu jako nový proces se stejnými volbami, takže DLSS / FSR a Frame

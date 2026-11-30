@@ -1316,6 +1316,7 @@ void StopHelper(DWORD waitMs) {
 volatile LONG g_fbNote;
 // Bezpecny start ([fg] SafeStart): duvod z logu minuleho spusteni (proxy, Present_SetSafeStart), FG vypnuta
 char g_safeStartWhy[96];
+static bool g_reshadeChain;  // proxy nactena z ReShade D3D9 (Present_SetReShadeChain)
 bool g_safeStartHit;
 
 void Fallback(const char* reason) {
@@ -4202,6 +4203,13 @@ void Present_LoadConfig(const wchar_t* ini) {
     if (!(cfg.fgMarginPct >= 0.0 && cfg.fgMarginPct <= 20.0)) cfg.fgMarginPct = 1.0;
     GetPrivateProfileStringW(L"fg", L"HudLess", L"1", fgBuf, 64, ini);
     cfg.hudless = wcstol(fgBuf, nullptr, 0) != 0;
+    // ReShade D3D9 v retezu kresli efekty az do finalniho obrazu; HUD-less vstup je bez nich a generator by rozdil
+    // povazoval za HUD. Proto bez HUD-less, pokud [fg] HudLessReShade=1 nerekne jinak.
+    if (cfg.hudless && g_reshadeChain && GetPrivateProfileIntW(L"fg", L"HudLessReShade", 0, ini) == 0) {
+        cfg.hudless = false;
+        Log("config [fg]: HudLess off - ReShade (Direct3D 9) effects are only in the final image "
+            "([fg] HudLessReShade=1 keeps HudLess)");
+    }
     cfg.adaptIdleSkip = GetPrivateProfileIntW(L"fg", L"AdaptIdleSkip", 1, ini) != 0;
     GetPrivateProfileStringW(L"fg", L"Multiplier", L"2", fgBuf, 64, ini);
     {
@@ -4426,6 +4434,7 @@ void Present_FgSetMode(int mode) {
 }
 
 void Present_SetSafeStart(const char* why) { strncpy(g_safeStartWhy, why ? why : "", sizeof g_safeStartWhy - 1); }
+void Present_SetReShadeChain(bool on) { g_reshadeChain = on; }
 bool Present_SafeStartHit() { return g_safeStartHit; }
 int Present_TakeFallbackNote() { return (int)InterlockedExchange(&g_fbNote, 0); }
 const wchar_t* Present_BlindText() { return g_blText; }

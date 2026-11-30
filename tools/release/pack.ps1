@@ -55,7 +55,7 @@ $texts = @{
     'THIRD_PARTY_NOTICES.md' = (Join-Path $root 'THIRD_PARTY_NOTICES.md')
 }
 foreach ($k in @($texts.Keys)) { if (-not (Test-Path $texts[$k])) { throw "Chybi $($texts[$k])." } }
-foreach ($f in 'bms_dlss.ini', 'bms_dlss_upscale.cfg', 'install.ps1', 'uninstall.ps1') {
+foreach ($f in 'bms_dlss.ini', 'bms_dlss_upscale.cfg', 'install.ps1', 'uninstall.ps1', 'reshade.ps1') {
     if (-not (Test-Path (Join-Path $root $f))) { throw "Chybi $root\$f." }
 }
 
@@ -143,6 +143,7 @@ try {
         Put (Join-Path $root 'bms_dlss_upscale.cfg') "$p\bms_dlss_upscale.cfg"
         Put (Join-Path $root 'install.ps1') "$p\install.ps1"
         Put (Join-Path $root 'uninstall.ps1') "$p\uninstall.ps1"
+        Put (Join-Path $root 'reshade.ps1') "$p\reshade.ps1"
         Put (Join-Path $kitDir 'bms-dlss-setup.ps1') "$p\bms-dlss-setup.ps1" -Crlf
         Put (Join-Path $kitDir 'install.bat') "$p\install.bat" -Crlf
         Put (Join-Path $kitDir 'uninstall.bat') "$p\uninstall.bat" -Crlf

@@ -29,6 +29,14 @@ After a game update or "Verify integrity of game files"
 - Steam may put the original DXVK d3d9.dll back; the mod is then inactive. Run
   bms-dlss\install.bat again (your settings in bms_dlss.ini are kept).
 
+ReShade
+- Use ReShade 6.7.1+ for Direct3D 9 (ReShade setup: bms.exe, "Microsoft DirectX 9"), then
+  run bms-dlss\install.bat (again). It connects ReShade in front of the mod ([PROXY] in the
+  ReShade.ini that ReShade reads, normally bin\ReShade.ini); without that ReShade runs the
+  game without DXVK and without the mod. Check: bms_dlss.log contains "ReShade: D3D9 chained".
+  Run install.bat again after reinstalling ReShade. With ReShade connected, "Verify integrity
+  of game files" does not remove the mod - use uninstall.bat. Details: README, "ReShade".
+
 Uninstall
 - Close the game and run bms-dlss\uninstall.bat. It restores the original DXVK (a newer
   DXVK from a Steam update is left unchanged), removes the DLSS / FSR libraries and the
@@ -75,6 +83,14 @@ Instalace
 Po aktualizaci hry nebo "Overit integritu souboru"
 - Steam muze vratit puvodni d3d9.dll z DXVK a mod pak nejede. Spust znovu
   bms-dlss\install.bat (nastaveni v bms_dlss.ini zustane).
+
+ReShade
+- Pouzij ReShade 6.7.1+ pro Direct3D 9 (instalator ReShade: bms.exe, "Microsoft DirectX 9"),
+  pak spust bms-dlss\install.bat (znovu). Zapoji ReShade pred mod ([PROXY] v ReShade.ini,
+  ktery ReShade cte, obvykle bin\ReShade.ini); bez toho ReShade spusti hru bez DXVK a bez
+  modu. Kontrola: v bms_dlss.log je radek "ReShade: D3D9 chained". Po preinstalaci ReShade
+  spust install.bat znovu. Se zapojenym ReShade mod neodebere "Overit integritu souboru"
+  ve Steamu - pouzij uninstall.bat. Podrobne: README, sekce "ReShade".
 
 Odinstalace
 - Zavri hru a spust bms-dlss\uninstall.bat. Vrati puvodni DXVK (novejsi DXVK z aktualizace

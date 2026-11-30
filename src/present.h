@@ -52,6 +52,7 @@ int Present_TakeFgSubstNote();   // 0 = nic, jinak 1 + nahradni rezim za nedostu
 // Bezpecny start: pred Present_LoadConfig - duvod (minule spusteni skoncilo chybou), "" = ne. SafeStartHit = FG
 // pro tento start vypnuta
 void Present_SetSafeStart(const char* why);
+void Present_SetReShadeChain(bool on);  // proxy nactena z ReShade D3D9 (pred Present_LoadConfig)
 bool Present_SafeStartHit();
 // Rezim jde nabidnout: DLSS-G, FSR 2x a FSR adaptivni ano, dokud helper nerekne opak (fgAvailValid / fgAvailMask).
 bool Present_FgModeAvailable(int mode);

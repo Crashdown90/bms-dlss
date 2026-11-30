@@ -13,17 +13,35 @@ if (-not (Test-Path $src)) { throw "Missing $src - the package is incomplete, ex
 if (-not (Test-Path "$dst\d3d9.dll")) { throw "Not found: $dst\d3d9.dll" }
 
 function IsProxy($f) { [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)).Contains($marker) }
+# ReShade pro Direct3D 9 (reshade.ps1): kde je a jak ho zapojit pred proxy. Bez ReShade se nic nemeni.
+$rsSetup = $null
+$rsLib = Join-Path $PSScriptRoot 'reshade.ps1'
+if (Test-Path $rsLib) { . $rsLib; $rsSetup = Find-RsSetup }
 
 if (IsProxy "$dst\d3d9.dll") {
     if (-not (Test-Path "$dst\d3d9_dxvk.dll")) { throw "d3d9.dll is the bms-dlss proxy but d3d9_dxvk.dll is missing - verify the game files in Steam." }
     Write-Host "bms-dlss is already installed - updating it."
+} elseif ($rsSetup -and $rsSetup.DxvkIsRs) {
+    # d3d9.dll ve slozce DXVK je ReShade (retez z minule instalace nebo ReShade dany rucne): DXVK musi byt d3d9_dxvk.dll
+    if (-not (Test-Path "$dst\d3d9_dxvk.dll")) {
+        $o = "$dst\d3d9.dll.original"
+        if ((Test-Path $o) -and -not (IsProxy $o) -and -not (Get-RsInfo $o)) {
+            Copy-Item $o "$dst\d3d9_dxvk.dll" -Force
+            Write-Host "DXVK restored from d3d9.dll.original as d3d9_dxvk.dll."
+        } else {
+            throw ("d3d9.dll in $dst is ReShade and the game's DXVK is missing - verify the game files in Steam, " +
+                   "install ReShade again with ReShade setup (Direct3D 9) and run install.bat again.")
+        }
+    }
+    Write-Host "bms-dlss with ReShade is already installed - updating it."
 } else {
     # Puvodni (nebo Steamem aktualizovane) DXVK
     Copy-Item "$dst\d3d9.dll" "$dst\d3d9_dxvk.dll" -Force
     Copy-Item "$dst\d3d9.dll" "$dst\d3d9.dll.original" -Force
     Write-Host "Original DXVK kept as d3d9_dxvk.dll (+ backup d3d9.dll.original)."
 }
-Copy-Item $src "$dst\d3d9.dll" -Force
+# (s ReShade v retezu se proxy jmenuje bms_dlss_d3d9.dll a d3d9.dll je ReShade - Install-RsChain nize)
+if (-not $rsSetup -or $rsSetup.Mode -ne 'dxvk') { Copy-Item $src "$dst\d3d9.dll" -Force }
 $helper = Join-Path $PSScriptRoot 'build\bms_dlss_helper.exe'
 if (Test-Path $helper) { Copy-Item $helper "$dst\bms_dlss_helper.exe" -Force }
 # Runtime NVIDIA DLSS pro helper (DLAA); hleda se vedle bms_dlss_helper.exe
@@ -115,4 +133,5 @@ if (Test-Path $cfgDir) {
 } else {
     Write-Host "WARNING: $cfgDir not found - the F4 power saving mode is not set up."
 }
+if ($rsSetup) { Install-RsChain $rsSetup $src }
 Write-Host "Done: bms-dlss installed to $dst"

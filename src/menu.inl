@@ -2580,7 +2580,8 @@ static struct OsdState {
 static void OsdNotify(int what) {
     if (!g_menuCfg.enable) return;  // [menu] Enable=0: zadny prekryv (mod jako driv)
     const bool warn = what == OSD_WARN_B || what == OSD_SAVE_FAIL || what == OSD_WARN_MSAA || what == OSD_FAIL_FG ||
-                      what == OSD_FG_SUBST || what == OSD_FAIL_BRIDGE || what == OSD_SAFESTART || what == OSD_DXVK || what == OSD_REPORT_FAIL;
+                      what == OSD_FG_SUBST || what == OSD_FAIL_BRIDGE || what == OSD_SAFESTART || what == OSD_DXVK || what == OSD_REPORT_FAIL ||
+                      what == OSD_RESHADE_VK;
     if (what == OSD_REPORT && !g_menuCfg.enable) return;
     // "vyzaduje restart" vysvetluje, proc Alt+F9 nic neudelal: ukazat i s [menu] Osd=0, ale jen 2 s
     if (!g_menuCfg.osd && !warn && what != OSD_BLIND && what != OSD_FG_RESTART && what != OSD_HINT && what != OSD_REPORT) return;
@@ -3358,12 +3359,13 @@ static void OsdBuild(OvList& L, UINT w, UINT h, int px, float alpha) {
     std::wstring text;
     bool warn = false;
     if (g_osd.what == OSD_FAIL_FG || g_osd.what == OSD_FAIL_BRIDGE || g_osd.what == OSD_SAFESTART ||
-        g_osd.what == OSD_DXVK) {
+        g_osd.what == OSD_DXVK || g_osd.what == OSD_RESHADE_VK) {
         text = std::wstring(Tr(g_osd.what == OSD_FAIL_FG       ? (g_osdFgRetry ? S_OSD_FAIL_FG_RETRY : S_OSD_FAIL_FG)
                                : g_osd.what == OSD_FAIL_BRIDGE ? S_OSD_FAIL_BRIDGE
                                : g_osd.what == OSD_SAFESTART   ? S_OSD_SAFESTART
+                               : g_osd.what == OSD_RESHADE_VK  ? S_OSD_RESHADE_VK
                                                                : S_OSD_DXVK));
-        if (g_osd.what != OSD_DXVK) text += L" (" + MenuKeyLabel() + L")";
+        if (g_osd.what != OSD_DXVK && g_osd.what != OSD_RESHADE_VK) text += L" (" + MenuKeyLabel() + L")";
         warn = true;
     } else if (g_osd.what == OSD_WARN_B || g_osd.what == OSD_SAVE_FAIL || g_osd.what == OSD_WARN_MSAA ||
         g_osd.what == OSD_FG_RESTART || g_osd.what == OSD_FG_SUBST) {

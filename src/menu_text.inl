@@ -403,7 +403,9 @@
     X(S_OSD_REPORT, L"Hlášení chyby uloženo vedle d3d9.dll: ", L"Bug report saved next to d3d9.dll: ")              \
     X(S_OSD_REPORT_FAIL, L"Hlášení chyby nejde uložit: ", L"The bug report could not be saved: ")                    \
     X(S_OSD_DXVK, L"bms-dlss: DXVK hry chybí nebo má neznámou verzi – mod je vypnutý (viz bms_dlss.log)",            \
-      L"bms-dlss: the game's DXVK is missing or has an unknown version – the mod is off (see bms_dlss.log)")
+      L"bms-dlss: the game's DXVK is missing or has an unknown version – the mod is off (see bms_dlss.log)")       \
+    X(S_OSD_RESHADE_VK, L"ReShade (Vulkan) není s Frame Generation vidět – nainstaluj ReShade pro Direct3D 9 a znovu spusť install.bat", \
+      L"ReShade (Vulkan) is not visible with frame generation – install ReShade for Direct3D 9, then run install.bat again")
 
 enum StrId : uint16_t {
 #define X(id, cs, en) id,

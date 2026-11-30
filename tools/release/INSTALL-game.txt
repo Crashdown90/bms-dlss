@@ -18,6 +18,9 @@ Install
    mod is not loaded.
 5. In game: Alt+N opens the bms-dlss menu, Alt+F8 turns the mod on/off.
 
+ReShade: this package variant cannot connect ReShade (Direct3D 9) to the mod. Use the
+normal package (bms-dlss-<version>.zip with install.bat) - see README, section "ReShade".
+
 Uninstall: Steam > Black Mesa > Properties > Installed files > Verify integrity of game
 files (restores the game's own d3d9.dll), then remove the "exec bms_dlss_upscale" line
 from autoexec.cfg and run "mat_viewportscale 1" in the game console once.
@@ -37,6 +40,9 @@ Instalace
    "exec bms_dlss_upscale" (soubor pripadne vytvor).
 4. Hru spoustej volbou Steamu "Hrat DXVK". Pri vychozi volbe se mod nenacte.
 5. Ve hre: Alt+N otevre menu modu, Alt+F8 mod zapne / vypne.
+
+ReShade: tato varianta balicku ReShade (Direct3D 9) k modu nezapoji. Pouzij bezny balicek
+(bms-dlss-<verze>.zip s install.bat) - viz README, sekce "ReShade".
 
 Odinstalace: Steam > Black Mesa > Vlastnosti > Nainstalovane soubory > Overit integritu
 souboru hry (vrati vlastni d3d9.dll hry), pak z autoexec.cfg odeber radek

@@ -7,9 +7,24 @@ $marker = 'BMS_DLSS_PROXY_MARKER_v1'
 $dst = Join-Path $GameDir 'bin\thirdparty\dxvk-windows-x86'
 if (Get-Process bms -ErrorAction SilentlyContinue) { throw "Black Mesa is running - close the game first." }
 function IsProxy($f) { (Test-Path $f) -and [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)).Contains($marker) }
+# ReShade v retezu (reshade.ps1): ReShade.ini a slozku DXVK vratit. ReShade, ktery byl ve slozce DXVK uz pred modem,
+# tam zustane a bude nacitat DXVK primo; kopie, kterou udelal install.ps1, se smaze (ReShade sam zustava v bin\).
+$rsKeep = $false
+$rsLib = Join-Path $PSScriptRoot 'reshade.ps1'
+if (Test-Path $rsLib) {
+    . $rsLib
+    $rsSt = Read-RsState
+    $rsKeep = [bool](Get-RsInfo "$dst\d3d9.dll")   # ReShade ve slozce DXVK: d3d9_dxvk.dll muze potrebovat, nechat
+    $rsWas = $rsSt -or (Test-Path "$dst\$RsProxyName")
+    # vzdy (i bez stavu): kazdy ReShade.ini s ProxyLibrary na bms_dlss_d3d9.dll vratit; bez retezu nic nezapise
+    try { Undo-RsChain $rsSt $rsKeep } catch { Write-Host "WARNING: ReShade chain: $($_.Exception.Message)" }
+    if ($rsWas) { Write-Host "ReShade chain removed$(if ($rsKeep) { ' - ReShade (d3d9.dll) now loads DXVK (d3d9_dxvk.dll) directly' })." }
+}
 # DXVK vracet jen kdyz je d3d9.dll nase proxy (nebo chybi). Kdyz uz tam je DXVK (Steam ho po aktualizaci hry nebo
 # overeni souboru vratil), nechat ho - zaloha z doby instalace muze byt starsi verze.
-if ((IsProxy "$dst\d3d9.dll") -or -not (Test-Path "$dst\d3d9.dll")) {
+if ($rsKeep) {
+    Write-Host "d3d9.dll is ReShade - d3d9_dxvk.dll (DXVK) stays."
+} elseif ((IsProxy "$dst\d3d9.dll") -or -not (Test-Path "$dst\d3d9.dll")) {
     if (Test-Path "$dst\d3d9_dxvk.dll") {
         Move-Item "$dst\d3d9_dxvk.dll" "$dst\d3d9.dll" -Force
         Write-Host "Original DXVK restored."

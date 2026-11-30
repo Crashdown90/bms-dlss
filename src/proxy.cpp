@@ -49,6 +49,7 @@
 #define NOMINMAX
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <psapi.h>  // K32EnumProcessModules (ReShade v procesu, reshade.inl)
 #include <d3d9.h>
 #include <cctype>
 #include <cmath>
@@ -482,11 +483,17 @@ static void LoadConfig() {
 // ---------------------------------------------------------------------------
 // Vtable hooky
 // ---------------------------------------------------------------------------
+static bool RsIsReShadeAddr(const void* a);  // reshade.inl
 template <class T>
 static void HookVtbl(void* obj, int idx, T hook, T& orig, const char* what) {
     void** vt = *(void***)obj;
     if (vt[idx] == (void*)hook) return;
     if (orig && vt[idx] != (void*)orig) {
+        // ReShade D3D9 v retezu hacnul stejnou vtable az po nas: jeho hacek vola nas (retez trva), nic nemenit
+        if (RsIsReShadeAddr(vt[idx])) {
+            Log("%s: vtable uz obaluje ReShade (vola nas hacek, beze zmeny)", what);
+            return;
+        }
         Log("WARN: %s ma jinou vtable nez predtim, preskakuji", what);
         return;
     }
@@ -513,6 +520,7 @@ typedef HRESULT(STDMETHODCALLTYPE* PFN_SetVSConstF)(IDirect3DDevice9*, UINT, con
 typedef HRESULT(STDMETHODCALLTYPE* PFN_SetVS)(IDirect3DDevice9*, IDirect3DVertexShader9*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreateVS)(IDirect3DDevice9*, const DWORD*, IDirect3DVertexShader9**);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_CreatePS)(IDirect3DDevice9*, const DWORD*, IDirect3DPixelShader9**);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_SetPS)(IDirect3DDevice9*, IDirect3DPixelShader9*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawPrim)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawIdxPrim)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT,
                                                      UINT);
@@ -564,6 +572,7 @@ static PFN_SCPresent o_SCPresent;
 static PFN_SetVSConstF o_SetVSConstF;
 static PFN_SetVS o_SetVS;
 static PFN_CreateVS o_CreateVS;
+static PFN_SetPS o_SetPS;  // jen s ReShade D3D9 v retezu
 static PFN_CreatePS o_CreatePS;  // jen s [upscale] LightsB (LightsFixPre)
 static PFN_DrawPrim o_DrawPrim;
 static PFN_DrawIdxPrim o_DrawIdxPrim;
@@ -1808,6 +1817,7 @@ enum OsdWhat {
     OSD_REPORT,      // menu: hlaseni chyby ulozeno
     OSD_REPORT_FAIL, // menu: hlaseni chyby nejde ulozit
     OSD_FG_SUBST,    // DLSS-G adaptivni na tomto GPU neni: nahradni rezim FG
+    OSD_RESHADE_VK,  // ReShade jako vrstva Vulkan + FG: efekty nejsou videt (reshade.inl)
     OSD_COUNT
 };
 static void OsdNotify(int what);  // src\menu.inl
@@ -2400,6 +2410,7 @@ static void SetUpscaler(int u, Src src) {
 // Menu nastaveni ve hre: hacek klavesnice, atlas pisma, prekryv pred Present (pouziva akce Set* vyse)
 // ---------------------------------------------------------------------------
 #include "menu.inl"
+#include "reshade.inl"  // ReShade v procesu: D3D9 v retezu / vrstva Vulkan
 
 // MSAA hry: most vynechava snimky (barva sceny s MSAA) - odebrani v CreateDevice / Reset se nepovedlo nebo
 // [upscale] StripMsaa=0. Jednou za beh: radek do logu a OSD na 6 s; stavovy radek menu hlasi stav trvale.
@@ -2426,6 +2437,7 @@ static void FailNotesFrameEnd() {
     if (const int r = g_reportDone.exchange(0)) OsdNotify(r);
     // Upozorneni pri startu: az po nacteni okna hry (~300 snimku), DXVK pred bezpecnym startem
     static unsigned frames;
+    RsFrameEnd(frames >= 300 && Present_FgPresenterActive());
     if (frames < 1000 && ++frames == 300) {
         if (g_dxvkWarn) OsdNotify(OSD_DXVK);
         else if (Present_SafeStartHit()) OsdNotify(OSD_SAFESTART);
@@ -3324,6 +3336,10 @@ static IDirect3DPixelShader9* SunTwinCreate(IDirect3DDevice9* d, const DWORD* co
 
 static HRESULT STDMETHODCALLTYPE H_CreatePS(IDirect3DDevice9* d, const DWORD* code, IDirect3DPixelShader9** out) {
     const HRESULT hr = o_CreatePS(d, code, out);
+    if (g_rsChain && SUCCEEDED(hr) && out && *out) {  // shader ReShade: zadne zpracovani modu (reshade.inl)
+        RsNotePs(*out, code, _ReturnAddress());
+        if (RsIsPs(*out)) return hr;
+    }
     if (SUCCEEDED(hr) && out && *out && g_cfg.skipGameFxaa) FxaaNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out) MipNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && (g_cfg.lightsB || g_cfg.lightsBDetect)) {
@@ -3941,6 +3957,7 @@ static void NoteViewport() {
 static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const char* args, bool& post) {
     post = false;
     if (d != g_main || OmGuarded()) return false;
+    if (RsDrawing()) return false;  // kresli ReShade (D3D9 v retezu): ne scena, ne mip bias, ne statistiky
     if (g_sceneEndPending) FirePendingSceneEnd(d, "dalsim draw");
     ++g_statDraws;
     ++g_drawSeq;
@@ -4569,10 +4586,17 @@ static HRESULT STDMETHODCALLTYPE H_SetTexture(IDirect3DDevice9* d, DWORD stage, 
     return o_SetTexture(d, stage, t);
 }
 
+// SetPixelShader (jen pri ReShade D3D9 v retezu): prvni shader ReShade ve snimku = ReShade kresli (reshade.inl)
+static HRESULT STDMETHODCALLTYPE H_SetPS(IDirect3DDevice9* d, IDirect3DPixelShader9* ps) {
+    if (d == g_main) RsOnSetPs(ps);
+    return o_SetPS(d, ps);
+}
+
 // MIPMAPLODBIAS pixel sampleru 0..15: zapamatovat hodnotu hry (mip bias pro DLAA ji pak upravuje).
 static HRESULT STDMETHODCALLTYPE H_SetSamplerState(IDirect3DDevice9* d, DWORD s, D3DSAMPLERSTATETYPE type, DWORD v) {
     HRESULT hr = o_SetSamplerState(d, s, type, v);
-    if (d == g_main && type == D3DSAMP_MIPMAPLODBIAS && s < 16 && !OmGuarded()) {
+    // Kresli ReShade (D3D9 v retezu): neni hodnota hry. ReShade po efektech vrati stav zarizeni sam.
+    if (d == g_main && type == D3DSAMP_MIPMAPLODBIAS && s < 16 && !OmGuarded() && !RsDrawing()) {
         g_mipShadow[s] = v;
         g_mipApplied[s] = v;  // zarizeni ted ma hodnotu hry
         g_mipDirty = true;    // pri dalsim drawu pripadne znovu pridat bias
@@ -5063,8 +5087,10 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
     HookVtbl(d, 91, (PFN_CreateVS)H_CreateVS, o_CreateVS, "Device::CreateVertexShader");
     // cast B + LightsB / detektor: rozpoznani shaderu svetel a cteni light bufferu (LightsFixPre); FXAA hry (FxaaNotePs)
     // + mip bias normalovych map (MipNotePs)
-    if (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.skipGameFxaa || g_cfg.mipBiasNormal != 0.0f)
+    // + ReShade D3D9 v retezu: shadery ReShade (reshade.inl)
+    if (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.skipGameFxaa || g_cfg.mipBiasNormal != 0.0f || g_rsChain)
         HookVtbl(d, 106, (PFN_CreatePS)H_CreatePS, o_CreatePS, "Device::CreatePixelShader");
+    if (g_rsChain) HookVtbl(d, 107, (PFN_SetPS)H_SetPS, o_SetPS, "Device::SetPixelShader");
     HookVtbl(d, 92, (PFN_SetVS)H_SetVS, o_SetVS, "Device::SetVertexShader");
     HookVtbl(d, 94, (PFN_SetVSConstF)H_SetVSConstF, o_SetVSConstF, "Device::SetVertexShaderConstantF");
     // stin stavu pro MV objektu (deklarace, stream 0, indexy, render staty) a zachyt
@@ -5690,6 +5716,7 @@ static void LogHeader() {
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(h);
+        RsDetectEarly(h);  // nacetl nas ReShade D3D9 ([PROXY] ProxyLibrary)? Pak vypnout jeho vrstvu Vulkan
         GetModuleFileNameW(h, g_dir, MAX_PATH);
         if (wchar_t* s = wcsrchr(g_dir, L'\\')) *s = 0;
         std::wstring logPath = std::wstring(g_dir) + L"\\bms_dlss.log";
@@ -5715,6 +5742,11 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         LogHeader();
         if (prevFail)
             Log("WARNING: the previous run ended with an error: %s (log kept as bms_dlss.crash-*.log)", prevWhy);
+        if (g_rsChain)
+            Log("ReShade: this mod is loaded by ReShade for Direct3D 9 (%ls, ReShade %s); ReShade Vulkan layer disabled "
+                "for this process (DISABLE_VK_LAYER_reshade_1)", RsModulePath(g_rsChain).c_str(),
+                RsModuleVersion(g_rsChain).c_str());
+        Present_SetReShadeChain(g_rsChain != nullptr);  // pred Present_LoadConfig ([fg] HudLessReShade)
         Present_SetSafeStart(prevFail ? prevWhy : "");
         CrashLogInstall(h);
         LoadConfig();
