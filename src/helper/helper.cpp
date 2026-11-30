@@ -5375,11 +5375,102 @@ static unsigned WindowDpi(HWND w) {
     return f && w ? f(w) : 0u;
 }
 
+// Rezim "relaunch <pid hry> <pid helperu> <pid helperu 2> <prikazova radka>": proxy ho spousti pri restartu enginu
+// ve stejnem procesu (prepnuti hry v nabidce Add-ons / Games). Prevzeti potvrdi udalosti
+// Local\bms_dlss_relaunch_<pid> (proxy bez potvrzeni hru neukonci), pocka na konec procesu hry (hra dovoli jen jednu
+// instanci) a starych helperu a spusti hru znovu danou prikazovou radkou v aktualni slozce. Cil musi byt bms.exe.
+// Bez okna; selhani pripise jednim radkem do bms_dlss.log.
+static void RelaunchLog(const wchar_t* dir, const char* fmt, ...) {
+    FILE* f = _wfsopen((std::wstring(dir) + L"\\bms_dlss.log").c_str(), L"a", _SH_DENYNO);
+    if (!f) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(f, "[%02d:%02d:%02d.%03d] game switch (helper): ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+static int RelaunchMain(const wchar_t* args, const wchar_t* dir) {
+    wchar_t* end = nullptr;
+    DWORD pids[3] = {};
+    for (DWORD& p : pids) {
+        p = wcstoul(args, &end, 10);
+        if (!end || end == args) return 2;
+        while (*end == L' ') ++end;
+        args = end;
+    }
+    if (!pids[0] || !*args) return 2;
+    // Cil: prvni token, jmeno souboru bms.exe
+    std::wstring target;
+    {
+        const wchar_t* p = args;
+        if (*p == L'"') {
+            const wchar_t* q = wcschr(p + 1, L'"');
+            target = q ? std::wstring(p + 1, q) : std::wstring(p + 1);
+        } else {
+            const wchar_t* q = wcschr(p, L' ');
+            target = q ? std::wstring(p, q) : std::wstring(p);
+        }
+    }
+    const size_t slash = target.find_last_of(L"\\/");
+    if (_wcsicmp(slash == std::wstring::npos ? target.c_str() : target.c_str() + slash + 1, L"bms.exe") != 0) {
+        RelaunchLog(dir, "refused, the program to start is not bms.exe");
+        return 6;
+    }
+    wchar_t name[96];
+    swprintf(name, 96, L"Local\\bms_dlss_relaunch_%lu", pids[0]);
+    HANDLE ack = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+    swprintf(name, 96, L"Local\\bms_dlss_relaunch_%lu_cancel", pids[0]);
+    HANDLE cancel = OpenEventW(SYNCHRONIZE, FALSE, name);
+    HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, pids[0]);
+    if (!ack || !cancel || !game || WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) return 3;  // proxy hru neukonci
+    SetEvent(ack);
+    HANDLE w2[2] = {game, cancel};
+    const DWORD w = WaitForMultipleObjects(2, w2, FALSE, 60000);
+    if (w != WAIT_OBJECT_0) {
+        if (w == WAIT_TIMEOUT) RelaunchLog(dir, "the game process did not end in 60 s - the game is not started again");
+        return 3;
+    }
+    // Stare helpery (konci s procesem hry): pockat, at se dva helpery neprekryvaji; po 10 s ukoncit
+    for (int i = 1; i < 3; ++i) {
+        if (!pids[i] || (i == 2 && pids[2] == pids[1])) continue;
+        HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
+        if (!h) continue;
+        wchar_t img[MAX_PATH] = {};
+        DWORD n = MAX_PATH;
+        const wchar_t* base = QueryFullProcessImageNameW(h, 0, img, &n) ? wcsrchr(img, L'\\') : nullptr;
+        if (base && !_wcsicmp(base + 1, L"bms_dlss_helper.exe") && WaitForSingleObject(h, 10000) != WAIT_OBJECT_0) {
+            TerminateProcess(h, 4);
+            WaitForSingleObject(h, 5000);
+        }
+        CloseHandle(h);
+    }
+    Sleep(300);
+    wchar_t tick[32];
+    swprintf(tick, 32, L"%llu", (unsigned long long)GetTickCount64());
+    SetEnvironmentVariableW(L"BMS_DLSS_RELAUNCHED", tick);  // proxy noveho procesu: pojistka proti smycce
+    std::wstring cmd = args;
+    STARTUPINFOW si = {sizeof si};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(target.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        RelaunchLog(dir, "could not start the game again (error %lu): %ls", GetLastError(), args);
+        return 4;
+    }
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {
-    SetupDpiAwareness();
     wchar_t dir[MAX_PATH];
     GetModuleFileNameW(nullptr, dir, MAX_PATH);
     if (wchar_t* p = wcsrchr(dir, L'\\')) *p = 0;
+    if (!wcsncmp(cmdLine, L"relaunch ", 9)) return RelaunchMain(cmdLine + 9, dir);
+    SetupDpiAwareness();
     if (wcsstr(cmdLine, L" present")) return PresentMain(wcstoul(cmdLine, nullptr, 10), dir);  // vlastni log
     g_dir = dir;
     g_mainTid = GetCurrentThreadId();

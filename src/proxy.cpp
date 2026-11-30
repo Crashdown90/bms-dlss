@@ -882,6 +882,15 @@ static struct {
     bool valid;
     unsigned drawsAfter;  // draw callu do barvy sceny po teto kopii
 } g_sceneCopy;
+// Hra barvu sceny smazala (Clear s D3DCLEAR_TARGET pres cely povrch) hned po jeji kopii (StretchRect ze sceny, od te
+// doby zadny draw do sceny) a pred koncem sceny: obraz sceny je uz jen v kopii a hra ho z kopii teprve slozi
+// (Black Mesa, kapitola Endgame, rozhovor s G-Manem v bm_c5a1: pohled s G-Manem -> kopie, pozadi -> kopie, smazani,
+// draw bez perspektivy michajici obe kopie). Takovy draw neni konec sceny - most by zpracoval smazanou (cernou) scenu
+// a opakovana kopie sceny by ji zapsala pres ulozene pozadi. Plati do prvniho draw do barvy sceny.
+static bool g_sceneWiped;
+static bool g_modEverActive;  // v tomto procesu uz most zpracoval snimek nebo bezi presenter FG (EngineRestartCheck)
+static unsigned g_sceneWipedN;       // kolikrat takovy draw konec sceny nespustil
+static ULONGLONG g_sceneWipedLogMs;  // posledni radek v logu
 static void* g_lastTriggerVS;
 static unsigned g_statSceneEnd;
 static const ShaderInfo* g_curInfo; // CTAB aktualniho vertex shaderu
@@ -2462,9 +2471,12 @@ static void OnFrameEnd() {
     if (g_sceneEndDone) ++g_statSceneEnd;
     g_sceneRT = g_sceneDS = g_linDepth = nullptr;
     g_sceneEndDone = false;
+    if (g_frameUpscaled || (Present_Enabled() && Present_FgPresenterActive() && Present_FgGetMode() != 0))
+        g_modEverActive = true;
     g_frameUpscaled = false;
     MsaaFrameEnd();
     g_sceneCopy.valid = false;
+    g_sceneWiped = false;
     // cast B: stav snimku (ukazatele kopie sceny plati jen v ramci snimku)
     g_lastSceneSR.valid = false;
     g_lastSceneSR.dst = nullptr;
@@ -3971,7 +3983,17 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
     // zapis vysledku mostu neprepise; jako "draw po kopii sceny" se nepocita (kopie se po mostu zopakuje).
     if (!g_sceneEndDone && !g_sceneEndPending && g_sceneRT && g_rt0 == g_sceneRT && !perspClip && si &&
         si->hasCtab) {
-        if (g_nOcclOpen > 0 && !(g_rsColorWrite & 0xF)) {
+        if (g_sceneWiped) {
+            // Barva sceny je smazana a obraz je jen v kopii: tento draw scenu z kopii teprve sklada. Konec sceny az
+            // dalsi takovy draw (nebo pojistka v SetRenderTarget) - most pak dostane slozeny obraz.
+            ++g_sceneWipedN;
+            const ULONGLONG now = GetTickCount64();
+            if (!g_sceneWipedLogMs || now - g_sceneWipedLogMs > 30000)
+                Log("konec sceny: draw bez perspektivy po smazani barvy sceny hned za jeji kopii (hra sklada obraz "
+                    "z kopii) - konec sceny az dalsi [%u x]", g_sceneWipedN);
+            g_sceneWipedLogMs = now;
+            if (g_capState == CAP_ACTIVE) Cap("# konec sceny NE: barva sceny smazana po kopii, draw sklada obraz z kopii");
+        } else if (g_nOcclOpen > 0 && !(g_rsColorWrite & 0xF)) {
             g_sceneEndPending = true;
             g_sceneEndPendingWhy = si->text;
             if (g_capState == CAP_ACTIVE) Cap("# konec sceny odlozen: draw uvnitr okluzniho dotazu hry");
@@ -3980,6 +4002,7 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
         }
     }
     if (!g_sceneEndDone && !g_sceneEndPending && g_sceneCopy.valid && g_rt0 == g_sceneRT) ++g_sceneCopy.drawsAfter;
+    if (g_sceneRT && g_rt0 == g_sceneRT) g_sceneWiped = false;  // do barvy sceny se zase kresli
     // Zachyt: co ctou draw do sceny po konci sceny (i ten, ktery konec sceny spustil)
     if (g_capState == CAP_ACTIVE && g_sceneEndDone && g_sceneRT && g_rt0 == g_sceneRT) CapPostDraw(d);
     // K5: bod pred HUD (POST draw vcetne potlaceneho roztazeni casti B nize / prvni draw HUD)
@@ -4441,6 +4464,12 @@ static HRESULT STDMETHODCALLTYPE H_Clear(IDirect3DDevice9* d, DWORD n, const D3D
     if (d == g_main && (fl & D3DCLEAR_TARGET) && g_sceneEndDone && g_sceneRT && g_rt0 == g_sceneRT &&
         Present_Enabled())
         HlOnSceneWrite(d, false);  // K5: Clear barvy sceny po postu = HUD-less nejdriv
+    if (d == g_main && (fl & D3DCLEAR_TARGET) && !n && !g_sceneEndDone && !g_sceneEndPending && g_sceneRT &&
+        g_rt0 == g_sceneRT && g_sceneCopy.valid && g_sceneCopy.drawsAfter == 0 &&
+        (!g_vpKnown || (!g_vp.X && !g_vp.Y &&
+                        ((g_vp.Width == g_rt0W && g_vp.Height == g_rt0H) ||
+                         (g_renderKnown && g_vp.Width == g_renderW && g_vp.Height == g_renderH)))))
+        g_sceneWiped = true;  // scena je jen v kopii (viz g_sceneWiped)
     if (d == g_main && (fl & D3DCLEAR_ZBUFFER) && !g_sceneEndDone) {  // pro vyber kamery (skybox x svet)
         g_zClearSeq = g_drawSeq;
         g_zClearValid = true;
@@ -4568,6 +4597,7 @@ static thread_local int t_inReset;
 
 static void BeforeDeviceReset() {
     Log("Reset zarizeni: zacatek (backbuffer %ux%u)", g_bbW, g_bbH);
+    g_sceneWiped = false;
     // Most: dobehnout odeslane kopie nad povrchy hry, pustit reference, zapomenout snimek (reset historie DLSS)
     Interop_BeforeReset();
     // MV objektu: cil OBJMV, depth, textura palet, shadery, deklarace i reference zaznamu jsou vazane na zarizeni
@@ -4973,6 +5003,8 @@ static HRESULT STDMETHODCALLTYPE H_ResetEx(IDirect3DDevice9Ex* d, D3DPRESENT_PAR
     return hr;
 }
 
+static HWND g_mainWnd;  // okno hry hlavniho zarizeni (pred presmerovanim spiku S2); viz EngineRestartCheck
+static const wchar_t kMainWndProp[] = L"bms_dlss_main_window";  // znacka na okne hry (zanikne s oknem)
 // gameWnd = okno hry z parametru CreateDevice (pred presmerovanim spiku S2): pro hacek klavesnice menu.
 static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWND gameWnd) {
     UINT w = pp ? pp->BackBufferWidth : 0, h = pp ? pp->BackBufferHeight : 0;
@@ -4994,6 +5026,8 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
         MenuSetGameWindow(gameWnd);
         g_omBroken = g_omSkinOff = g_omFailLogged = false;
         g_main = d;
+        g_mainWnd = gameWnd;
+        if (gameWnd) SetPropW(gameWnd, kMainWndProp, (HANDLE)(INT_PTR)1);
         g_mainArea = w * h;
         g_bbW = g_rt0W = w;
         g_bbH = g_rt0H = h;
@@ -5073,10 +5107,232 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
     }
 }
 
+// ---------------------------------------------------------------------------
+// Restart enginu ve stejnem procesu (prikaz "changegame": nabidka Add-ons / Games prepina napr. na Blue Shift a zpet;
+// take "_restart"): launcher engine ukonci a spusti znovu - nove okno hry a nove zarizeni D3D9 (novy VkDevice DXVK).
+// Stav modu (most, helper, presenter FG, hacky oken) patri prvnimu zarizeni a prvnimu oknu; nove zarizeni se drive
+// bralo jako vedlejsi a mod do konce procesu nedelal nic (ani po prepnuti zpet). Reseni: kdyz hra vytvari zarizeni
+// pro nove okno hry a stare okno uz neexistuje, spusti se hra znovu jako novy proces s prikazovou radkou, jakou ma
+// engine po restartu (tier0 ICommandLine: launcher v ni uz ma "-game <nova hra>"), a tento proces skonci. Novy proces
+// spousti bms_dlss_helper.exe v rezimu "relaunch": pocka na konec tohoto procesu (hra dovoli jen jednu instanci).
+// [bridge] RelaunchOnGameSwitch=0: chovani jako driv (mod po prepnuti nebezi), jen varovani v logu.
+static bool g_restartHandled;
+
+static bool EngineCmdLineRaw(char* out, size_t n) {  // (bez objektu C++ kvuli __try)
+    out[0] = 0;
+    HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    typedef void*(__cdecl * PFN_CmdLine)();
+    PFN_CmdLine get = t0 ? (PFN_CmdLine)GetProcAddress(t0, "CommandLine_Tier0") : nullptr;
+    if (!get) return false;
+    __try {
+        void* cl = get();
+        if (!cl) return false;
+        typedef const char*(__thiscall * PFN_Get)(void*);
+        const char* s = ((PFN_Get)(*(void***)cl)[2])(cl);  // ICommandLine::GetCmdLine
+        if (!s) return false;
+        size_t i = 0;
+        for (; i + 1 < n && s[i]; ++i) out[i] = s[i];
+        out[i] = 0;
+        return i > 0 && s[i] == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = 0;
+        return false;
+    }
+}
+
+// Prikazova radka na tokeny (mezery oddeluji, uvozovky drzi token pohromade); token zustava vcetne uvozovek.
+static std::vector<std::string> CmdTokens(const char* s) {
+    std::vector<std::string> t;
+    std::string cur;
+    bool q = false;
+    for (; s && *s; ++s) {
+        if (*s == '"') q = !q;
+        if (!q && (*s == ' ' || *s == '\t')) {
+            if (!cur.empty()) t.push_back(cur);
+            cur.clear();
+        } else {
+            cur += *s;
+        }
+    }
+    if (!cur.empty()) t.push_back(cur);
+    return t;
+}
+static std::string CmdUnquoteLower(std::string s) {
+    s.erase(std::remove(s.begin(), s.end(), '"'), s.end());
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+// Text enginu -> UTF-16. Jen ASCII: primo. Jinak kodova stranka procesu nebo UTF-8, ale jen kdyz prevod projde
+// bez nahrad, zpetny prevod da stejne bajty a slozka z "-game" v tom vykladu existuje (gameinfo.txt). Jinak false.
+static bool CmdToWide(const std::string& a, const std::string& gameDir, std::wstring* out, const char** how) {
+    bool ascii = true;
+    for (unsigned char c : a) ascii = ascii && c < 0x80;
+    if (ascii) {
+        out->assign(a.begin(), a.end());
+        *how = "ASCII";
+        return true;
+    }
+    static const struct { UINT cp; const char* name; } kCp[] = {{CP_ACP, "ANSI code page"}, {CP_UTF8, "UTF-8"}};
+    for (const auto& c : kCp) {
+        auto conv = [&](const std::string& in, std::wstring* w) {
+            const int n = MultiByteToWideChar(c.cp, MB_ERR_INVALID_CHARS, in.data(), (int)in.size(), nullptr, 0);
+            if (n <= 0) return false;
+            w->resize((size_t)n);
+            MultiByteToWideChar(c.cp, MB_ERR_INVALID_CHARS, in.data(), (int)in.size(), &(*w)[0], n);
+            BOOL lost = FALSE;
+            const int m = WideCharToMultiByte(c.cp, 0, w->data(), n, nullptr, 0, nullptr, nullptr);
+            std::string back((size_t)std::max(0, m), '\0');
+            if (m > 0)
+                WideCharToMultiByte(c.cp, 0, w->data(), n, &back[0], m, nullptr, c.cp == CP_UTF8 ? nullptr : &lost);
+            return !lost && back == in;
+        };
+        std::wstring w, dir;
+        if (!conv(a, &w)) continue;
+        if (gameDir.empty() || !conv(gameDir, &dir)) continue;  // bez "-game" neni cim vyklad overit
+        if (GetFileAttributesW((dir + L"\\gameinfo.txt").c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        *out = w;
+        *how = c.name;
+        return true;
+    }
+    return false;
+}
+
+static void EngineRestartCheck(HWND newWnd, const D3DPRESENT_PARAMETERS* pp) {
+    if (!g_main || !g_mainWnd || g_restartHandled || !newWnd) return;
+    // Okno hry prvniho zarizeni jeste zije (ma nasi znacku): jine zarizeni (UI) nebo nove zarizeni za behu hry - nic.
+    // Restart enginu = okno je znicene (stejna hodnota HWND u noveho okna znacku nema).
+    if (IsWindow(g_mainWnd) && GetPropW(g_mainWnd, kMainWndProp)) return;
+    const UINT w = pp ? pp->BackBufferWidth : 0, h = pp ? pp->BackBufferHeight : 0;
+    if ((w || h) && w * h < 320u * 240u) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(newWnd, &pid);
+    if (pid != GetCurrentProcessId() || GetAncestor(newWnd, GA_ROOT) != newWnd) return;
+    g_restartHandled = true;
+    char cl[8192];
+    const bool have = EngineCmdLineRaw(cl, sizeof cl);
+    Log("engine restarted inside the running process (game switch in the Add-ons menu or _restart): new game window "
+        "%p, previous %p; engine command line: %s", (void*)newWnd, (void*)g_mainWnd, have ? cl : "(not available)");
+    static const char kStay[] = "the mod does not follow an engine restart inside the same process - DLSS / FSR and "
+                                "Frame Generation stay off until the game is closed and started again";
+    // Novy proces jen kdyz to ma smysl a nehrozi smycka: volba zapnuta, mod v tomto procesu opravdu bezel, prvni
+    // zarizeni kreslilo, a tento proces sam nevznikl restartem pred chvili.
+    const char* why = nullptr;
+    char whyBuf[160];
+    if (GetPrivateProfileIntW(L"bridge", L"RelaunchOnGameSwitch", 1, IniPath().c_str()) == 0)
+        why = "[bridge] RelaunchOnGameSwitch=0";
+    else if (!have)
+        why = "engine command line not available";
+    else if (!g_modEverActive)
+        why = "DLSS / FSR and Frame Generation were not running in this session";
+    else if (g_frame < 120 || g_mainArea < 320u * 240u)
+        why = "the previous device hardly rendered anything";
+    else {
+        wchar_t tick[32] = {};
+        if (GetEnvironmentVariableW(L"BMS_DLSS_RELAUNCHED", tick, 32)) {
+            const ULONGLONG t0 = _wcstoui64(tick, nullptr, 10), now = GetTickCount64();
+            if (t0 && now >= t0 && now - t0 < 30000) {
+                snprintf(whyBuf, sizeof whyBuf, "this process was itself started by a game switch %.1f s ago (loop guard)",
+                         (double)(now - t0) / 1000.0);
+                why = whyBuf;
+            }
+        }
+    }
+    if (why) {
+        Log("WARNING: %s (%s)", kStay, why);
+        return;
+    }
+    // Parametry noveho procesu = parametry enginu bez tokenu s programem a bez "+map" / "+load" (hra by je provedla
+    // znovu a prepnuti by skoncilo v mape misto v menu nove hry).
+    std::vector<std::string> tok = CmdTokens(cl);
+    const std::vector<std::string> own = CmdTokens(GetCommandLineA());
+    if (!tok.empty()) {
+        const std::string f = CmdUnquoteLower(tok[0]);
+        const bool same = !own.empty() && f == CmdUnquoteLower(own[0]);
+        const bool exe = f.size() > 4 && f.compare(f.size() - 4, 4, ".exe") == 0;
+        if (same || exe) {
+            Log("game switch: program token removed from the engine command line: %s (%s)", tok[0].c_str(),
+                same ? "same as the process command line" : "ends with .exe");
+            tok.erase(tok.begin());
+        }
+    }
+    std::string args, gameDir;
+    for (size_t i = 0; i < tok.size(); ++i) {
+        const std::string lo = CmdUnquoteLower(tok[i]);
+        if (lo == "+map" || lo == "+load") {
+            const bool val = i + 1 < tok.size() && tok[i + 1][0] != '+' && tok[i + 1][0] != '-';
+            Log("game switch: startup command not repeated: %s%s%s", tok[i].c_str(), val ? " " : "",
+                val ? tok[i + 1].c_str() : "");
+            if (val) ++i;
+            continue;
+        }
+        if (lo == "-game" && i + 1 < tok.size()) {
+            gameDir = tok[i + 1];
+            gameDir.erase(std::remove(gameDir.begin(), gameDir.end(), '"'), gameDir.end());
+        }
+        if (!args.empty()) args += ' ';
+        args += tok[i];
+    }
+    std::wstring wargs;
+    const char* how = "";
+    if (!CmdToWide(args, gameDir, &wargs, &how)) {
+        Log("WARNING: %s (the engine command line has characters outside ASCII and its encoding could not be "
+            "verified)", kStay);
+        return;
+    }
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const std::wstring game = L"\"" + std::wstring(exe) + L"\" " + wargs;
+    const std::wstring helper = std::wstring(g_dir) + L"\\bms_dlss_helper.exe";
+    const DWORD me = GetCurrentProcessId();
+    // Helper potvrdi prevzeti udalosti; bez potvrzeni se hra neukonci. Udalost "cancel" opozdeny helper zastavi.
+    const std::wstring evName = L"Local\\bms_dlss_relaunch_" + std::to_wstring(me);
+    HANDLE evAck = CreateEventW(nullptr, TRUE, FALSE, evName.c_str());
+    HANDLE evCancel = CreateEventW(nullptr, TRUE, FALSE, (evName + L"_cancel").c_str());
+    std::wstring cmd = L"\"" + helper + L"\" relaunch " + std::to_wstring(me) + L" " +
+                       std::to_wstring(Interop_HelperPid()) + L" " + std::to_wstring(Present_HelperPid()) + L" " + game;
+    STARTUPINFOW si = {sizeof si};
+    PROCESS_INFORMATION pi = {};
+    if (!evAck || !evCancel || !exe[0] ||
+        !CreateProcessW(helper.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        Log("WARNING: %s (could not start %ls, error %lu)", kStay, helper.c_str(), GetLastError());
+        if (evAck) CloseHandle(evAck);
+        if (evCancel) CloseHandle(evCancel);
+        return;
+    }
+    CloseHandle(pi.hThread);
+    HANDLE wait[2] = {evAck, pi.hProcess};
+    const DWORD wr = WaitForMultipleObjects(2, wait, FALSE, 5000);
+    if (wr != WAIT_OBJECT_0) {
+        SetEvent(evCancel);  // (handle zustava otevreny: opozdeny helper udalost najde nastavenou)
+        if (wr == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 5);
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(evAck);
+        Log("WARNING: %s (bms_dlss_helper.exe did not take over the restart: %s, exit code %lu - is it the version "
+            "that belongs to this d3d9.dll?)", kStay, wr == WAIT_TIMEOUT ? "no answer in 5 s" : "it ended", code);
+        return;
+    }
+    CloseHandle(pi.hProcess);
+    Log("game switch: starting the game again as a new process so that the mod keeps working (command line read as "
+        "%s): %ls", how, game.c_str());
+    AllowSetForegroundWindow(ASFW_ANY);  // nove okno hry smi do popredi
+    Present_Shutdown(true);  // rezim monitoru modu zpet
+    MenuShutdown(true);      // neulozene volby menu do ini
+    Log("konec (restart hry v novem procesu), snimku: %llu", (unsigned long long)g_frame);
+    {
+        std::unique_lock<std::mutex> lk(g_logMx, std::defer_lock);
+        for (int i = 0; i < 50 && !lk.try_lock(); ++i) Sleep(2);
+        if (g_log) fflush(g_log);
+    }
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
 static HRESULT STDMETHODCALLTYPE H_CreateDevice(IDirect3D9* self, UINT a, D3DDEVTYPE t, HWND w, DWORD f,
                                                 D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
     HRESULT hr;
     const HWND gameWnd = pp && pp->hDeviceWindow ? pp->hDeviceWindow : w;  // (spike S2 nize okna meni)
+    if (!t_s2Nest) EngineRestartCheck(gameWnd, pp);
     D3DPRESENT_PARAMETERS* const gamePP = pp;
     D3DPRESENT_PARAMETERS msx;
     const bool msaaStripped = !t_s2Nest && MsaaStripPP(pp, msx, "CreateDevice (backbuffer)");
@@ -5105,6 +5361,7 @@ static HRESULT STDMETHODCALLTYPE H_CreateDeviceEx(IDirect3D9Ex* self, UINT a, D3
                                                   IDirect3DDevice9Ex** out) {
     HRESULT hr;
     const HWND gameWnd = pp && pp->hDeviceWindow ? pp->hDeviceWindow : w;
+    if (!t_s2Nest) EngineRestartCheck(gameWnd, pp);
     D3DPRESENT_PARAMETERS* const gamePP = pp;
     D3DPRESENT_PARAMETERS msx;
     const bool msaaStripped = !t_s2Nest && MsaaStripPP(pp, msx, "CreateDeviceEx (backbuffer)");

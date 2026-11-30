@@ -5000,6 +5000,9 @@ void Present_HudlessFrame(bool valid, unsigned snaps) {
 void Present_OnDeviceRelease(IDirect3DDevice9* dev) {
     if (cfg.on) MsOnRelease(dev);
 }
+unsigned long Present_HelperPid() {
+    return g_proc && WaitForSingleObject(g_proc, 0) == WAIT_TIMEOUT ? GetProcessId(g_proc) : 0;
+}
 void Present_Shutdown(bool procExit) {
     if (cfg.on) MsShutdown(procExit);
 }

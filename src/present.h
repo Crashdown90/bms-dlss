@@ -22,6 +22,7 @@ void Present_AfterReset(IDirect3DDevice9* dev, HRESULT hr);
 // CrashRestore = filtr neosetrenych vyjimek (bez logu; true = rezim vracen, *res = vysledek ChangeDisplaySettingsEx).
 void Present_OnDeviceRelease(IDirect3DDevice9* dev);
 void Present_Shutdown(bool procExit);
+unsigned long Present_HelperPid();  // PID beziciho helperu prezentace (0 = nebezi nebo zadny vlastni)
 bool Present_CrashRestore(long* res);
 // proxy.cpp: hacek Release zarizeni (vtable[2]) - jen kdyz mod rezim monitoru prepina
 void Proxy_HookDeviceRelease(IDirect3DDevice9* dev);

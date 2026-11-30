@@ -1195,6 +1195,10 @@ float Interop_ActiveOutScale() {
     return s >= 1.0f && s <= 3.0001f ? s : 1.0f;
 }
 
+unsigned long Interop_HelperPid() {
+    return g_helperProc && WaitForSingleObject(g_helperProc, 0) == WAIT_TIMEOUT ? GetProcessId(g_helperProc) : 0;
+}
+
 bool Interop_FrameBridged(uint64_t frame) { return g_haveOkFrame && !g_failed && g_lastOkFrame == frame; }
 
 void Interop_SetDownsampleFilter(uint32_t filter) { g_downFilter = filter < BMSD_DOWN_COUNT ? filter : 0; }

@@ -58,13 +58,17 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [*]If the game image stays on the screen after Alt+Tab, set [i][present] DxvkFse=0[/i] in bms_dlss.ini and please report it with the logs.
 [*]Tested on one PC only (RTX 5080, 1440p, 165 Hz VRR). Not verified: AMD, Intel and other NVIDIA cards, monitors without VRR, 4K with the adaptive modes, adaptive modes when the game alone runs just below the target (about 75–85 % of it), the monitor mode switch with other resolutions or more monitors, Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen), a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap). Slow PCs were only emulated.
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed. The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may still warn; SHA256 checksums are included.
-[*]DXVK HDR-mod: the upscaler and frame generation work in 8-bit SDR, so with Windows HDR on, values above SDR white are clipped in the upscaled scene and in generated frames (full HDR output is not done yet). With the back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
-[*]SHA256 of bms-dlss-1.2.1.zip: 51469f8d21b42bd7b9596e00bd16890fb370f28f5eac00e92d553def67e5c1cd
-[*]VirusTotal scan of bms-dlss-1.2.1.zip: [b]0 / 66[/b] – [url=https://www.virustotal.com/gui/file/51469f8d21b42bd7b9596e00bd16890fb370f28f5eac00e92d553def67e5c1cd]report[/url]
+[*][b]HDR output is not supported yet.[/b] DXVK HDR-mod: the upscaler and frame generation work in 8-bit SDR, so with Windows HDR on, values above SDR white are clipped in the upscaled scene and in generated frames. NVIDIA DLSS frame generation cannot produce frames in HDR-mod's scRGB format at all; HDR output for upscaling and FSR frame generation is being worked on. With the back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
+[*]SHA256 of bms-dlss-1.2.2.zip: 71f05a0dc5bccda3879500bbee3132ea518046ea412ddf90c986ae9efb67abd7
 [*]Do not use in multiplayer.
 [/list]
 
 [size=4][b]Changelog[/b][/size]
+[b]1.2.2[/b]
+[list]
+[*]Black Mesa: Blue Shift started from the Add-ons menu: the engine restarts inside the running game with a new window, and the mod stayed off there and after switching back. The mod now starts the game again as a new process with the same options, so DLSS / FSR and frame generation work in both games ([i][bridge] RelaunchOnGameSwitch[/i], default 1).
+[*]Endgame chapter: the background no longer turns black while G-Man speaks.
+[/list]
 [b]1.2.1[/b]
 [list]
 [*]Switching the DLSS preset (or output size / upscaler) while playing no longer freezes the game: the new DLSS feature is created in the background; while the NVIDIA library is busy the image is briefly stretched instead of upscaled.
@@ -110,6 +114,8 @@ Unofficial mod, not affiliated with or endorsed by Crowbar Collective, NVIDIA or
 Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD FSR[/b] a přidá [b]generování snímků[/b] (DLSS-G až 6× na RTX 50, FSR 2× a 3×–6× na všech kartách s Vulkanem, adaptivní režimy a násobek Auto do 4×). Instalace: rozbal celý zip do složky hry, spusť [b]bms-dlss\install.bat[/b] a hru spouštěj volbou Steamu [b]„DXVK“[/b] („Hrát DXVK“). Ve hře [b]Alt+N[/b] = menu (česky). Klávesa [b]F4[/b] = experimentální úsporný režim (instalace přidá řádek do autoexec.cfg, odinstalace vrátí původní přiřazení F4). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel. Když mod nic nedělá, spouštěj hru volbou „DXVK“; logy [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] jsou v bin\thirdparty\dxvk-windows-x86. Zdrojový kód: [url=https://github.com/Crashdown90/bms-dlss]GitHub[/url]. Podrobnosti v README.md v balíku.
 
 Funguje i s [b]Black Mesa: Blue Shift[/b] z Workshopu (stačí mod nainstalovat do Black Mesa; klávesa F4 tam není nastavená). Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce. V nižším rozlišení než monitor spouštěj hru se zapnutou Frame Generation (při přepnutí režimu monitoru může být obrazovka až asi sekundu černá). Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+
+[b]Změny 1.2.2:[/b] Blue Shift spuštěný z nabídky Add-ons: mod hru spustí znovu jako nový proces, takže DLSS / FSR a Frame Generation fungují v Blue Shift i po návratu do Black Mesa; v kapitole Endgame už pozadí při řeči G-Mana nezčerná.
 
 [b]Změny 1.2.1:[/b] přepnutí presetu DLSS za hry už hru nezasekne (nová DLSS feature se tvoří na pozadí), přijme se jakékoli DXVK 3.x (testováno 3.2), upscaling a Frame Generation fungují s upgrady render targetů / backbufferu z DXVK HDR-modu (výstup zatím SDR).
 

@@ -99,6 +99,8 @@ uint32_t Interop_FgGpuDone();
 int Interop_FsrBroken();
 // Vysledek mostu se v danem snimku hry zapsal zpet do sceny (cela cesta tam a zpet probehla).
 bool Interop_FrameBridged(uint64_t frame);
+// PID beziciho hlavniho helperu (0 = nebezi); pro restart hry v novem procesu (proxy.cpp EngineRestartCheck)
+unsigned long Interop_HelperPid();
 // Most v poslednich ~2 s vynechal konec sceny, protoze barva sceny ma MSAA (hra s MSAA, mod ho neodebral)
 bool Interop_MsaaBlocked();
 // Frame Generation (od verze 12, src/present.cpp): prezentace v hlavnim helperu.
