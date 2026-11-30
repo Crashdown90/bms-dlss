@@ -59,7 +59,7 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed. The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may still warn; SHA256 checksums are included.
 [*][b]HDR output is not supported yet.[/b] DXVK HDR-mod: the upscaler and frame generation work in 8-bit SDR, so with Windows HDR on, values above SDR white are clipped in the upscaled scene and in generated frames. NVIDIA DLSS frame generation cannot produce frames in HDR-mod's scRGB format at all; HDR output for upscaling and FSR frame generation is being worked on. With the back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
 [*]SHA256 of bms-dlss-1.2.4.zip: f3a1a33022f96b5e22ba77f17f3b2e4ddc68d5301aeb1ad8db681366e9cae57c
-[*]VirusTotal scan of bms-dlss-1.2.4.zip: VTPLACEHOLDER
+[*]VirusTotal scan of bms-dlss-1.2.4.zip: 0 / 67 [url=https://www.virustotal.com/gui/file/f3a1a33022f96b5e22ba77f17f3b2e4ddc68d5301aeb1ad8db681366e9cae57c]report[/url]
 [*]ReShade for Direct3D 9 is supported (install.bat connects it in front of the mod), but with it the image in motion is currently worse (crosshair ghosting, smeared FSR). ReShade for Vulkan without frame generation is not affected.
 [*]Do not use in multiplayer.
 [/list]
