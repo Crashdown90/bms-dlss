@@ -101,9 +101,9 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   name).
 
 ## ReShade
-> **Known problem:** with ReShade for Direct3D 9 connected in front of the mod, the image in motion is worse than
-> without it (the crosshair leaves ghost copies, mostly over bright objects, and FSR looks smeared). Until this is
-> fixed, play without ReShade if you notice it. ReShade for Vulkan without frame generation is not affected.
+> **Fixed in 1.2.5:** with ReShade for Direct3D 9 connected in front of the mod, the image in motion was
+> worse in 1.2.3 and 1.2.4 (crosshair ghosting, smeared FSR), because DLSS / FSR got no depth. Now it is the same as
+> without ReShade.
 
 - **Recommended:** ReShade **6.7.1 or newer** for **Direct3D 9**. In ReShade setup pick `bms.exe` and
   "Microsoft DirectX 9", then run bms-dlss `install.bat` (again). The order does not matter – `install.bat` finds
@@ -150,6 +150,11 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   frame generation preset may not apply to the mod.
 - FSR frame generation 3×–6× blends very fast effects (e.g. the tau cannon beam can appear doubled in generated
   frames).
+- **Overlays do not work with frame generation.** With frame generation on, the mod shows the frames itself
+  (`bms_dlss_helper.exe`), not the game, so overlays that draw into the game's image are not visible: Steam overlay,
+  RivaTuner / MSI Afterburner (RTSS) on-screen display, DXVK HUD, OBS "game capture" (use window or display capture).
+  For an FPS readout use the mod's own counter (menu, or `[menu] FpsCounter=1`). With frame generation off overlays
+  work as usual.
 - The steadier frame pacing needs an NVIDIA GPU and administrator rights (`[fg] GamePresentPriority`). Without them
   frames are shown much as in earlier versions (measured only with a target above the refresh rate).
 - At a game resolution other than the desktop, frame generation works only if it is on at game start (turned on while
@@ -173,11 +178,24 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   is being worked on. With the
   back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental
   `[debug] HdrSdrEncode=1` brings it close to normal without frame generation. HDR output was not tested.
-- With ReShade for Direct3D 9 connected in front of the mod, the image in motion is worse (see "ReShade").
 - Thin shiny edges (e.g. on the weapon) can shimmer slightly with DLSS / FSR; without them they show aliasing instead.
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.2.5**
+- ReShade for Direct3D 9: the image in motion is no longer worse (crosshair ghosting, smeared FSR). ReShade replaces
+  the game's depth buffer with its own readable one and the mod did not pass that depth to DLSS / FSR.
+- Small glows that the game measures only every few frames are now also smoothed, so they no longer flicker with
+  DLSS / FSR (`[upscale] OcclusionSmooth=2`, new default; `1` = as in 1.2.4). A small glow can take up to about 2 s
+  to fade out when it gets hidden.
+- After a longer time in the game some light glows could lose this smoothing (two lights shared one place in an
+  internal table).
+- In-game monitors with a live security-camera feed keep the original grain with DLSS / FSR and no longer leave
+  traces of the previous image when the feed changes (`[upscale] LiveScreens=1`, default; `0` = as in 1.2.4). This
+  also fixes the blurred graphs on the relay screens in Blue Shift (Focal Point) with DLSS preset M.
+- Underwater at the dam (Surface Tension) a strip on the horizon no longer flickers with DLSS / FSR. The game cuts
+  the image at the water surface and that cut now follows the sub-pixel shift the upscaler needs
+  (`[upscale] ClipPlaneJitter=1`, default; `0` = as in 1.2.4).
 **1.2.4**
 - The experimental F4 power saving modes (lower render resolution, Quality / Balanced) were removed: the image was
   much blurrier than DLAA and lights, shadows and effects did not match everywhere. F4 no longer does anything; use
@@ -352,9 +370,9 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   logy. Logy obsahují verzi Windows, GPU, ovladač a cestu ke složce hry (může v ní být jméno uživatele Windows).
 
 ## ReShade
-> **Známý problém:** s ReShade pro Direct3D 9 zapojeným před modem je obraz v pohybu horší než bez něj (zaměřovací
-> kříž nechává duchy, hlavně na světlých objektech, a FSR je rozmazané). Než se to opraví, hraj bez ReShade, pokud
-> to vidíš. ReShade pro Vulkan bez generování snímků se to netýká.
+> **Opraveno v 1.2.5:** s ReShade pro Direct3D 9 zapojeným před modem byl v 1.2.3 a 1.2.4 obraz v pohybu
+> horší (duchy zaměřovacího kříže, rozmazané FSR), protože DLSS / FSR nedostávaly hloubku. Teď je stejný jako bez
+> ReShade.
 
 - **Doporučeno:** ReShade **6.7.1 nebo novější** pro **Direct3D 9**. V instalátoru ReShade vyber `bms.exe`
   a „Microsoft DirectX 9“, pak spusť `install.bat` modu (znovu). Na pořadí nezáleží – `install.bat` ReShade najde
@@ -399,6 +417,10 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   se na mod nemusí uplatnit.
 - FSR Frame Generation 3×–6× velmi rychlé efekty prolíná (paprsek tau kanónu může být v generovaných snímcích
   dvakrát).
+- **Overlaye s Frame Generation nefungují.** Se zapnutou Frame Generation snímky zobrazuje mod
+  (`bms_dlss_helper.exe`), ne hra, takže overlaye kreslené do obrazu hry nejsou vidět: Steam overlay, OSD RivaTuneru /
+  MSI Afterburneru (RTSS), HUD DXVK, OBS „game capture“ (použij záchyt okna nebo monitoru). FPS ukáže vlastní ukazatel
+  modu (menu, nebo `[menu] FpsCounter=1`). S vypnutou Frame Generation overlaye fungují normálně.
 - Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce (`[fg] GamePresentPriority`). Bez nich se snímky
   zobrazují zhruba jako v dřívějších verzích (měřeno jen s cílem nad obnovovací frekvencí).
 - V jiném rozlišení hry než plocha jde Frame Generation jen tehdy, když je zapnutá při startu hry (zapnutá za hry
@@ -420,11 +442,22 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   se připravuje. S upgradem
   backbufferu a vypnutým HDR ve Windows je obraz tmavší, i bez modu; pokusné `[debug] HdrSdrEncode=1` ho bez Frame
   Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
-- S ReShade pro Direct3D 9 zapojeným před modem je obraz v pohybu horší (viz „ReShade“).
 - Tenké lesklé hrany (např. na zbrani) se s DLSS / FSR mohou mírně mihotat; bez nich je tam místo toho aliasing.
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.2.5**
+- ReShade pro Direct3D 9: obraz v pohybu už není horší (duchy kříže, rozmazané FSR). ReShade nahrazuje hloubku hry
+  vlastní, čitelnou pro efekty, a mod tuto hloubku DLSS / FSR nepředával.
+- Vyhlazují se i malé záře, které hra měří jen jednou za několik snímků, takže už s DLSS / FSR neblikají
+  (`[upscale] OcclusionSmooth=2`, nově výchozí; `1` = jako v 1.2.4). Malá záře může po zakrytí dohasínat až asi 2 s.
+- Po delším hraní mohly některé záře o toto vyhlazení přijít (dvě světla sdílela jedno místo ve vnitřní tabulce).
+- Monitory ve hře s živým obrazem bezpečnostní kamery si s DLSS / FSR zachovají původní zrnění a po změně obrazu na
+  nich nezůstávají stopy předchozího (`[upscale] LiveScreens=1`, výchozí; `0` = jako v 1.2.4). Opravuje to i rozmazané
+  grafy na obrazovkách relé v Blue Shift (Focal Point) s DLSS presetem M.
+- Pod vodou u přehrady (Surface Tension) už s DLSS / FSR nebliká pruh na obzoru. Hra ořezává obraz na vodní hladině
+  a tento ořez teď sleduje jemný posun obrazu, který upscaler potřebuje (`[upscale] ClipPlaneJitter=1`, výchozí;
+  `0` = jako v 1.2.4).
 **1.2.4**
 - Experimentální úsporné režimy F4 (nižší rozlišení renderu, Quality / Balanced) byly odstraněny: obraz byl proti
   DLAA výrazně rozmazanější a světla, stíny a efekty nesedí všude. F4 už nic nedělá; použijte DLAA (výchozí) nebo

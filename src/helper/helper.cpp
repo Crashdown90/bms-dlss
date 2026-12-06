@@ -378,6 +378,7 @@ static struct {
     bool reactiveFsr = true;                       // [upscale] ReactiveFsr: maska do FSR (reactive)
     bool reactiveTC = false;                       // [upscale] ReactiveTC: tataz maska i jako transparencyAndComposition
     bool reactiveDlss = false;                     // [upscale] ReactiveDlss: maska do DLSS (Bias Current Color Mask)
+    bool liveScreens = true;                       // [upscale] LiveScreens (vychozi 1): obrazovky z masky proxy bez historie
     int reactiveDump = 0;                          // [upscale] ReactiveDump (ladeni): ulozit tolik trojic vstup / vystup / maska
     int reactiveDumpAfter = 300;                   // ... az po tolika snimcich s maskou od proxy (-1 = po souboru rmdump.go)
     int reactiveDumpEvery = 1;                     // ... kazdy N-ty takovy snimek
@@ -479,6 +480,8 @@ static void LoadConfig() {
     g_cfg.reactiveFsr = wcstol(IniStr(L"upscale", L"ReactiveFsr", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.reactiveTC = wcstol(IniStr(L"upscale", L"ReactiveTC", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.reactiveDlss = wcstol(IniStr(L"upscale", L"ReactiveDlss", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.liveScreens = wcstol(IniStr(L"upscale", L"LiveScreens", L"1").c_str(), nullptr, 0) != 0;
+    if (g_cfg.liveScreens) Log("config [upscale] LiveScreens=1: obrazovky s zivym obrazem kamery dostanou MV mimo obraz");
     g_cfg.reactiveDump = std::max(0, std::min(200, (int)wcstol(IniStr(L"upscale", L"ReactiveDump", L"0").c_str(), nullptr, 0)));
     g_cfg.reactiveDumpAfter = std::max(-1, (int)wcstol(IniStr(L"upscale", L"ReactiveDumpAfter", L"300").c_str(), nullptr, 0));
     g_cfg.reactiveDumpEvery = std::max(1, (int)wcstol(IniStr(L"upscale", L"ReactiveDumpEvery", L"1").c_str(), nullptr, 0));
@@ -4531,8 +4534,10 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     // Obrazy hloubky / masky az pri prvnim pouziti: GPU nejdriv dobehnout (zmena descriptor setu)
     {
         const bool wantDepth = g_depthPending && dlaa && !sub && depthReq != BMSD_DEPTH_RAW;
+        // LiveScreens: mv.comp cte MASK_IN z vazby 11, kterou zapisuje EnsureReactImg
         const bool wantReact = g_reactPending && dlaa && g_sh->maskDraws > 0 &&
-                               (fsrOn ? g_cfg.reactiveFsr : g_cfg.reactiveDlss) && FullInput(BMSD_IMG_MASK_IN);
+                               ((fsrOn ? g_cfg.reactiveFsr : g_cfg.reactiveDlss) || g_cfg.liveScreens) &&
+                               FullInput(BMSD_IMG_MASK_IN);
         if ((wantDepth || wantReact) && DrainGpu("novy obraz hloubky / masky")) {
             if (wantDepth) EnsureDepthImg();
             if (wantReact) EnsureReactImg();
@@ -4780,6 +4785,15 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             g_vmParity ^= 1u;
             g_vmPrevValid = true;
             g_vmPrevInit = false;
+        }
+        // Zive obrazovky: maska proxy v tomto snimku prisla (maskDraws > 0) - mv.comp ji cte z vazby 11
+        if (g_cfg.liveScreens && dlaa && g_reactImgOk && g_sh->maskDraws > 0 && FullInput(BMSD_IMG_MASK_IN)) {
+            pc.vmCheck |= 8u;
+            static bool s_logged;
+            if (!s_logged) {
+                s_logged = true;
+                Log("zive obrazovky: maska od proxy prisla, MV v oznacenych pixelech mimo obraz");
+            }
         }
         if (objOn) {
             // pocitadla slotu: minula prace slotu dobehla (cekani na fence vyse) a je sectena

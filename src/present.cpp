@@ -2121,6 +2121,9 @@ bool ScWindowCoversMonitor() {
 // presenteru i s povrchem znovu (g_gpRecreateReq), nejvys 3x, pak az po dalsi ztrate popredi. Kontrola SC_COMPOSED
 // pak 2 intervaly nehlasi (prechod). Bez ohledu na [debug] SelfCheck. [fg] HealComposed=0 vypne.
 unsigned g_scHealSkip;  // SelfCheck: tolik dalsich intervalu bez kontroly cesty zobrazeni (po obnove swapchainu)
+// SelfCheck: posledni navrat do hry (Alt+Tab, pauza snimku hry; GetTickCount64). Okno statistiky helperu se s intervalem
+// proxy nekryje a po navratu v nem jeste je dohaneni (vystup chvili nad stropem) - kontroly helperu pak ~12 s cekaji.
+ULONGLONG g_scResumeMs;
 void ScHealComposed() {
     static unsigned s_tries;
     static bool s_fore;
@@ -2286,7 +2289,8 @@ void SelfCheck(double el, bool statFresh) {
                      g_stPresents, g_stPosted, g_stDropped, g_stNotReady, sec);
 
         // Statistika helperu (jeji okno ~5 s se s intervalem proxy nekryje: klid uz druhy interval po sobe)
-        const bool hw = statFresh && s_calm >= 2 && g_sh->helperState == BMSD_PST_PRESENTING && g_sh->statRecreate == 0;
+        const bool hw = statFresh && s_calm >= 2 && g_sh->helperState == BMSD_PST_PRESENTING && g_sh->statRecreate == 0 &&
+                        tick - g_scResumeMs > 12000;
         const uint32_t taken = g_sh->statFrames, real = g_sh->statFgReal, gen = g_sh->statFgGen;
         const uint32_t slots = g_sh->scAdSlots, lost = g_sh->scAdSlotsLost, sw = g_sh->scAdSwitches;
         const uint32_t dropped = g_sh->scDropped, gskip = g_sh->scGenSkipped;
@@ -2570,6 +2574,7 @@ static void FgResumeGuard(LONGLONG now) {
             else
                 Log("prezentace: navrat do hry (%s) - ResumeGuard=0 (hra pred Alt+Tabem %.1f FPS)",
                     s_focus ? "pauza snimku hry" : "okno zpet v popredi", s_ref);
+            g_scResumeMs = GetTickCount64();
             s_protQ = cfg.fgResumeGuard > 0 ? now : 0;
             s_okSince = 0;
             s_dtEma = 0.0;

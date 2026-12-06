@@ -39,9 +39,87 @@ static bool g_rmLoggedArm, g_rmLoggedFirst, g_rmLoggedGlass;
 static IDirect3DSurface9* g_rmLastDS;  // depth-stencil sceny minuleho snimku (jen identita; g_sceneDS se nuluje v Present)
 // Statistika intervalu radku "vykon" (RmPerf)
 static struct {
-    unsigned frames, masked, add, alpha, clear, decal, modulate, mrt, fail, glass;
+    unsigned frames, masked, add, alpha, clear, decal, modulate, mrt, fail, glass, screen;
     uint64_t qpc;
 } g_rmSt;
+
+// Zive obrazovky ([upscale] LiveScreens): monitor s obrazem kamery (func_monitor) je nepruhledny draw hlavniho pohledu,
+// ktery cte texturu = barevny cil jineho pohledu (point_camera kresli do _rt_Camera). Obsah textury se meni sam a draw
+// k nemu pridava animovany sum, plocha monitoru ale ma MV = 0: DLSS / FSR obraz na ni prumeruji (sum zmizi, pohyb
+// v obraze se rozmaze). Takovy draw se proto zopakuje do masky s vlastnim PS jako RGBA = 1 (jinde v masce plna
+// jednicka ve vsech ctyrech kanalech nevznika) a helper tem pixelum zneplatni historii (mv.comp).
+// Poznani: textura stage 0 je kontejner cile, do ktereho se v posledni sekunde kreslilo perspektivne (ScrNoteView
+// z PreDraw; hra obraz kamery obnovuje jen ~60x za sekundu, ne kazdy snimek), a pixel shader ma sampler
+// BaseTextureSampler v s0 (ScrNotePs; voda a lom ctou sve cile pres samplery jinych jmen).
+static struct { void* tex; void* surf; uint64_t frame; ULONGLONG ms; } g_scrView[8];
+static void* g_scrLastSurf;
+static uint64_t g_scrLastFrame;
+static std::mutex g_scrPsMx;
+static std::unordered_set<void*> g_scrPs;  // PS se samplerem BaseTextureSampler v s0
+static IDirect3DPixelShader9* g_scrWhitePs;
+static bool g_scrLogged;
+
+static void ScrNotePs(void* ps, const DWORD* code) {
+    if (!ps || !code || (code[0] >> 16) != 0xFFFF) return;
+    const std::string t = ParseShader(code).text + " ";
+    const bool hit = t.find(" BaseTextureSampler=s0 ") != std::string::npos;
+    std::lock_guard<std::mutex> lk(g_scrPsMx);
+    if (hit) g_scrPs.insert(ps);
+    else g_scrPs.erase(ps);
+}
+
+// PreDraw: perspektivni draw do barevneho cile, ktery neni hlavni pohled
+static inline void ScrNoteView() {
+    if (g_rt0 == g_scrLastSurf && g_scrLastFrame == g_frame) return;  // rychla cesta: stejny cil jako minuly draw
+    g_scrLastSurf = g_rt0;
+    g_scrLastFrame = g_frame;
+    if (!g_rt0) return;
+    int slot = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (g_scrView[i].surf == g_rt0) {
+            g_scrView[i].frame = g_frame;
+            g_scrView[i].ms = GetTickCount64();
+            return;
+        }
+        if (g_scrView[i].frame < g_scrView[slot].frame) slot = i;
+    }
+    IDirect3DTexture9* tex = nullptr;
+    if (FAILED(g_rt0->GetContainer(__uuidof(IDirect3DTexture9), (void**)&tex)) || !tex) return;
+    tex->Release();  // jen identita
+    g_scrView[slot] = {tex, g_rt0, g_frame, GetTickCount64()};
+}
+
+static inline bool ScrIsLiveDraw(IDirect3DDevice9* d) {
+    void* t0 = g_tex4[0];
+    if (!t0) return false;
+    int v = -1;
+    for (int i = 0; i < 8 && v < 0; ++i)
+        if (g_scrView[i].tex == t0) v = i;
+    if (v < 0 || GetTickCount64() - g_scrView[v].ms > 1000) return false;
+    IDirect3DPixelShader9* ps = nullptr;
+    if (FAILED(d->GetPixelShader(&ps)) || !ps) return false;
+    ps->Release();
+    std::lock_guard<std::mutex> lk(g_scrPsMx);
+    return g_scrPs.count(ps) != 0;
+}
+
+// ps_2_0: def c0, 1, 1, 1, 1; mov oC0, c0
+static IDirect3DPixelShader9* ScrWhitePs(IDirect3DDevice9* d) {
+    if (g_scrWhitePs) return g_scrWhitePs;
+    static const DWORD code[] = {0xFFFF0200, 0x05000051, 0xA00F0000, 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000,
+                                 0x02000001, 0x800F0800, 0xA0E40000, 0x0000FFFF};
+    if (FAILED(o_CreatePS ? o_CreatePS(d, code, &g_scrWhitePs) : d->CreatePixelShader(code, &g_scrWhitePs)))
+        g_scrWhitePs = nullptr;
+    return g_scrWhitePs;
+}
+
+static inline void ScrSetPs(IDirect3DDevice9* d, IDirect3DPixelShader9* ps) {
+    if (o_SetPS) o_SetPS(d, ps);
+    else d->SetPixelShader(ps);
+}
+
+// Maska se kresli a posila: maska reaktivity nebo zive obrazovky
+static inline bool RmWanted() { return g_rmOn || g_cfg.liveScreens; }
 
 static void RmReleaseTargets() {
     if (g_rmRT) g_rmRT->Release();
@@ -75,7 +153,7 @@ static bool RmEnsure(IDirect3DDevice9* d, UINT w, UINT h) {
 // Clear hloubky sceny pred koncem sceny (H_Clear): maska znovu od nuly (3D skybox, svet)
 static inline void RmOnZClear(IDirect3DDevice9* d) {
     IDirect3DSurface9* sds = g_sceneDS ? g_sceneDS : g_rmLastDS;
-    if (!g_rmOn || d != g_main || g_sceneEndDone || !sds || g_ds != sds) return;
+    if (!RmWanted() || d != g_main || g_sceneEndDone || !sds || g_ds != sds) return;
     if (Interop_GetMode() != BMSD_MODE_DLAA) return;
     {  // hloubka sceny s MSAA ([msaa] StripMsaa=0): cil masky je bez MSAA a s ni nejde pouzit (most MSAA stejne nebere)
         D3DSURFACE_DESC dd = {};
@@ -97,7 +175,7 @@ static inline void RmOnZClear(IDirect3DDevice9* d) {
     }
 }
 
-enum { RM_NONE = 0, RM_ADD = 1, RM_ALPHA = 2, RM_CLEAR = 3 };
+enum { RM_NONE = 0, RM_ADD = 1, RM_ALPHA = 2, RM_CLEAR = 3, RM_SCREEN = 4 };
 
 static inline DWORD RmGetRS(IDirect3DDevice9* d, D3DRENDERSTATETYPE st) {
     DWORD v = 0;
@@ -112,7 +190,15 @@ static inline int RmClassify(IDirect3DDevice9* d) {
         return RM_NONE;
     // Otevreny okluzni dotaz hry: replay do masky by mu pricetl vzorky podruhe
     if (g_nOcclOpen > 0) return RM_NONE;
-    if (!g_rsAlphaBlend) return g_rmDirty ? RM_CLEAR : RM_NONE;
+    if (!g_rsAlphaBlend) {
+        if (g_cfg.liveScreens && ScrIsLiveDraw(d)) return RM_SCREEN;
+        // Jen zive obrazovky (bez masky reaktivity): nulovat jen zbrani v ruce (viewport Z 0..0.1). Nulovani kazdym
+        // nepruhlednym draw po obrazovce stalo ~15-20 % FPS (119 prepnuti cile na snimek); svet pred monitorem
+        // kresleny az po nem je vzacny a ztrati jen historii v prekryvu.
+        if (!g_rmOn && g_vpMaxZ >= 1.0f) return RM_NONE;
+        return g_rmDirty ? RM_CLEAR : RM_NONE;
+    }
+    if (!g_rmOn) return RM_NONE;  // jen zive obrazovky: pruhledne a aditivni draw se do masky nekresli
     // Jen bezne michani (ADD); MIN / MAX / (REV)SUBTRACT nejsou pruhlednost ani aditivni svetlo
     if (RmGetRS(d, D3DRS_BLENDOP) != D3DBLENDOP_ADD) {
         ++g_rmSt.modulate;
@@ -151,6 +237,8 @@ struct RmSaved {
     D3DVIEWPORT9 vp;
     RECT sc;
     DWORD cw, zw, ab, sb, db, bop, sep, sba, dba, bopa, sp, sf, szf, ccwp, ccwf, ccwzf;
+    DWORD fog, at;                // RM_SCREEN
+    IDirect3DPixelShader9* ps;    // RM_SCREEN: pixel shader hry (drzena reference do RmEnd)
 };
 
 static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
@@ -161,6 +249,8 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
         return false;
     }
     if (!RmEnsure(d, g_sceneW, g_sceneH)) return false;
+    s.ps = nullptr;
+    if (kind == RM_SCREEN && !ScrWhitePs(d)) return false;
     if (FAILED(d->GetViewport(&s.vp))) return false;
     d->GetScissorRect(&s.sc);
     s.cw = RmGetRS(d, D3DRS_COLORWRITEENABLE);
@@ -208,6 +298,15 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
         o_SetRenderState(d, D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
         o_SetRenderState(d, D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
         o_SetRenderState(d, D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+    } else if (kind == RM_SCREEN) {
+        // nepruhledny draw hry s vlastnim PS: RGBA = 1 (mlha a alfa test by vysledek zmenily)
+        s.fog = RmGetRS(d, D3DRS_FOGENABLE);
+        s.at = RmGetRS(d, D3DRS_ALPHATESTENABLE);
+        d->GetPixelShader(&s.ps);
+        o_SetRenderState(d, D3DRS_COLORWRITEENABLE, 0xF);
+        o_SetRenderState(d, D3DRS_FOGENABLE, FALSE);
+        o_SetRenderState(d, D3DRS_ALPHATESTENABLE, FALSE);
+        ScrSetPs(d, g_scrWhitePs);
     } else {  // RM_CLEAR
         o_SetRenderState(d, D3DRS_COLORWRITEENABLE, 0xF);
         o_SetRenderState(d, D3DRS_ALPHABLENDENABLE, TRUE);
@@ -236,6 +335,11 @@ static void RmEnd(IDirect3DDevice9* d, int kind, const RmSaved& s) {
         o_SetRenderState(d, D3DRS_SRCBLENDALPHA, s.sba);
         o_SetRenderState(d, D3DRS_DESTBLENDALPHA, s.dba);
         o_SetRenderState(d, D3DRS_BLENDOPALPHA, s.bopa);
+    } else if (kind == RM_SCREEN) {
+        o_SetRenderState(d, D3DRS_FOGENABLE, s.fog);
+        o_SetRenderState(d, D3DRS_ALPHATESTENABLE, s.at);
+        ScrSetPs(d, s.ps);
+        if (s.ps) s.ps->Release();
     } else if (kind == RM_CLEAR) {
         o_SetRenderState(d, D3DRS_ALPHABLENDENABLE, s.ab);
         o_SetRenderState(d, D3DRS_SRCBLEND, s.sb);
@@ -262,8 +366,14 @@ static inline void RmReplay(IDirect3DDevice9* d, F draw) {
         } else {
             g_rmDirty = true;
             ++g_rmDraws;
-            ++(kind == RM_ADD ? g_rmSt.add : g_rmSt.alpha);
-            if (!g_rmLoggedFirst) {
+            ++(kind == RM_ADD ? g_rmSt.add : kind == RM_SCREEN ? g_rmSt.screen : g_rmSt.alpha);
+            if (kind == RM_SCREEN && !g_scrLogged) {
+                g_scrLogged = true;
+                Log("zive obrazovky: prvni draw obrazovky do masky (textura %p = cil jineho pohledu, viewport %u,%u "
+                    "%ux%u)", (void*)g_tex4[0], (unsigned)s.vp.X, (unsigned)s.vp.Y, (unsigned)s.vp.Width,
+                    (unsigned)s.vp.Height);
+            }
+            if (kind != RM_SCREEN && !g_rmLoggedFirst) {
                 g_rmLoggedFirst = true;
                 Log("maska reaktivity: prvni %s draw do masky (cil %p %ux%u, viewport %u,%u %ux%u)",
                     kind == RM_ADD ? "aditivni" : "pruhledny", (void*)g_rmRT, g_rmW, g_rmH, (unsigned)s.vp.X,
@@ -278,14 +388,14 @@ static inline void RmReplay(IDirect3DDevice9* d, F draw) {
 // Most (SceneBridge): cil masky pro tento snimek, nullptr = bez masky
 static IDirect3DSurface9* RmForBridge(uint32_t* draws) {
     *draws = 0;
-    if (!g_rmOn || !g_rmRT || !g_rmCleared || !g_rmDraws || g_rmW != g_sceneW || g_rmH != g_sceneH) return nullptr;
+    if (!RmWanted() || !g_rmRT || !g_rmCleared || !g_rmDraws || g_rmW != g_sceneW || g_rmH != g_sceneH) return nullptr;
     *draws = g_rmDraws;
     ++g_rmSt.masked;
     return g_rmRT;
 }
 
 static void RmFrameEnd() {
-    if (g_rmOn) ++g_rmSt.frames;
+    if (RmWanted()) ++g_rmSt.frames;
     if (g_sceneDS) g_rmLastDS = g_sceneDS;
     g_rmArmed = g_rmCleared = g_rmDirty = false;
     g_rmDraws = 0;
@@ -296,20 +406,25 @@ static void RmBeforeReset() {
     RmReleaseTargets();
     g_rmLastDS = nullptr;
     g_rmBroken = false;
+    if (g_scrWhitePs) g_scrWhitePs->Release();
+    g_scrWhitePs = nullptr;
+    memset(g_scrView, 0, sizeof g_scrView);
+    g_scrLastSurf = nullptr;
 }
 
 // Cast radku "vykon" (interop.cpp): prazdne pri vypnute masce; volani pocitadla vynuluje
 void ProxyReactivePerf(char* buf, size_t n) {
     if (!n) return;
     buf[0] = 0;
-    if (g_rmOn && g_rmSt.frames) {
+    if (RmWanted() && g_rmSt.frames) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
         const double fr = (double)g_rmSt.frames;
         snprintf(buf, n,
-                 " | maska: %.0f %% snimku, na snimek adit %.1f pruhl %.1f nulovani %.1f (vynech. decal %.1f sklo %.1f "
-                 "blend %.1f MRT %u chyb %u), CPU %.3f ms",
-                 100.0 * g_rmSt.masked / fr, g_rmSt.add / fr, g_rmSt.alpha / fr, g_rmSt.clear / fr, g_rmSt.decal / fr,
+                 " | maska: %.0f %% snimku, na snimek adit %.1f pruhl %.1f obrazovky %.2f nulovani %.1f (vynech. decal "
+                 "%.1f sklo %.1f blend %.1f MRT %u chyb %u), CPU %.3f ms",
+                 100.0 * g_rmSt.masked / fr, g_rmSt.add / fr, g_rmSt.alpha / fr, g_rmSt.screen / fr, g_rmSt.clear / fr,
+                 g_rmSt.decal / fr,
                  g_rmSt.glass / fr, g_rmSt.modulate / fr, g_rmSt.mrt, g_rmSt.fail,
                  1000.0 * (double)g_rmSt.qpc / (double)f.QuadPart / fr);
     }

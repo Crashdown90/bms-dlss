@@ -1462,8 +1462,12 @@ static bool SceneEnd(const SceneEndInfo& in) {
     VkImageLayout dsL = VK_IMAGE_LAYOUT_GENERAL;
     VkImage dsImg = VK_NULL_HANDLE;
     D3DSURFACE_DESC dd = {};
-    if (in.ds && SUCCEEDED(in.ds->GetDesc(&dd)) && dd.Width == cd.Width && dd.Height == cd.Height &&
-        (dd.Format == D3DFMT_D24S8 || dd.Format == D3DFMT_D24X8 || dd.Format == D3DFMT_D24FS8) &&
+    // INTZ: hloubka jako textura (cte ji shader). Takovou hloubku vytvari napr. ReShade pro Direct3D 9 misto hloubky
+    // hry; DXVK ji ma ve stejnem formatu jako D24S8, takze ji most preda stejne.
+    const D3DFORMAT kFmtIntz = (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z');
+    const bool dsDesc = in.ds && SUCCEEDED(in.ds->GetDesc(&dd));
+    if (dsDesc && dd.Width == cd.Width && dd.Height == cd.Height &&
+        (dd.Format == D3DFMT_D24S8 || dd.Format == D3DFMT_D24X8 || dd.Format == D3DFMT_D24FS8 || dd.Format == kFmtIntz) &&
         dd.MultiSampleType == D3DMULTISAMPLE_NONE) {
         VkFormat dsFmt = VK_FORMAT_UNDEFINED;
         dsImg = GetVkImage(in.ds, &dsL, &dsFmt);
@@ -1485,8 +1489,26 @@ static bool SceneEnd(const SceneEndInfo& in) {
         }
         if (dsImg && !g_loggedDepthFmt) {
             g_loggedDepthFmt = true;
-            Log("most: hloubka sceny %s (D3D format %u, Vulkan %d)", DepthFmtName(dsFmt), (unsigned)dd.Format,
-                (int)dsFmt);
+            Log("most: hloubka sceny %s (D3D format %u%s, Vulkan %d)", DepthFmtName(dsFmt), (unsigned)dd.Format,
+                dd.Format == kFmtIntz ? " = INTZ, textura" : "", (int)dsFmt);
+        }
+    }
+    if (!dsImg) {
+        // kazdy jiny duvod nejvys jednou (nejvys 6 radku): prvni snimek muze byt jeste bez hloubky
+        static int s_noDsLogs;
+        static uint32_t s_noDsKey;
+        const uint32_t key = !in.ds ? 1u : !dsDesc ? 2u : (uint32_t)dd.Format ^ (dd.Width << 3) ^ (dd.Height << 17);
+        if (s_noDsLogs < 6 && key != s_noDsKey) {
+            ++s_noDsLogs;
+            s_noDsKey = key;
+            if (!in.ds)
+                Log("most: snimek bez hloubky sceny (hloubka neni nastavena)");
+            else if (!dsDesc)
+                Log("most: snimek bez hloubky sceny (popis hloubky nejde precist)");
+            else
+                Log("most: snimek bez hloubky sceny (hloubka %ux%u, D3D format %u = 0x%08X, MSAA %u; scena %ux%u)",
+                    dd.Width, dd.Height, (unsigned)dd.Format, (unsigned)dd.Format, (unsigned)dd.MultiSampleType,
+                    cd.Width, cd.Height);
         }
     }
     // MV objektu nebo maska reaktivity zapnuta za behu, ale sdilene obrazy pro ne jsou jen 1x1: nova generace

@@ -4,11 +4,11 @@
 
 #define BMSDLSS_VER_MAJOR 1
 #define BMSDLSS_VER_MINOR 2
-#define BMSDLSS_VER_PATCH 4
+#define BMSDLSS_VER_PATCH 5
 #define BMSDLSS_VER_BUILD 0
 
 // Retezcova podoba musi odpovidat cislum vyse (pack.ps1 cte BMSDLSS_VER_STR)
-#define BMSDLSS_VER_STR "1.2.4"
+#define BMSDLSS_VER_STR "1.2.5"
 
 #define BMSDLSS_PRODUCT   "bms-dlss"
 #define BMSDLSS_COMPANY   "Crashdown"
