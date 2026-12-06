@@ -17,7 +17,7 @@ Unofficial mod for Black Mesa (Steam, Windows): NVIDIA DLSS / DLAA, AMD FSR and 
   (`[upscale] ClipPlaneJitter=1`, default; `0` = as in 1.2.4).
 
 ## Known issues
-- With ReShade for Direct3D 9 in front of the mod and FSR frame generation (not the adaptive mode), the HUD and
+- With ReShade for Direct3D 9 in front of the mod and FSR frame generation (also FSR adaptive while it generates frames), the HUD and
   crosshair can leave ghost copies in generated frames: the image without HUD is not used with ReShade
   (`[fg] HudLessReShade=0`). DLSS frame generation is not affected.
 - Animated water surfaces look smeared with FSR, and slightly with DLSS preset K (preset L keeps them closer to the
