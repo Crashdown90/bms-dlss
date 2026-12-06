@@ -20,8 +20,19 @@ Unofficial mod for Black Mesa (Steam, Windows): NVIDIA DLSS / DLAA, AMD FSR and 
 - With ReShade for Direct3D 9 in front of the mod and FSR frame generation (not the adaptive mode), the HUD and
   crosshair can leave ghost copies in generated frames: the image without HUD is not used with ReShade
   (`[fg] HudLessReShade=0`). DLSS frame generation is not affected.
-- Animated water surfaces can look slightly smeared with FSR (and less with DLSS preset K).
+- Animated water surfaces look smeared with FSR, and slightly with DLSS preset K (preset L keeps them closer to the
+  original): the water animation has no motion vectors.
+- **Steam overlay with frame generation:** Shift+Tab pauses the game and shows the cursor, but the overlay is not
+  visible. The same applies to other overlays that draw into the game image (RTSS / Afterburner, DXVK HUD, OBS game
+  capture). A fix for the Steam overlay is planned.
+- Security-camera monitors: ghost trails behind objects moving in the camera image were reported but could not be
+  reproduced. If you still see them with 1.2.5, please report the place.
+- Frame generation: a thin halo around the weapon and hands during fast turns; FSR frame generation 3×–6× can double
+  very fast effects (e.g. the tau cannon beam).
+- Thin shiny edges (e.g. on the weapon) can shimmer slightly with DLSS / FSR.
+- With DLSS frame generation the driver uses its own frame generation preset (overrides may not apply).
 - **HDR output is not supported yet** (unchanged).
+- Tested on one PC only (RTX 5080). AMD, Intel and other NVIDIA cards are not verified.
 - Everything listed in `README.md` under "Known limitations" still applies.
 
 ## Tested
@@ -36,3 +47,5 @@ Extract the zip and run `install.bat`; details are in `README.md`. Over an older
 kept. Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use the mod in multiplayer.
 
 SHA256 of `bms-dlss-1.2.5.zip`: `05fb5bb297c755489cb97d9ac0c548d4366440cf04a4f820200b84a9bde00fb8`
+
+VirusTotal: 0 / 66 (https://www.virustotal.com/gui/file/05fb5bb297c755489cb97d9ac0c548d4366440cf04a4f820200b84a9bde00fb8)

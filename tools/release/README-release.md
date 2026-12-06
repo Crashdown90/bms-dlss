@@ -179,6 +179,14 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental
   `[debug] HdrSdrEncode=1` brings it close to normal without frame generation. HDR output was not tested.
 - Thin shiny edges (e.g. on the weapon) can shimmer slightly with DLSS / FSR; without them they show aliasing instead.
+- Animated water surfaces look smeared with FSR, and slightly with DLSS preset K (preset L keeps them closer to the
+  original). The water animation has no motion vectors, so the upscaler averages it over several frames.
+- With ReShade for Direct3D 9 in front of the mod and FSR frame generation (not the adaptive mode), the HUD and
+  crosshair leave ghost copies in generated frames (see "ReShade"). DLSS frame generation is not affected.
+- Steam overlay with frame generation: Shift+Tab pauses the game and shows the cursor, but the overlay itself is not
+  visible (see "Overlays" above). Close it with Shift+Tab again.
+- Security-camera monitors: ghost trails behind objects moving in the camera image were reported but could not be
+  reproduced; the grain and image changes are fixed in 1.2.5. If you still see trails, please report the place.
 - Do not use the mod in multiplayer.
 
 ## Changelog
@@ -443,6 +451,14 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   backbufferu a vypnutým HDR ve Windows je obraz tmavší, i bez modu; pokusné `[debug] HdrSdrEncode=1` ho bez Frame
   Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
 - Tenké lesklé hrany (např. na zbrani) se s DLSS / FSR mohou mírně mihotat; bez nich je tam místo toho aliasing.
+- Animovaná vodní hladina je s FSR rozmazaná, s DLSS presetem K mírně (preset L ji drží blíž originálu). Animace vody
+  nemá pohybové vektory, takže ji upscaler průměruje přes několik snímků.
+- S ReShade pro Direct3D 9 před modem a FSR Frame Generation (ne adaptivní) HUD a zaměřovač ve vygenerovaných snímcích
+  duchují (viz „ReShade“). DLSS Frame Generation se to netýká.
+- Steam overlay s Frame Generation: Shift+Tab hru pozastaví a ukáže kurzor, ale overlay samotný není vidět (viz
+  „Overlaye“ výše). Zavře se znovu Shift+Tab.
+- Monitory bezpečnostních kamer: hlášené stopy za pohybujícími se objekty v obraze kamery se nepodařilo vyvolat;
+  zrnění a změny obrazu jsou opravené v 1.2.5. Pokud stopy pořád vidíš, napiš prosím, na kterém místě.
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
