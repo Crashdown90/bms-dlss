@@ -61,4 +61,4 @@ kept. Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use t
 
 SHA256 of `bms-dlss-1.2.6.zip`: `b8758d9f204c248b128fc2e798b94089c9ecf5275698d5017e16a54ed5a5b1bd`
 
-VirusTotal: pending
+VirusTotal: 0 / 66 (https://www.virustotal.com/gui/file/b8758d9f204c248b128fc2e798b94089c9ecf5275698d5017e16a54ed5a5b1bd)
