@@ -171,6 +171,9 @@ IDirect3DSurface9* Present_HudlessTarget(IDirect3DDevice9* d);
 // Z OnFrameEnd proxy pred kreslenim menu: valid = RT obsahuje HUD-less prave konciciho snimku (snaps = pocet kopii
 // do RT v tomto snimku, statistika). Predava se se snimkem v nejblizsim PostFrame.
 void Present_HudlessFrame(bool valid, unsigned snaps);
+// ReShade D3D9 v retezu a [fg] HudLessReShade >= 2: proxy sklada obraz bez HUD s efekty ReShade (src/reshade.inl)
+bool Present_HudlessRsCompose();
+bool Present_SameVkFormat(IDirect3DSurface9* a, IDirect3DSurface9* b);  // stejny format Vulkan obou povrchu (DXVK)
 void Present_NoteScene();  // konec sceny v tomto snimku ([fg] PresentStartSkip)
 
 // Hned po nacteni d3d9_dxvk.dll: [present] DxvkFse (vychozi 1) - swapchain DXVK bez zakazu celoobrazovkoveho flipu

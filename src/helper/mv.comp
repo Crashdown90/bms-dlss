@@ -53,6 +53,8 @@ layout(push_constant) uniform Push {
     vec2 prevJitter;      // jitter minuleho snimku (ViewmodelCheck)
     uint vmCheck;         // bit 0 = zapsat jas do uPrevW[bit 2], bit 1 = cist minuly z uPrev[bit 2 ^ 1]
                           // bit 3 = zive obrazovky: pixel s maskou RGBA = 1 dostane MV mimo obraz (bez historie)
+                          // bit 4 = vodni hladina: pixel s maskou RGBA = stejna hodnota 0.02..0.99 take
+                          // bit 5 = bez pocitadel (druhy vypocet MV tehoz snimku pro DLSS, viz helper.cpp)
 } pc;
 
 float PrevLum(ivec2 q) {
@@ -72,6 +74,7 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
 
+    bool stat = (pc.vmCheck & 32u) == 0u;
     vec2 mv = vec2(0.0);
     float rawDepth = texelFetch(uDepth, p, 0).r;
     bool viewmodel = pc.vmDepth > 0.0 && rawDepth <= pc.vmDepth;
@@ -96,44 +99,47 @@ void main() {
             uint bucket = pc.statBase + uint((p.x & 7) | ((p.y & 7) << 3));
             if (abs(o.b - rawDepth) <= max(1e-6, pc.objTol * (1.0 - rawDepth))) {
                 objState = 1;
-                atomicAdd(st.v[bucket], 1u);
+                if (stat) atomicAdd(st.v[bucket], 1u);
                 if ((pc.objMode & 2u) != 0u && o.a > 1.5) {
                     // validace: staticky objekt, MV objektu ma vyjit stejne jako MV kamery (v mv je ted MV kamery)
                     uint q = uint(min(length(o.rg - mv), 64.0) * 256.0 + 0.5);
-                    atomicAdd(st.v[bucket + 128u], 1u);
-                    atomicAdd(st.v[bucket + 192u], q);
-                    atomicMax(st.v[bucket + 256u], q);
+                    if (stat) atomicAdd(st.v[bucket + 128u], 1u);
+                    if (stat) atomicAdd(st.v[bucket + 192u], q);
+                    if (stat) atomicMax(st.v[bucket + 256u], q);
                 }
                 mv = o.rg;
             } else {
                 objState = 2;
-                atomicAdd(st.v[bucket + 64u], 1u);
-                if ((pc.objMode & 2u) != 0u && o.a > 1.5) atomicAdd(st.v[bucket + 320u], 1u);  // staticky objekt
+                if (stat) atomicAdd(st.v[bucket + 64u], 1u);
+                if ((pc.objMode & 2u) != 0u && o.a > 1.5) if (stat) atomicAdd(st.v[bucket + 320u], 1u);  // staticky objekt
             }
         }
     }
     // Ziva obrazovka (monitor s obrazem kamery): obsah se meni sam, historie z minuleho snimku neplati. MV mimo obraz
     // = DLSS / FSR berou pixel jako nove odkryty a pouziji jen aktualni snimek.
-    if ((pc.vmCheck & 8u) != 0u) {
+    if ((pc.vmCheck & 24u) != 0u) {
         vec4 m = texelFetch(uMask, p, 0);
-        if (min(min(m.r, m.g), min(m.b, m.a)) > 0.99) mv = -2.0 * pc.size;
+        float lo = min(min(m.r, m.g), min(m.b, m.a));
+        float hi = max(max(m.r, m.g), max(m.b, m.a));
+        if ((pc.vmCheck & 8u) != 0u && lo > 0.99) mv = -2.0 * pc.size;
+        else if ((pc.vmCheck & 16u) != 0u && lo > 0.02 && hi < 0.99 && hi - lo < 0.01) mv = -2.0 * pc.size;
     }
     imageStore(uMV, p, vec4(mv, 0.0, 0.0));
 
     // Mereni MV zbrane: pokryti, |MV| a fotometricka chyba (jas minuleho snimku v miste p + MV proti p + 0)
     if (viewmodel && pc.objMode != 0u && (pc.objMode & 4u) != 0u) {
         uint bk = pc.statBase + uint((p.x & 7) | ((p.y & 7) << 3));
-        atomicAdd(st.v[bk + 384u], 1u);
+        if (stat) atomicAdd(st.v[bk + 384u], 1u);
         if (objState == 1) {
-            atomicAdd(st.v[bk + 448u], 1u);
-            atomicAdd(st.v[bk + 512u], uint(min(length(mv), 64.0) * 256.0 + 0.5));
+            if (stat) atomicAdd(st.v[bk + 448u], 1u);
+            if (stat) atomicAdd(st.v[bk + 512u], uint(min(length(mv), 64.0) * 256.0 + 0.5));
             if ((pc.vmCheck & 2u) != 0u) {
                 float lc = dot(texelFetch(uColor, p, 0).rgb, vec3(0.299, 0.587, 0.114));
                 vec2 base = vec2(p) - pc.jitter + pc.prevJitter;  // pixel minuleho snimku pro MV = 0
                 float e1 = abs(lc - PrevLumBilin(base + mv));
                 float e0 = abs(lc - PrevLumBilin(base));
-                atomicAdd(st.v[bk + 576u], uint(e1 * 1024.0 + 0.5));
-                atomicAdd(st.v[bk + 640u], uint(e0 * 1024.0 + 0.5));
+                if (stat) atomicAdd(st.v[bk + 576u], uint(e1 * 1024.0 + 0.5));
+                if (stat) atomicAdd(st.v[bk + 640u], uint(e0 * 1024.0 + 0.5));
             }
         }
     }

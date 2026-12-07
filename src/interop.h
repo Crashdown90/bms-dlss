@@ -53,6 +53,8 @@ struct SceneEndInfo {
 // (kopie B je odeslana); false = most snimek nezpracoval (vypnuty, timeout, helper nepripraven, v casti B DLSS pro
 // dany render nebezi) a scena zustava, jak je - v casti B pak roztazeni musi nakreslit engine.
 bool Interop_OnSceneEnd(const SceneEndInfo& info);
+// [debug] ProbeDump: backbuffer snimku, jehoz barvu sceny sonda ulozila na konci sceny, ulozit pri Present
+void Interop_ProbePresent(IDirect3DDevice9* dev);
 // Proc most snimky (v casti B) nezpracovava - text pro jednorazove varovani proxy; nullptr = nic mu nebrani.
 const char* Interop_WhyIdle();
 

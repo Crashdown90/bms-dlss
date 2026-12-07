@@ -29,12 +29,14 @@ if (-not (Test-Path $fxc)) {
     if (-not $found) { throw "fxc.exe (Windows SDK) nenalezen: $fxc" }
     $fxc = $found.FullName
 }
-# Polozka: profil, vstupni funkce, jmeno pole, vystupni hlavicka
+# Polozka: profil, vstupni funkce, jmeno pole, vystupni hlavicka [, zdroj v src\shaders (vychozi objmv.hlsl)]
 foreach ($sh in @(@('vs_3_0', 'VSBrush', 'kObjMvVsBrush', 'objmv_vs_brush'),
                   @('vs_3_0', 'VSRigid', 'kObjMvVsRigid', 'objmv_vs_rigid'),
                   @('vs_3_0', 'VSSkinned', 'kObjMvVsSkin', 'objmv_vs_skin'),
-                  @('ps_3_0', 'PSMain', 'kObjMvPs', 'objmv_ps'))) {
-    $src = "$root\src\shaders\objmv.hlsl"
+                  @('ps_3_0', 'PSMain', 'kObjMvPs', 'objmv_ps'),
+                  @('ps_2_0', 'PSKill', 'kWaterKillPs', 'water_kill_ps', 'water.hlsl'),
+                  @('ps_2_0', 'PSCompose', 'kHudRsPs', 'hudrs_ps', 'hudrs.hlsl'))) {
+    $src = "$root\src\shaders\$(if ($sh.Count -gt 4) { $sh[4] } else { 'objmv.hlsl' })"
     $hdr = "$gen\$($sh[3]).h"
     # /WX: varovani je chyba. fxc pise i hlaseni o uspechu; pres cmd 2>&1 a vypsat jen pri chybe (jako u glslang).
     $out = cmd /c "`"$fxc`" /nologo /O3 /WX /T $($sh[0]) /E $($sh[1]) /Vn $($sh[2]) /Fh `"$hdr`" `"$src`" 2>&1"
@@ -69,7 +71,13 @@ foreach ($sh in @(@('mv', 'kMvCompSpv', 'mv', ''), @('alpha', 'kAlphaCompSpv', '
                   @('downsample', 'kDownsampleCompSpv', 'downsample', ''),
                   @('downsample', 'kDownsampleHdrCompSpv', 'downsample_hdr', '-DHDR_IN'),
                   @('downsample', 'kDownsampleSmallCompSpv', 'downsample_s', '-DMAX_SRC=26'),
-                  @('downsample', 'kDownsampleSmallHdrCompSpv', 'downsample_hdr_s', '-DHDR_IN -DMAX_SRC=26'))) {
+                  @('downsample', 'kDownsampleSmallHdrCompSpv', 'downsample_hdr_s', '-DHDR_IN -DMAX_SRC=26'),
+                  # [bridge] HighPrecision (sdilene obrazy barvy v RGBA16F, linearni hodnoty): varianty SC_IN / SC_OUT
+                  @('linearize', 'kLinearizeScCompSpv', 'linearize_sc', '-DSC_IN'),
+                  @('alpha', 'kAlphaHdrScCompSpv', 'alpha_hdr_sc', '-DHDR_IN -DSC_OUT'),
+                  @('sharpen', 'kSharpenScCompSpv', 'sharpen_sc', '-DSC_OUT'),
+                  @('downsample', 'kDownsampleHdrScCompSpv', 'downsample_hdr_sc', '-DHDR_IN -DSC_OUT'),
+                  @('downsample', 'kDownsampleSmallHdrScCompSpv', 'downsample_hdr_s_sc', '-DHDR_IN -DSC_OUT -DMAX_SRC=26'))) {
     $src = "$root\src\helper\$($sh[0]).comp"
     $hdr = "$gen\$($sh[2])_comp.h"
     # (glslang pise jmeno souboru na stderr; pres cmd 2>&1, at to PowerShell nebere jako chybu)

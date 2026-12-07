@@ -113,6 +113,8 @@ struct PCfg {
                                    // hodnotu - jinak present helperu na omezovaci nahodne ceka a generovane snimky
                                    // vypadavaji (mereno: ~5 % pri presne shode)
     bool hudless = true;           // [fg] HudLess: HUD-less vstup generatoru (K5); 0 = jako v13 (HUD v obraze)
+    int hlRs = 0;                  // [fg] HudLessReShade s ReShade D3D9 v retezu (jinak 0): 1 = surovy HUD-less,
+                                   // 2 = slozeny s efekty ReShade jen pro FSR FG, 3 = slozeny i pro DLSS-G
     bool adaptIdleSkip = true;     // [fg] AdaptIdleSkip: adaptivni FSR bez generovani -> bez kopie HUD-less
     // [fg] PresentStartSkip (vychozi 60): prvnich N snimku s koncem sceny po startu hry se helperu nepredava (helper
     // drzi posledni snimek nacitani, DXVK kresli do skryteho okna). Start hry rovnou do mapy (+map / +load, napr.
@@ -151,6 +153,7 @@ struct PCfg {
     // [fg] HealComposed=1 (vychozi, v102x): presenter FG jde pres kompozici DWM, ackoli je okno hry v popredi pres cely
     // monitor -> swapchain presenteru znovu (ScHealComposed). 0 = vypnuto.
     bool healComposed = true;
+    bool ovlFallback = true;  // [fg] OverlayFallback=1: se Steam overlayem otevrenym zobrazuje DXVK (FG docasne stranou)
     // [fg] GamePresent=1 (vychozi): snimky FG zobrazuje proxy v procesu hry (src/gamepresent.inl) - jen tak ovladac
     // zapne VRR (G-SYNC / FreeSync v okne); 0 = jako do v19 (helper prezentuje sam, monitor na pevne frekvenci)
     bool gamePresent = true;
@@ -504,6 +507,7 @@ double Ms(LONGLONG a, LONGLONG b) { return (double)(b - a) * 1000.0 / (double)g_
 // ---- Frame Generation (presenter v hlavnim helperu) ----
 volatile LONG g_fgMode = BMSD_FG_OFF;  // pozadovany rezim BMSD_FG_* (ini pri startu, pak menu)
 volatile LONG g_fgPause;               // 1 = menu modu otevrene a [fg] PauseInMenu=1
+volatile LONG g_ovlHold;               // 1 = Steam overlay otevreny a [fg] OverlayFallback=1: presenter FG docasne pryc
 volatile LONG g_fgMult = 2;            // pozadovany nasobek 2..6 ([fg] Multiplier pri startu, pak menu); auto: prave zvoleny
 volatile LONG g_fgMultAuto = 0;        // 1 = [fg] Multiplier=auto (v25j): nasobek DLSS-G / FSR voli FgAutoMult
 // BmsdShared::fgMultiplier: nasobek (bity 0-7) + 0x100 = auto (helper pak FSR i pri 2x generuje vlastnim AFG, v25n)
@@ -1194,7 +1198,8 @@ bool CreateImages(uint32_t w, uint32_t h, VkFormat bbFmt, D3DFORMAT d3dFmt) {
         }
     }
     g_hlImages = hl;
-    g_sh->hudlessImages = hl ? 1 : 0;
+    // bit 1: HUD-less jen pro FSR FG / adaptivni FSR, DLSS-G se vytvari a vola bez nej ([fg] HudLessReShade=2)
+    g_sh->hudlessImages = hl ? (cfg.hlRs == 2 ? 3u : 1u) : 0u;
     g_w = w;
     g_h = h;
     g_fmt = fmt;
@@ -1431,7 +1436,66 @@ HWND FallbackTarget() {
 // ---- FG zap / vyp za behu ([fg] LiveSwitch) ----
 // Presenter je potreba: S2 vzdy; v hlavnim helperu jen s FG (nebo [fg] ForcePresenter=1)
 bool DxSwapOn() { return g_dxFse == 1 && !cfg.offChild; }
-bool PresenterWanted() { return !cfg.inMain || cfg.fgForce || g_fgMode != BMSD_FG_OFF; }
+bool PresenterWanted() { return !cfg.inMain || cfg.fgForce || (g_fgMode != BMSD_FG_OFF && !g_ovlHold); }
+
+// ---- Steam overlay s FG ([fg] OverlayFallback=1) ----
+// Presenter FG kresli primo na ovladaci mimo vrstvu Steam overlaye: overlay (Shift+Tab) se otevre, hra se pozastavi,
+// ale neni videt. Dokud je otevreny, zobrazuje proto DXVK (stejna cesta jako FG vypnuta za behu), po zavreni zpet.
+// Stav hlasi GameOverlayRenderer.dll, export SteamOverlayIsUsingKeyboard (int __cdecl (void), jen cte stav; sam drzi
+// 400 ms po zavreni). Bez modulu nebo exportu (hra mimo Steam, overlay vypnuty, jina verze) se nic nemeni.
+typedef int(__cdecl* OvlStateFn)(void);
+static int OvlCall(OvlStateFn fn) {
+    __try {
+        return fn() != 0 ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// Jednou za Present hlavniho zarizeni. Hystereze: otevreny aspon 100 ms -> DXVK, zavreny aspon 400 ms -> zpet FG,
+// mezi prepnutimi nejmene 1 s (rychle Shift+Tab tam a zpet presenter nestridaji).
+static void OvlHoldUpdate() {
+    if (!cfg.ovlFallback || !cfg.inMain || cfg.fgForce) return;
+    static OvlStateFn s_fn;
+    static bool s_dead, s_raw;
+    static ULONGLONG s_look, s_since, s_switched;
+    if (s_dead) return;
+    const ULONGLONG now = GetTickCount64();
+    if (!s_fn) {
+        if (now < s_look) return;
+        s_look = now + 2000;
+        const HMODULE m = GetModuleHandleW(L"GameOverlayRenderer.dll");
+        if (!m) return;  // Steam overlay v procesu neni (zatim) - hledat dal, levne
+        s_fn = (OvlStateFn)GetProcAddress(m, "SteamOverlayIsUsingKeyboard");
+        if (!s_fn) {
+            s_dead = true;
+            Log("prezentace: Steam overlay - GameOverlayRenderer.dll nema SteamOverlayIsUsingKeyboard, s FG zustava "
+                "neviditelny");
+            return;
+        }
+        Log("prezentace: Steam overlay - stav z GameOverlayRenderer.dll, po dobu otevreni zobrazuje DXVK "
+            "([fg] OverlayFallback=1)");
+    }
+    const int r = OvlCall(s_fn);
+    if (r < 0) {
+        s_dead = true;
+        InterlockedExchange(&g_ovlHold, 0);
+        Log("prezentace: Steam overlay - WARN: dotaz na stav selhal, [fg] OverlayFallback se do konce hry nepouzije");
+        return;
+    }
+    const bool raw = r != 0;
+    if (raw != s_raw) {
+        s_raw = raw;
+        s_since = now;
+    }
+    const bool hold = g_ovlHold != 0;
+    if (raw == hold || now - s_since < (raw ? 100u : 400u) || now - s_switched < 1000u) return;
+    s_switched = now;
+    InterlockedExchange(&g_ovlHold, raw ? 1 : 0);
+    if (g_fgMode != BMSD_FG_OFF)
+        Log("prezentace: Steam overlay %s - %s", raw ? "otevren" : "zavren",
+            raw ? "FG docasne stranou, zobrazuje DXVK" : "zpet k Frame Generation");
+}
 
 // Cil DXVK s vypnutym presenterem: okno hry (nebo s [fg] OffTarget=1 dcerine okno proxy pres jeho klientskou plochu)
 HWND OffTarget() {
@@ -3557,17 +3621,29 @@ static double FgGpuUtil(LONGLONG now) {
 // periody, zaloha spanek po Present), jinak by vstup cekal cely interval ve fronte mezi vlakny. Spanek nastavi bit
 // limiteru (g_limBits), takze se regulator latence Impulse pri drzenem stropu vypne ("strop drzi limiter"). Bez FG volano
 // ze FgLimiter (bit uz posunul), on = FG vypnuta a strop zapnuty.
+// ovl = Steam overlay otevreny se zapnutou FG ([fg] OverlayFallback): strop = strop vystupu FG (g_fgTargetD, nejvys strop
+// VRR monitoru), nezavisle na NoFgCap - hra pod overlayem nebezi rychleji nez s FG.
 static LONGLONG g_nfNext;
-static void NoFgLimiter(LONGLONG now, bool on) {
+static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false) {
     static LONGLONG s_logQ;
     static unsigned s_n, s_pump, s_after, s_late, s_resync, s_ahead, s_noHz;
     static double s_sleepMs;
-    if (!on || !cfg.noFgCap) {
+    if (!on || (!cfg.noFgCap && !ovl)) {
         g_nfNext = 0;
         return;
     }
     double rate;
-    if (cfg.noFgCap > 0) {
+    if (ovl) {
+        rate = g_fgTargetD;
+        if (g_fgHz > 1) {
+            const double hz = (double)g_fgHz, vrr = hz - hz * hz / 3600.0;
+            if (rate <= 0.0 || rate > vrr) rate = vrr;
+        }
+        if (!(rate >= 20.0)) {  // cil vystupu zatim neznamy
+            g_nfNext = 0;
+            return;
+        }
+    } else if (cfg.noFgCap > 0) {
         rate = (double)cfg.noFgCap;
     } else {
         if (g_fgHz <= 1) {  // frekvence monitoru neznama: bez stropu (jednou do logu)
@@ -3583,10 +3659,10 @@ static void NoFgLimiter(LONGLONG now, bool on) {
     if (!s_logQ) s_logQ = now;
     if (Ms(s_logQ, now) >= 5000.0) {
         const double el = Ms(s_logQ, now);
-        Log("prezentace: strop bez FG %.1f FPS (perioda %.2f ms): hra %.1f FPS | spanek v pumpe zprav %u x, po Present %u x "
+        Log("prezentace: strop %s %.1f FPS (perioda %.2f ms): hra %.1f FPS | spanek v pumpe zprav %u x, po Present %u x "
             "(prum %.2f ms), nestih %u, novy slot %u, z pojistky naskoku %u",
-            rate, Ms(0, per), (double)s_n * 1000.0 / el, s_pump, s_after, s_after ? s_sleepMs / s_after : 0.0, s_late, s_resync,
-            s_ahead);
+            ovl ? "pod Steam overlayem (= strop vystupu FG)" : "bez FG", rate, Ms(0, per), (double)s_n * 1000.0 / el,
+            s_pump, s_after, s_after ? s_sleepMs / s_after : 0.0, s_late, s_resync, s_ahead);
         s_logQ = now;
         s_n = s_pump = s_after = s_late = s_resync = s_ahead = 0;
         s_sleepMs = 0.0;
@@ -3665,7 +3741,9 @@ void FgLimiter() {
     if (!active) {
         g_limNext = 0;
         if (g_adLockWord) FgAdaptLock(nowA, 0.0, false, 0);  // zamek pustit (helper zpet na volny rozvrh)
-        NoFgLimiter(nowA, g_fgMode == BMSD_FG_OFF);
+        // Steam overlay otevreny ([fg] OverlayFallback): strop vystupu FG, ne nastaveni bez FG
+        const bool ovl = g_ovlHold && g_fgMode != BMSD_FG_OFF;
+        NoFgLimiter(nowA, g_fgMode == BMSD_FG_OFF || ovl, ovl);
         return;
     }
     NoFgLimiter(nowA, false);
@@ -4208,12 +4286,28 @@ void Present_LoadConfig(const wchar_t* ini) {
     if (!(cfg.fgMarginPct >= 0.0 && cfg.fgMarginPct <= 20.0)) cfg.fgMarginPct = 1.0;
     GetPrivateProfileStringW(L"fg", L"HudLess", L"1", fgBuf, 64, ini);
     cfg.hudless = wcstol(fgBuf, nullptr, 0) != 0;
-    // ReShade D3D9 v retezu kresli efekty az do finalniho obrazu; HUD-less vstup je bez nich a generator by rozdil
-    // povazoval za HUD. Proto bez HUD-less, pokud [fg] HudLessReShade=1 nerekne jinak.
-    if (cfg.hudless && g_reshadeChain && GetPrivateProfileIntW(L"fg", L"HudLessReShade", 0, ini) == 0) {
-        cfg.hudless = false;
-        Log("config [fg]: HudLess off - ReShade (Direct3D 9) effects are only in the final image "
-            "([fg] HudLessReShade=1 keeps HudLess)");
+    // ReShade D3D9 v retezu kresli efekty az do finalniho obrazu; surovy HUD-less vstup je bez nich a generator by
+    // rozdil povazoval za HUD.
+    // [fg] HudLessReShade: 0 = jako 1.2.5 (bez HUD-less), 2 (vychozi) = pro FSR FG obraz bez HUD slozeny s efekty
+    // z hotoveho obrazu (proxy, reshade.inl), DLSS-G dal bez HUD-less; 3 = i DLSS-G (jen test). Hodnota 1 (surova
+    // kopie) se nepouziva: bod pred HUD se s kreslenim ReShade posouval az za HUD, takze HUD nikdy neodstranila -> 2.
+    cfg.hlRs = 0;
+    if (cfg.hudless && g_reshadeChain) {
+        cfg.hlRs = (int)GetPrivateProfileIntW(L"fg", L"HudLessReShade", 2, ini);
+        if (cfg.hlRs < 0 || cfg.hlRs > 3) cfg.hlRs = 2;
+        if (cfg.hlRs == 1) {
+            cfg.hlRs = 2;
+            Log("config [fg]: HudLessReShade=1 is no longer used (it never removed the HUD) - using 2");
+        }
+        if (cfg.hlRs == 0) {
+            cfg.hudless = false;
+            Log("config [fg]: HudLess off - ReShade (Direct3D 9) effects are only in the final image "
+                "([fg] HudLessReShade=2 gives FSR frame generation a HUD-free image with the effects)");
+        } else if (cfg.hlRs >= 2) {
+            Log("config [fg]: HudLessReShade=%d - ReShade (Direct3D 9): HUD-free image with ReShade effects for %s",
+                cfg.hlRs, cfg.hlRs == 2 ? "FSR frame generation (DLSS-G without HudLess, as before)"
+                                        : "all generators");
+        }
     }
     cfg.adaptIdleSkip = GetPrivateProfileIntW(L"fg", L"AdaptIdleSkip", 1, ini) != 0;
     GetPrivateProfileStringW(L"fg", L"Multiplier", L"2", fgBuf, 64, ini);
@@ -4295,6 +4389,7 @@ void Present_LoadConfig(const wchar_t* ini) {
     cfg.offChild = wcstol(fgBuf, nullptr, 0) == 1;
     cfg.offOwn = GetPrivateProfileIntW(L"fg", L"OffWindow", 0, ini) == 1;
     cfg.healComposed = GetPrivateProfileIntW(L"fg", L"HealComposed", 1, ini) == 1;
+    cfg.ovlFallback = GetPrivateProfileIntW(L"fg", L"OverlayFallback", 1, ini) != 0;
     if (cfg.offOwn) cfg.offChild = true;
     // FG zapnuta za behu: swapchain presenteru jednou znovu vytvorit tolik ms po prvnim (proti zamrzlemu obrazu,
     // kdyz DWM swapchain po DXVK v okne hry nezobrazi). 0 = vypnuto.
@@ -4407,6 +4502,8 @@ void Present_LoadConfig(const wchar_t* ini) {
             (int)FgLockOn(), cfg.adaptLock < 0 ? " (vychozi rezimu)" : "", cfg.adaptLockDen);
         Log("config [fg]: LimiterAdapt=%d LimiterAdaptFsr=%d ResumeGuard=%d%s", cfg.fgLimAdapt, cfg.fgLimAdaptFsr,
             cfg.fgResumeGuard, cfg.fgResumeGuard ? " s (po Alt+Tab strop / stupen z doby pred nim, nic nesrazet)" : " (vyp)");
+        Log("config [fg]: OverlayFallback=%d%s", (int)cfg.ovlFallback,
+            cfg.ovlFallback ? " (Steam overlay otevreny: zobrazuje DXVK, FG docasne stranou)" : " (vyp)");
         Log("config [fg] adaptivni: AdaptMinFps=%d%s AdaptLowMult=%d", cfg.adaptMinFps,
             cfg.adaptMinFps ? " (zamek nejde pod, hra pod ni = cil vystupu nejvys AdaptLowMult x skutecne)" : " (vyp)",
             cfg.adaptLowMult);
@@ -4958,6 +5055,11 @@ IDirect3DSurface9* Present_HudlessTarget(IDirect3DDevice9* d) {
     if (!cfg.inMain || !cfg.hudless || g_state != PS_HELPER || !g_sh || !g_hlImages || d != g_vkDev || g_fgPause ||
         g_fgMode == BMSD_FG_OFF || (st != BMSD_FGS_ACTIVE && !(st == BMSD_FGS_PAUSED && g_curBridgeN)) || !g_w)
         return nullptr;
+    // [fg] HudLessReShade=2: DLSS-G HUD-less nedostava (helper ho nepreda) - kopie by byla zbytecna
+    if (cfg.hlRs == 2) {
+        const int am = g_sh->fgActiveMode ? (int)g_sh->fgActiveMode : (int)g_fgMode;
+        if (am == BMSD_FG_DLSSG || am == BMSD_FG_DLSSGADAPT) return nullptr;
+    }
     // Adaptivni FSR prave jen se skutecnymi snimky (hra stiha cil): HUD-less nikdo nepouzije ([fg] AdaptIdleSkip)
     if (cfg.adaptIdleSkip && FgIsAdapt((int)g_fgMode) && st == BMSD_FGS_ACTIVE && !g_sh->adaptEngaged) return nullptr;
     if (g_hlRT && (g_hlRTW != g_w || g_hlRTH != g_h)) {
@@ -5003,6 +5105,11 @@ IDirect3DSurface9* Present_HudlessTarget(IDirect3DDevice9* d) {
         Log("prezentace: HUD-less RT %ux%u D3DFMT %d vytvoren", desc.Width, desc.Height, (int)desc.Format);
     }
     return g_hlRT;
+}
+
+bool Present_HudlessRsCompose() { return cfg.hlRs >= 2 && cfg.hudless && cfg.inMain; }
+bool Present_SameVkFormat(IDirect3DSurface9* a, IDirect3DSurface9* b) {
+    return a && b && SurfVkFormat(a) == SurfVkFormat(b);
 }
 
 void Present_HudlessFrame(bool valid, unsigned snaps) {
@@ -5267,6 +5374,7 @@ HWND Present_OnPresent(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h, boo
                        void* ourHook) {
     g_seVisible = false;
     const HWND r = OnPresentTarget(d, sc, h, isMain, caller, ourHook);
+    if (isMain) Interop_ProbePresent(d);  // [debug] ProbeDump (bez nej jen test priznaku)
     if (cfg.on && isMain && g_seMode != 0) {
         bool held = g_seW != 0;
         for (IDirect3DSurface9* ref : g_seRef) held = held || ref;
@@ -5287,6 +5395,7 @@ static HWND OnPresentTarget(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h
     // jinak by stare cislo dostal dalsi snimek bez konce sceny (menu hry, nacitani)
     if (cfg.inMain) g_curBridgeN = Interop_TakeBridgeN();
     LogStats(d, caller, ourHook);
+    OvlHoldUpdate();
     if (g_state == PS_FALLBACK) {
         if (DxSwapOn()) InterlockedExchange(&g_dxWantFlip, g_atLostTop ? 0 : 1);  // presenter nebezi: zase s flipem
         g_dxRel = 0;
@@ -5330,7 +5439,8 @@ static HWND OnPresentTarget(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h
         if (g_state == PS_OFF && DxSwapOn() && !DxFlipReleased()) return OffTarget();
         if (!StartPresenter(d)) return FallbackTarget();
     } else if (!want) {  // FG vypnuta za behu: presenter pryc, DXVK primo do okna hry
-        if (!StopPresenter("FG vypnuta")) return FallbackTarget();
+        const bool ovl = g_ovlHold && g_fgMode != BMSD_FG_OFF;
+        if (!StopPresenter(ovl ? "Steam overlay otevreny" : "FG vypnuta")) return FallbackTarget();
         return OffTarget();
     }
     if (d != g_vkDev) {  // jine hlavni zarizeni nez to, pro ktere je Vulkan (spike: neresi)

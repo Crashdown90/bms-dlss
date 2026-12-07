@@ -144,6 +144,10 @@ void Log(const char* fmt, ...) {
     fflush(g_log);
 }
 
+// Vychozi [upscale] WaterReactive (0 = vyp = chovani 1.2.5)
+static const float kWaterReactiveDef = 0.9f;
+static const wchar_t kWaterReactiveDefStr[] = L"0.9";
+
 struct Config {
     int captureKey = VK_F10;
     int jitterKey = VK_F11;
@@ -243,6 +247,15 @@ struct Config {
     // [upscale] LiveScreens (vychozi 1): obrazovky monitoru s zivym obrazem kamery (func_monitor, textura je
     // render target jineho pohledu) oznacit v masce (src/reactive.inl) - helper jim zneplatni historii DLSS / FSR
     bool liveScreens = true;
+    // [upscale] WaterReactive (0 = vyp, chovani 1.2.5; 0.05-0.9 = sila): draw vodni hladiny do masky proxy
+    // (src/reactive.inl) - FSR na hladine drzi mene historie (animovana hladina se nerozmazava)
+    float waterReactive = kWaterReactiveDef;
+    // [upscale] WaterDlss (vychozi 1; 0 = chovani 1.2.5): hladina do masky i s DLSS - helper jejim pixelum da MV mimo
+    // obraz (DLSS na hladine nepouzije historii)
+    bool waterDlss = true;
+    // [debug] WaterOcclusion (vychozi 1): hladina do masky s vlastni hloubkou + pruchod zakryti na konci sceny;
+    // 0 = jen test proti hloubce sceny v okamziku draw
+    bool waterOccl = true;
 } g_cfg;
 
 // Vystup DLSS (supersampling, Alt+F3). Povolene hodnoty S; Alt+F3 cykli kScaleCycle (3.0 = Ultra Performance jen
@@ -534,6 +547,19 @@ static void LoadConfig() {
     Log("config [upscale]: ReactiveMask=%d ReactiveGlass=%d (maska reaktivity z pruhlednych a aditivnich draw pro "
         "DLSS / FSR) LiveScreens=%d (obrazovky s zivym obrazem kamery bez historie)", (int)g_cfg.reactiveMask,
         (int)g_cfg.reactiveGlass, (int)g_cfg.liveScreens);
+    {
+        float w = (float)_wtof(IniStr(L"upscale", L"WaterReactive", kWaterReactiveDefStr).c_str());
+        if (!(w > 0.0f)) w = 0.0f;
+        else w = std::min(0.9f, std::max(0.05f, w));
+        g_cfg.waterReactive = w;
+        g_cfg.waterDlss = wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0) != 0;
+        g_cfg.waterOccl = wcstol(IniStr(L"debug", L"WaterOcclusion", L"1").c_str(), nullptr, 0) != 0;
+        Log("config [upscale]: WaterReactive=%.2f (%s) WaterDlss=%d (%s)%s", w,
+            w > 0.0f ? "vodni hladina do masky: FSR na ni drzi mene historie" : "vypnuto, hladina s FSR jako v 1.2.5",
+            (int)g_cfg.waterDlss,
+            g_cfg.waterDlss ? "s DLSS hladina bez historie" : "vypnuto, hladina s DLSS jako v 1.2.5",
+            (w > 0.0f || g_cfg.waterDlss) && !g_cfg.waterOccl ? " [debug] WaterOcclusion=0" : "");
+    }
     // [keys] DebugKeys=0 (vychozi): ladici klavesy vypnute (kod 0 = zadna klavesa; KeyDown(0) je vzdy false, hacek je
     // nepolyka). Alt+F8 (bridgeKey) a Alt+N (MenuKey) plati vzdy. Uzivatel 2026-11-19: vse ostatni je v menu.
     g_cfg.alphaJitKey = (int)wcstol(IniStr(L"keys", L"AlphaJitterKey", L"0x75").c_str(), nullptr, 0);
@@ -2740,6 +2766,10 @@ static void OnFrameEnd() {
                 (int)g_jitterActive, g_statJitterSkip, g_selCands, g_selIdx, g_selDraws, g_statTwin,
                 g_mipBiasOn ? "zapnut" : "vypnut", g_statMipCalls / 300.0, g_statMipNorm / 300.0, g_statMipAlpha / 300.0,
                 g_statClipAdj / 300.0);
+        if (g_rsChain && (g_frame == 300 || g_frame % 3000 == 0))
+            Log("stat frame %llu: ReShade kreslil v %u/300 snimcich (rozpoznano pri draw), drawu ReShade %.1f/snimek",
+                (unsigned long long)g_frame, g_rsStatFrames, g_rsStatDraws / 300.0);
+        g_rsStatFrames = g_rsStatDraws = 0;
         if ((g_cfg.mipBiasNormal != 0.0f || g_cfg.mipBiasAlpha != 0.0f) && g_frame % 1500 == 0)
             Log("mip bias pridavky (posl. 300 snimku): drawu s normalovou mapou %.1f, s alfa testem %.1f, "
                 "SetSamplerState %.1f /snimek", g_statMipNorm / 300.0, g_statMipAlpha / 300.0, g_statMipCalls / 300.0);
@@ -2864,6 +2894,7 @@ static void ScenePrep(IDirect3DDevice9* d, const char* why) {
     // MV pohyblivych objektu: zaznamy z G-bufferu sparovat s minulym snimkem a prehrat do OBJMV (pred kopii A mostu).
     // Stav zarizeni po davce je stejny jako pred ni.
     g_sceneObjDraws = OmBatch(d);
+    WtrResolve(d);  // vodni hladina v masce: vynulovat, co je zakryte (stav zarizeni se vraci)
 }
 
 // Konec sceny, 2. cast: most (kopie A, helper, kopie B). Cast A: hned po ScenePrep. Cast B: az na draw roztazeni
@@ -2945,6 +2976,7 @@ static void HlSnap(IDirect3DDevice9* d) {
     g_hl.valid = false;
     if (!g_sceneRT || g_sceneW != g_bbW || g_sceneH != g_bbH) return;
     IDirect3DSurface9* rt = Present_HudlessTarget(d);
+    if (rt && HrOn()) rt = HrSnapTarget(d, rt);  // ReShade D3D9 v retezu: scena pred HUD do pomocneho cile (reshade.inl)
     if (!rt) return;
     if (!g_hl.loggedSame) {
         g_hl.loggedSame = true;
@@ -2980,6 +3012,12 @@ static void HlOnSceneWrite(IDirect3DDevice9* d, bool post) {
 // Present (pred menu modu a pred kopii backbufferu pro helper): HUD-less tohoto snimku predat presenteru
 static void HlFrameEnd(IDirect3DDevice9* d) {
     if (g_hl.pending && g_sceneEndDone) HlSnap(d);
+    if (HrOn()) {  // ReShade D3D9 v retezu: obraz bez HUD slozit s efekty z hotoveho obrazu (reshade.inl)
+        if (g_hl.valid && g_sceneEndDone) g_hl.valid = HrCompose(d);
+        else g_hr.sInTex = g_hr.preValid = g_hr.spoiled = false;
+        g_hr.rsSeen = false;
+        HrLogStats();
+    }
     Present_HudlessFrame(g_hl.valid && g_sceneEndDone, g_hl.snaps);
     g_hl.pending = g_hl.valid = false;
     g_hl.snaps = 0;
@@ -3477,6 +3515,7 @@ static HRESULT STDMETHODCALLTYPE H_CreatePS(IDirect3DDevice9* d, const DWORD* co
     if (SUCCEEDED(hr) && out && *out && g_cfg.skipGameFxaa) FxaaNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out) MipNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && g_cfg.liveScreens) ScrNotePs(*out, code);
+    if (SUCCEEDED(hr) && out && *out && WtrOn()) WtrNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && (g_cfg.lightsB || g_cfg.lightsBDetect)) {
         LightPsInfo li = ClassifyLightPs(code);
         if (li.grfinal && g_cfg.lightsBSunFix) li.twin = SunTwinCreate(d, code, *out);
@@ -4139,7 +4178,25 @@ static HRESULT STDMETHODCALLTYPE H_SetClipPlane(IDirect3DDevice9* d, DWORD idx, 
 static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const char* args, bool& post) {
     post = false;
     if (d != g_main || OmGuarded()) return false;
-    if (RsDrawing()) return false;  // kresli ReShade (D3D9 v retezu): ne scena, ne mip bias, ne statistiky
+    // ReShade D3D9 v retezu: prvni draw s pixel shaderem ReShade po konci sceny = ReShade zacina kreslit (do naseho
+    // Present). ReShade nastavuje shadery efektu pres state block, hacek SetPixelShader je pri kresleni nevidi, proto
+    // se to pozna az pri draw (GetPixelShader; jen po konci sceny, do prvniho takoveho draw ve snimku). Plati pro vse,
+    // co se ridi RsDrawing (mip bias, statistiky, konec sceny, HUD-less); s [fg] HudLessReShade >= 2 navic bod H
+    // pro obraz bez HUD (reshade.inl).
+    if (g_rsChain && (g_sceneEndDone || g_sceneEndPending) && (!g_rsPhase || (!g_hr.rsSeen && HrOn())) &&
+        HrIsRsDraw(d)) {
+        if (g_sceneEndPending) FirePendingSceneEnd(d, "kreslenim ReShade");
+        if (!g_rsPhase) RsNoteDrawStart();
+        g_rsPhase = true;
+        if (!g_hr.rsSeen && HrOn()) {
+            g_hr.rsSeen = true;
+            HrOnReShadeStart(d);
+        }
+    }
+    if (RsDrawing()) {  // kresli ReShade (D3D9 v retezu): ne scena, ne mip bias, ne statistiky
+        ++g_rsStatDraws;
+        return false;
+    }
     if (g_sceneEndPending) FirePendingSceneEnd(d, "dalsim draw");
     ++g_statDraws;
     ++g_drawSeq;
@@ -5166,9 +5223,13 @@ static HRESULT STDMETHODCALLTYPE H_SetTexture(IDirect3DDevice9* d, DWORD stage, 
     return o_SetTexture(d, stage, t);
 }
 
-// SetPixelShader (jen pri ReShade D3D9 v retezu): prvni shader ReShade ve snimku = ReShade kresli (reshade.inl)
+// SetPixelShader (jen pri ReShade D3D9 v retezu nebo s [upscale] WaterReactive): prvni shader ReShade ve snimku =
+// ReShade kresli (reshade.inl); shader vodni hladiny (reactive.inl)
 static HRESULT STDMETHODCALLTYPE H_SetPS(IDirect3DDevice9* d, IDirect3DPixelShader9* ps) {
-    if (d == g_main) RsOnSetPs(ps);
+    if (d == g_main) {
+        if (g_rsChain) RsOnSetPs(ps);
+        if (WtrOn() && !OmGuarded()) WtrOnSetPs(ps);
+    }
     return o_SetPS(d, ps);
 }
 
@@ -5210,6 +5271,7 @@ static void BeforeDeviceReset() {
     g_omBroken = g_omSkinOff = g_omFailLogged = false;
     SoftDepthRelease();  // cast B + LightsB: nase kopie hloubky (D3DPOOL_DEFAULT)
     RmBeforeReset();     // maska reaktivity (D3DPOOL_DEFAULT)
+    HrBeforeReset();     // obraz bez HUD s ReShade: pomocne cile (D3DPOOL_DEFAULT)
     g_softBroken = false;
     MenuBeforeReset();  // textura atlasu pisma, kdyz je v D3DPOOL_DEFAULT
     LatRelease("Reset zarizeni");  // regulator latence: dotazy znovu az po Resetu, zapnuti az po 120 snimcich
@@ -5625,6 +5687,7 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
     if (w * h > g_mainArea) {
         OmReleaseDevice("nove hlavni zarizeni");  // objekty MV objektu patri staremu zarizeni
         RmBeforeReset();  // maska reaktivity: cil a identita hloubky patri staremu zarizeni
+        HrBeforeReset();  // obraz bez HUD s ReShade: pomocne cile patri staremu zarizeni
         LatRelease("nove hlavni zarizeni");
         MenuOnNewMainDevice();  // textura atlasu pisma patri staremu zarizeni
         MenuSetGameWindow(gameWnd);
@@ -5669,9 +5732,9 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
     // + mip bias normalovych map (MipNotePs)
     // + ReShade D3D9 v retezu: shadery ReShade (reshade.inl)
     if (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.skipGameFxaa || g_cfg.mipBiasNormal != 0.0f || g_rsChain ||
-        g_cfg.liveScreens)
+        g_cfg.liveScreens || g_cfg.waterReactive > 0.0f || g_cfg.waterDlss)
         HookVtbl(d, 106, (PFN_CreatePS)H_CreatePS, o_CreatePS, "Device::CreatePixelShader");
-    if (g_rsChain) HookVtbl(d, 107, (PFN_SetPS)H_SetPS, o_SetPS, "Device::SetPixelShader");
+    if (g_rsChain || g_cfg.waterReactive > 0.0f || g_cfg.waterDlss) HookVtbl(d, 107, (PFN_SetPS)H_SetPS, o_SetPS, "Device::SetPixelShader");
     HookVtbl(d, 92, (PFN_SetVS)H_SetVS, o_SetVS, "Device::SetVertexShader");
     HookVtbl(d, 94, (PFN_SetVSConstF)H_SetVSConstF, o_SetVSConstF, "Device::SetVertexShaderConstantF");
     // stin stavu pro MV objektu (deklarace, stream 0, indexy, render staty) a zachyt

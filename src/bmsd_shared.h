@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 #define BMSD_MAGIC 0x44534D42u  // "BMSD"
-#define BMSD_VERSION 15  // 15 = helperBusyTick (dlouha prace hlavniho vlakna helperu); 14 = maska reaktivity
+#define BMSD_VERSION 16  // 16 = COLOR_IN / COLOR_OUT i v R16G16B16A16_SFLOAT (linearni hodnoty, [bridge] HighPrecision); 15 = helperBusyTick (dlouha prace hlavniho vlakna helperu); 14 = maska reaktivity
 #define BMSD_HAS_POSTQPC 1  // BmsdShared::postQpc (doplneno ve verzi 8, viz konec struktury)
 
 // Upscaler ([upscale] Upscaler=auto|dlss|fsr|xess|off, menu SetUpscaler; od verze 11, BmsdShared::upscaler). Cisla
@@ -345,7 +345,8 @@ struct BmsdPresentShared {
     // s backbufferem zkopiruje do hudless[N % K] (stejny format a velikost jako img[]). Helper ho preda generatoru
     // (DLSS-G HUDless, FSR FG HUDLessColor); rozdil backbuffer - HUD-less = UI (HUD, titulky, menu a OSD modu), ktere
     // se do vlozeneho snimku nepresouva se scenou.
-    uint32_t hudlessImages;    // proxy: 1 = obrazy hudless[] v teto generaci existuji ([fg] HudLess=1)
+    uint32_t hudlessImages;    // proxy: bit 0 = obrazy hudless[] v teto generaci existuji ([fg] HudLess=1); bit 1 =
+                               // jen pro FSR FG / adaptivni FSR, DLSS-G bez HUD-less (ReShade D3D9, [fg] HudLessReShade=2)
     uint32_t statFgHudless;    // helper: z vyhodnocenych snimku intervalu statistiky s platnym HUD-less
     uint64_t hudlessFrame;     // proxy: N, kdyz hudless[N % K] obsahuje HUD-less snimku N; 0 = snimek bez HUD-less
                                // (bod pred HUD nenalezen). Zapisuje se v seqlocku spolu s bridgeFrame PRED frameValue.

@@ -10,6 +10,10 @@
 // Varianta HDR_IN (build.ps1 -> alpha_hdr_comp.h, [dlaa] InputMode 1, 2 a 3): vystup DLSS je linearni
 // RGBA16F, tento pruchod ho prevede presnou inverzi EOTF sRGB zpet do sRGB RGBA8 (vstup RCAS i blitu).
 // InputMode 3: predtem inverze rozsireni z linearize.comp, rgb = h / (1 + k * lum(h)) (k = 0 -> identita).
+//
+// Varianta HDR_IN + SC_OUT (alpha_hdr_sc_comp.h, [bridge] HighPrecision): finalni obraz je R16G16B16A16_SFLOAT
+// s linearnimi hodnotami. Vystup upscaleru podle pc.enc (stejne jako v linearize.comp SC_IN): 0 = linearni (jen
+// ocisteni a inverze rozsireni, bez orezu nad 1.0), 1 = hodnoty sRGB 0..1, 2 = krivka sRGB i nad 1.0 -> linearni.
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -19,12 +23,19 @@ layout(binding = 1) uniform sampler2D uColor;        // COLOR_IN
 // Stejny blok pro obe varianty (helper.cpp, AlphaPush): k na offsetu 0, alphaScale na offsetu 8
 layout(push_constant) uniform Push {
     float k;          // HDR_IN: sila inverzniho tone mappingu (stejna jako v linearize.comp), 0 = vypnuto
+#ifdef SC_OUT
+    uint enc;         // kodovani vystupu upscaleru (na miste vyplne, offset 4)
+#endif
     vec2 alphaScale;  // velikost vstupu / velikost vystupu po osach (1 = stejna mrizka)
 } pc;
 
 #ifdef HDR_IN
 layout(binding = 6, rgba16f) uniform readonly image2D uHdr;  // vystup DLSS (linearni HDR)
+#ifdef SC_OUT
+layout(binding = 3, rgba16f) uniform writeonly image2D uOut; // vystup linearni (RGBA16F)
+#else
 layout(binding = 3, rgba8) uniform writeonly image2D uOut;   // vystup v sRGB (RGBA8)
+#endif
 
 const vec3 kLumW = vec3(0.2126, 0.7152, 0.0722);  // Rec. 709
 
@@ -39,6 +50,15 @@ vec3 LinearToSrgb(vec3 l) {
     l = mix(vec3(0.0), min(l, vec3(1.0)), greaterThan(l, vec3(0.0)));
     return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));
 }
+
+#ifdef SC_OUT
+vec3 FromUpscaler(vec3 h) {
+    if (pc.enc == 0u) return InverseItm(h);
+    h = mix(vec3(0.0), min(h, vec3(65504.0)), greaterThan(h, vec3(0.0)));
+    if (pc.enc == 1u) h = min(h, vec3(1.0));
+    return mix(h / 12.92, pow((h + 0.055) / 1.055, vec3(2.4)), greaterThan(h, vec3(0.04045)));
+}
+#endif
 #else
 layout(binding = 3, rgba8) uniform image2D uOut;     // vystup DLSS (RGBA8, cteni i zapis)
 #endif
@@ -47,7 +67,9 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uOut);
     if (p.x >= size.x || p.y >= size.y) return;
-#ifdef HDR_IN
+#if defined(HDR_IN) && defined(SC_OUT)
+    vec4 c = vec4(FromUpscaler(imageLoad(uHdr, p).rgb), 0.0);
+#elif defined(HDR_IN)
     vec4 c = vec4(LinearToSrgb(InverseItm(imageLoad(uHdr, p).rgb)), 0.0);
 #else
     vec4 c = imageLoad(uOut, p);

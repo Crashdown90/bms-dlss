@@ -1,4 +1,4 @@
-# bms-dlss 1.2.0 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.2.6 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -74,8 +74,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ## Recommended settings
 - **Image:** DLSS preset K at native (DLAA) or supersampling 4/3–1.5×. Preset L (experimental) at 2× gives the
-  calmest fences but costs more; K smooths water and animated surfaces a little more than L. With frame generation
-  use K.
+  calmest fences but costs more; K smooths some animated surfaces a little more than L. With frame generation use K.
 - **Frame generation:** monitor 144–165 Hz: 2× or Auto. 240 Hz and more: 3×–4× or Auto. A higher multiplier means
   fewer real frames and higher latency – Auto keeps real frames as high as possible.
 - **In-game V-Sync: off** – use the mod's FPS cap with G-SYNC / FreeSync. With V-Sync on (or exclusive fullscreen at a
@@ -131,10 +130,14 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   own work per frame (0.7 ms without frame generation, 1.7 ms with it), not the mod's. Every effect you turn on costs
   more on top. In the adaptive frame generation modes the generator can then start earlier. ReShade for Vulkan costs
   frame rate too, also while its effects are not visible with frame generation.
-- **Limitations:** with frame generation the image without HUD is not used while ReShade is in front of the mod
-  (`[fg] HudLessReShade=0`, the HUD then moves with the scene in generated frames). The ReShade overlay (Home) is also
-  in the generated frames. Effects that read depth may shimmer slightly (DLSS jitter). Sharpening in ReShade adds to
-  the mod's sharpening (`[upscale]`).
+- **HUD with FSR frame generation:** since 1.2.6 the mod builds an image without HUD that keeps the ReShade effects
+  (`[fg] HudLessReShade=2`, default), so the HUD and crosshair stay sharp in generated frames (FSR 2×–6× and FSR
+  adaptive). Effects that change the colour of the HUD differently from the scene (e.g. Daltonize, DisplayDepth with
+  blending, depth of field, some colour grading) can leave a faint coloured fringe next to the crosshair. UIMask with a
+  widened or blurred mask leaves a faint halo around the HUD. DLSS frame generation does not use this image (as in
+  1.2.5) and is not affected. `HudLessReShade=0` = as in 1.2.5 (the HUD ghosts with FSR frame generation).
+- **Limitations:** the ReShade overlay (Home) is also in the generated frames. Effects that read depth may shimmer
+  slightly (DLSS jitter). Sharpening in ReShade adds to the mod's sharpening (`[upscale]`).
 - **Removing:** `uninstall.bat` puts the `[PROXY]` keys back as they were (ReShade then again runs the game on
   Windows' Direct3D 9). With ReShade connected, "Verify integrity of game files" in Steam does **not** remove the mod –
   ReShade keeps loading `bms_dlss_d3d9.dll`. To remove it by hand: in `bin\ReShade.ini` set `EnableProxyLibrary=0`
@@ -150,11 +153,12 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   frame generation preset may not apply to the mod.
 - FSR frame generation 3×–6× blends very fast effects (e.g. the tau cannon beam can appear doubled in generated
   frames).
-- **Overlays do not work with frame generation.** With frame generation on, the mod shows the frames itself
-  (`bms_dlss_helper.exe`), not the game, so overlays that draw into the game's image are not visible: Steam overlay,
-  RivaTuner / MSI Afterburner (RTSS) on-screen display, DXVK HUD, OBS "game capture" (use window or display capture).
-  For an FPS readout use the mod's own counter (menu, or `[menu] FpsCounter=1`). With frame generation off overlays
-  work as usual.
+- **Overlays do not work with frame generation:** RivaTuner / MSI Afterburner (RTSS) on-screen display, DXVK HUD and
+  OBS "game capture". With frame generation on, the mod shows the frames itself (`bms_dlss_helper.exe`), not the game,
+  so overlays that draw into the game's image are not visible. Instead: for an FPS readout use the mod's own counter
+  (menu, or `[menu] FpsCounter=1`), in OBS use window or display capture; a frame rate limit set in RTSS still limits
+  the game's real frames. With frame generation off these overlays work as usual. The Steam overlay works since 1.2.6
+  (see below).
 - The steadier frame pacing needs an NVIDIA GPU and administrator rights (`[fg] GamePresentPriority`). Without them
   frames are shown much as in earlier versions (measured only with a target above the refresh rate).
 - At a game resolution other than the desktop, frame generation works only if it is on at game start (turned on while
@@ -172,24 +176,45 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   (including the steadier pacing without administrator rights at the default cap). Slow PCs were only emulated (fewer
   CPU cores, paused helper).
 - A game that does not respond (long loading) is minimized late after Alt+Tab; its last image stays until then.
-- **HDR output is not supported yet.** DXVK HDR-mod: the upscaler and frame generation work in 8-bit SDR, so with
-  Windows HDR on, values above SDR white are clipped in the upscaled scene and in generated frames. NVIDIA DLSS frame
-  generation cannot produce frames in HDR-mod's scRGB format at all; HDR output for upscaling and FSR frame generation
-  is being worked on. With the
-  back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental
-  `[debug] HdrSdrEncode=1` brings it close to normal without frame generation. HDR output was not tested.
+- **HDR output is not supported yet.** DXVK HDR-mod: since 1.2.6 DLSS / FSR keep the precision of the upgraded format
+  (`[bridge] HighPrecision=1`), so dark areas no longer band. Frame generation still works with 8-bit SDR frames: with
+  it on, the shown image is 8-bit again (dark areas can band, values above SDR white are clipped). NVIDIA DLSS frame
+  generation cannot produce frames in HDR-mod's scRGB format at all; HDR output for FSR frame generation is being
+  worked on. With the back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the
+  experimental `[debug] HdrSdrEncode=1` brings it close to normal without frame generation. HDR output was not tested.
 - Thin shiny edges (e.g. on the weapon) can shimmer slightly with DLSS / FSR; without them they show aliasing instead.
-- Animated water surfaces look smeared with FSR, and slightly with DLSS preset K (preset L keeps them closer to the
-  original). The water animation has no motion vectors, so the upscaler averages it over several frames.
-- With ReShade for Direct3D 9 in front of the mod and FSR frame generation (also FSR adaptive while it generates frames), the HUD and
-  crosshair leave ghost copies in generated frames (see "ReShade"). DLSS frame generation is not affected.
-- Steam overlay with frame generation: Shift+Tab pauses the game and shows the cursor, but the overlay itself is not
-  visible (see "Overlays" above). Close it with Shift+Tab again.
+- Animated water surfaces are much less smeared since 1.2.6, but with FSR still a little softer than without the mod
+  (the water animation has no motion vectors). Checked on a few places only; other kinds of water (Xen, Blue Shift)
+  were not checked.
+- With ReShade for Direct3D 9 and FSR frame generation, some effects (e.g. Daltonize, DisplayDepth with blending,
+  depth of field) can leave a faint coloured fringe next to the crosshair, and UIMask a faint halo around the HUD (see
+  "ReShade").
+- **Steam overlay with frame generation** (Shift+Tab, since 1.2.6): while the overlay is open the game is shown without
+  frame generation, capped at the frame generation output target; frame generation comes back about a second after
+  closing it (`[fg] OverlayFallback=1`). Steam notifications and the Steam FPS counter are still not visible with
+  frame generation on.
 - Security-camera monitors: ghost trails behind objects moving in the camera image were reported but could not be
   reproduced; the grain and image changes are fixed in 1.2.5. If you still see trails, please report the place.
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.2.6**
+- The Steam overlay (Shift+Tab) now works with frame generation. While it is open, the game is shown without frame
+  generation (capped at the frame generation output target); frame generation comes back about a second after
+  closing it (`[fg] OverlayFallback=1`, default; `0` = as in 1.2.5). Steam notifications and the Steam FPS counter
+  are still not visible with frame generation on.
+- Animated water surfaces are much less smeared with FSR (`[upscale] WaterReactive=0.9`, default; `0` = as in 1.2.5)
+  and with DLSS, mostly preset K (`[upscale] WaterDlss=1`, default; `0` = as in 1.2.5). With FSR without frame
+  generation this costs about 3 % frame rate.
+- DXVK HDR-mod with DLSS / FSR: no more banding in dark areas (GitHub #1). The scene now goes to the upscaler and back
+  in 16-bit float instead of 8-bit, for all upgraded formats including `rgba16_unorm` (`[bridge] HighPrecision=1`,
+  default; `0` = as in 1.2.5). Nothing changes with the game's own DXVK. Frame generation still gets 8-bit frames.
+- ReShade for Direct3D 9 with FSR frame generation (also FSR adaptive while it generates frames): the HUD and
+  crosshair no longer leave ghost copies in generated frames, and the ReShade effects stay in them (GitHub #2,
+  `[fg] HudLessReShade=2`, new default; `0` = as in 1.2.5). The old value `1` never removed the HUD and is now read
+  as `2`.
+- With ReShade effects on, the mod no longer mistakes ReShade's own drawing for the game's (this could put the end of
+  the scene and the texture sharpness adjustment in the wrong place).
 **1.2.5**
 - ReShade for Direct3D 9: the image in motion is no longer worse (crosshair ghosting, smeared FSR). ReShade replaces
   the game's depth buffer with its own readable one and the mod did not pass that depth to DLSS / FSR.
@@ -279,7 +304,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.2.0 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.2.6 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -352,7 +377,7 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 
 ## Doporučené nastavení
 - **Obraz:** preset K nativně (DLAA) nebo se supersamplem 4/3–1,5×. Preset L (experimentální) při 2× dává
-  nejklidnější ploty, ale je dražší; K o něco víc vyhlazuje vodu a animované plochy než L. S Frame Generation
+  nejklidnější ploty, ale je dražší; K o něco víc vyhlazuje některé animované plochy než L. S Frame Generation
   používej K.
 - **Frame Generation:** monitor 144–165 Hz: 2× nebo Auto. 240 Hz a víc: 3×–4× nebo Auto. Vyšší násobek = méně
   skutečných snímků a delší odezva – Auto drží skutečné snímky co nejvýš.
@@ -407,9 +432,14 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   na každý snímek (0,7 ms bez frame generation, 1,7 ms s ní), ne modu. Každý zapnutý efekt stojí ještě něco navíc.
   V adaptivních režimech frame generation pak může generátor naskočit dřív. Výkon bere i ReShade pro Vulkan, a to
   i ve chvíli, kdy jeho efekty s frame generation nejsou vidět.
-- **Omezení:** s frame generation se obraz bez HUD nepoužije, když je ReShade před modem (`[fg] HudLessReShade=0`,
-  HUD se pak ve vygenerovaných snímcích pohybuje se scénou). Overlay ReShade (Home) je i ve vygenerovaných snímcích.
-  Efekty z hloubky mohou mírně blikat (jitter DLSS). Ostření v ReShade se sčítá s ostřením modu (`[upscale]`).
+- **HUD s FSR Frame Generation:** od 1.2.6 mod skládá obraz bez HUD i s efekty ReShade (`[fg] HudLessReShade=2`,
+  výchozí), takže HUD a zaměřovač zůstávají ve vygenerovaných snímcích ostré (FSR 2×–6× i FSR adaptivní). Efekty,
+  které mění barvu HUD jinak než barvu scény (např. Daltonize, DisplayDepth s prolnutím, hloubka ostrosti, některé
+  barevné úpravy), mohou vedle zaměřovače nechat slabý barevný lem. UIMask s rozšířenou nebo rozmazanou maskou nechá
+  kolem HUD slabou svatozář. DLSS Frame Generation tento obraz nepoužívá (jako v 1.2.5) a netýká se jí to.
+  `HudLessReShade=0` = jako v 1.2.5 (HUD s FSR Frame Generation duchuje).
+- **Omezení:** overlay ReShade (Home) je i ve vygenerovaných snímcích. Efekty z hloubky mohou mírně blikat (jitter
+  DLSS). Ostření v ReShade se sčítá s ostřením modu (`[upscale]`).
 - **Odebrání:** `uninstall.bat` vrátí klíče `[PROXY]` do původního stavu (ReShade pak zase spouští hru na Direct3D 9
   Windows). Se zapojeným ReShade **neodebere** mod ani „Ověřit integritu souborů“ ve Steamu – ReShade dál načítá
   `bms_dlss_d3d9.dll`. Ručně: v `bin\ReShade.ini` nastav `EnableProxyLibrary=0` a `ProxyLibrary=` (prázdné), pak smaž
@@ -425,10 +455,11 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   se na mod nemusí uplatnit.
 - FSR Frame Generation 3×–6× velmi rychlé efekty prolíná (paprsek tau kanónu může být v generovaných snímcích
   dvakrát).
-- **Overlaye s Frame Generation nefungují.** Se zapnutou Frame Generation snímky zobrazuje mod
-  (`bms_dlss_helper.exe`), ne hra, takže overlaye kreslené do obrazu hry nejsou vidět: Steam overlay, OSD RivaTuneru /
-  MSI Afterburneru (RTSS), HUD DXVK, OBS „game capture“ (použij záchyt okna nebo monitoru). FPS ukáže vlastní ukazatel
-  modu (menu, nebo `[menu] FpsCounter=1`). S vypnutou Frame Generation overlaye fungují normálně.
+- **S Frame Generation nefungují overlaye:** OSD RivaTuneru / MSI Afterburneru (RTSS), HUD DXVK a OBS „game
+  capture“. Se zapnutou Frame Generation snímky zobrazuje mod (`bms_dlss_helper.exe`), ne hra, takže overlaye kreslené
+  do obrazu hry nejsou vidět. Místo nich: FPS ukáže vlastní ukazatel modu (menu, nebo `[menu] FpsCounter=1`), v OBS
+  použij záchyt okna nebo monitoru; limit snímků nastavený v RTSS dál omezuje skutečné snímky hry. S vypnutou Frame
+  Generation tyto overlaye fungují normálně. Steam overlay od 1.2.6 funguje (viz níže).
 - Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce (`[fg] GamePresentPriority`). Bez nich se snímky
   zobrazují zhruba jako v dřívějších verzích (měřeno jen s cílem nad obnovovací frekvencí).
 - V jiném rozlišení hry než plocha jde Frame Generation jen tehdy, když je zapnutá při startu hry (zapnutá za hry
@@ -444,24 +475,41 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   (nekontrolováno na obrazovce), účet Windows bez práv správce (i rovnoměrnější snímky bez práv správce s výchozím
   stropem). Pomalá PC byla jen napodobena (méně jader CPU, pozastavený helper).
 - Hra, která zrovna neodpovídá (dlouhé načítání), se po Alt+Tabu minimalizuje pozdě; do té doby je vidět její obraz.
-- **HDR výstup zatím není podporovaný.** DXVK HDR-mod: upscaler i Frame Generation pracují v 8bitovém SDR, takže se
-  zapnutým HDR ve Windows se hodnoty nad bílou SDR v upscalované scéně a v generovaných snímcích oříznou. DLSS Frame
-  Generation od NVIDIA snímky ve formátu scRGB z HDR-modu vůbec neumí; HDR výstup pro upscaling a FSR Frame Generation
-  se připravuje. S upgradem
-  backbufferu a vypnutým HDR ve Windows je obraz tmavší, i bez modu; pokusné `[debug] HdrSdrEncode=1` ho bez Frame
-  Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
+- **HDR výstup zatím není podporovaný.** DXVK HDR-mod: od 1.2.6 si DLSS / FSR zachovají přesnost povýšeného formátu
+  (`[bridge] HighPrecision=1`), takže tmavé plochy už nejsou pruhované. Frame Generation dál pracuje s 8bitovými
+  snímky SDR: když je zapnutá, zobrazený obraz je zase 8bitový (tmavé plochy mohou být pruhované, hodnoty nad bílou SDR
+  se oříznou). DLSS Frame Generation od NVIDIA snímky ve formátu scRGB z HDR-modu vůbec neumí; HDR výstup pro FSR
+  Frame Generation se připravuje. S upgradem backbufferu a vypnutým HDR ve Windows je obraz tmavší, i bez modu;
+  pokusné `[debug] HdrSdrEncode=1` ho bez Frame Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
 - Tenké lesklé hrany (např. na zbrani) se s DLSS / FSR mohou mírně mihotat; bez nich je tam místo toho aliasing.
-- Animovaná vodní hladina je s FSR rozmazaná, s DLSS presetem K mírně (preset L ji drží blíž originálu). Animace vody
-  nemá pohybové vektory, takže ji upscaler průměruje přes několik snímků.
-- S ReShade pro Direct3D 9 před modem a FSR Frame Generation (i FSR adaptivní, když generuje) HUD a zaměřovač ve vygenerovaných snímcích
-  duchují (viz „ReShade“). DLSS Frame Generation se to netýká.
-- Steam overlay s Frame Generation: Shift+Tab hru pozastaví a ukáže kurzor, ale overlay samotný není vidět (viz
-  „Overlaye“ výše). Zavře se znovu Shift+Tab.
+- Animovaná vodní hladina je od 1.2.6 výrazně méně rozmazaná, s FSR ale pořád o něco měkčí než bez modu (animace vody
+  nemá pohybové vektory). Ověřeno jen na několika místech; jiné druhy vody (Xen, Blue Shift) ověřené nejsou.
+- S ReShade pro Direct3D 9 a FSR Frame Generation mohou některé efekty (např. Daltonize, DisplayDepth s prolnutím,
+  hloubka ostrosti) nechat vedle zaměřovače slabý barevný lem a UIMask slabou svatozář kolem HUD (viz „ReShade“).
+- **Steam overlay s Frame Generation** (Shift+Tab, od 1.2.6): dokud je overlay otevřený, hra se zobrazuje bez Frame
+  Generation se stropem podle výstupu Frame Generation; Frame Generation se vrátí asi sekundu po zavření
+  (`[fg] OverlayFallback=1`). Oznámení Steamu a počítadlo FPS Steamu se zapnutou Frame Generation pořád vidět nejsou.
 - Monitory bezpečnostních kamer: hlášené stopy za pohybujícími se objekty v obraze kamery se nepodařilo vyvolat;
   zrnění a změny obrazu jsou opravené v 1.2.5. Pokud stopy pořád vidíš, napiš prosím, na kterém místě.
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.2.6**
+- Steam overlay (Shift+Tab) funguje i s Frame Generation. Dokud je otevřený, hra se zobrazuje bez Frame Generation
+  (se stropem podle výstupu Frame Generation); Frame Generation se vrátí asi sekundu po zavření
+  (`[fg] OverlayFallback=1`, výchozí; `0` = jako v 1.2.5). Oznámení Steamu a počítadlo FPS Steamu se zapnutou Frame
+  Generation pořád vidět nejsou.
+- Animovaná vodní hladina je výrazně méně rozmazaná s FSR (`[upscale] WaterReactive=0.9`, výchozí; `0` = jako
+  v 1.2.5) i s DLSS, hlavně s presetem K (`[upscale] WaterDlss=1`, výchozí; `0` = jako v 1.2.5). S FSR bez Frame
+  Generation to stojí asi 3 % FPS.
+- DXVK HDR-mod s DLSS / FSR: tmavé plochy už nejsou pruhované (GitHub #1). Scéna jde do upscaleru a zpět v 16bitových
+  číslech s plovoucí čárkou místo 8 bitů, pro všechny povýšené formáty včetně `rgba16_unorm` (`[bridge] HighPrecision=1`,
+  výchozí; `0` = jako v 1.2.5). Se standardním DXVK hry se nic nemění. Frame Generation dál dostává 8bitové snímky.
+- ReShade pro Direct3D 9 s FSR Frame Generation (i FSR adaptivní, když generuje): HUD a zaměřovač už ve vygenerovaných
+  snímcích neduchují a efekty ReShade v nich zůstávají (GitHub #2, `[fg] HudLessReShade=2`, nově výchozí; `0` = jako
+  v 1.2.5). Stará hodnota `1` HUD nikdy neodstranila a teď se čte jako `2`.
+- Se zapnutými efekty ReShade si mod už neplete vlastní kreslení ReShade s kreslením hry (mohl tak špatně určit konec
+  scény a úpravu ostrosti textur).
 **1.2.5**
 - ReShade pro Direct3D 9: obraz v pohybu už není horší (duchy kříže, rozmazané FSR). ReShade nahrazuje hloubku hry
   vlastní, čitelnou pro efekty, a mod tuto hloubku DLSS / FSR nepředával.

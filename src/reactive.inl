@@ -25,6 +25,8 @@
 // Cena: jedno prepnuti cile + ~10 stavu a draw navic na kazdy pruhledny draw (a nepruhledny po nem). V casti B se
 // kresli do sub-rectu (viewport hry), most kopiruje jen render.
 
+#include "water_kill_ps.h"  // kWaterKillPs (src/shaders/water.hlsl)
+
 static IDirect3DTexture9* g_rmTex;
 static IDirect3DSurface9* g_rmRT;
 static UINT g_rmW, g_rmH;
@@ -39,7 +41,7 @@ static bool g_rmLoggedArm, g_rmLoggedFirst, g_rmLoggedGlass;
 static IDirect3DSurface9* g_rmLastDS;  // depth-stencil sceny minuleho snimku (jen identita; g_sceneDS se nuluje v Present)
 // Statistika intervalu radku "vykon" (RmPerf)
 static struct {
-    unsigned frames, masked, add, alpha, clear, decal, modulate, mrt, fail, glass, screen;
+    unsigned frames, masked, add, alpha, clear, decal, modulate, mrt, fail, glass, screen, water, resolve;
     uint64_t qpc;
 } g_rmSt;
 
@@ -118,12 +120,124 @@ static inline void ScrSetPs(IDirect3DDevice9* d, IDirect3DPixelShader9* ps) {
     else d->SetPixelShader(ps);
 }
 
-// Maska se kresli a posila: maska reaktivity nebo zive obrazovky
-static inline bool RmWanted() { return g_rmOn || g_cfg.liveScreens; }
+// Vodni hladina ([upscale] WaterReactive > 0): pixel shader vody posouva normalove mapy a micha odraz s lomem, plocha
+// hladiny ale ma jen MV kamery. DLSS / FSR proto menici se obsah prumeruji a hladina se rozmaze. Draw s pixel shaderem
+// vody (poznany podle jmen v CTAB: sampler odrazu nebo konstanty vodni mlhy; WtrNotePs z H_CreatePS) se zopakuje do
+// masky s vlastnim PS jako RGBA = WaterReactive (vsechny ctyri kanaly stejne, vzdy < 0.99, aby se nepletl s zivou
+// obrazovkou). Helper hodnotu preda FSR jako reactive (mene historie, vyhlazeni hran zustava); s DLSS
+// ([upscale] WaterDlss) da pixelum hladiny MV mimo obraz jako zivym obrazovkam (presety K / L / M masku neberou).
+// Kresli se jen pro upscaler, ktery hladinu pouzije (g_wtrFrame).
+// Aktualni PS hry se sleduje v H_SetPS (g_wtrBound); tabulka shaderu vody se cte bez zamku.
+static std::atomic<void*> g_wtrPs[64];
+static std::atomic<int> g_wtrHi;  // pocet pouzitych mist tabulky (horni mez)
+static std::mutex g_wtrMx;        // zapis do tabulky + mnozina vypsanych shaderu
+static std::unordered_set<std::string> g_wtrLoggedTxt;
+static bool g_wtrBound;           // hra ma nastaveny PS vody
+static IDirect3DPixelShader9* g_wtrConstPs;
+static bool g_wtrLogged;
+// Zakryti hladiny: draw vody jde v poradi hry pred modely a predmety, ktere ji pak zakryji (hloubka sceny v te chvili
+// jeste neni hotova), a nulovat masku kazdym pozdejsim nepruhlednym draw je drahe. Hladina se proto do masky kresli
+// s vlastni hloubkou (textura INTZ velikosti sceny, test hloubky jen mezi fragmenty vody) a na konci sceny jeden pruchod
+// pres celou masku (WtrResolve, src/shaders/water.hlsl) vynuluje pixely, kde je v hotove hloubce sceny neco bliz nez
+// hladina. Bez INTZ nebo s [debug] WaterOcclusion=0: test proti hloubce sceny v okamziku draw (to, co hladinu zakryje
+// pozdeji, v masce zustane).
+static IDirect3DTexture9* g_wtrZTex;
+static IDirect3DSurface9* g_wtrZ;
+static bool g_wtrZBroken;         // INTZ nejde vytvorit -> do Resetu bez vlastni hloubky
+static bool g_wtrZCleared;        // od nabiti masky uz vlastni hloubka smazana
+static unsigned g_wtrZDraws;      // draw hladiny s vlastni hloubkou od nabiti masky
+static IDirect3DPixelShader9* g_wtrKillPs;
+static bool g_wtrResolveLogged;
+
+static bool g_wtrFrame;           // tento snimek se hladina do masky kresli (podle beziciho upscaleru, RmOnZClear)
+
+static inline bool WtrOn() { return g_cfg.waterReactive > 0.0f || g_cfg.waterDlss; }
+// Hodnota hladiny v masce: sila pro FSR; s vypnutym WaterReactive (jen DLSS) pevna znacka
+static inline float WtrValue() { return g_cfg.waterReactive > 0.0f ? g_cfg.waterReactive : 0.5f; }
+
+static void WtrNotePs(void* ps, const DWORD* code) {
+    if (!ps || !code || (code[0] >> 16) != 0xFFFF) return;
+    const std::string t = ParseShader(code).text + " ";
+    // Voda Source / Black Mesa: sampler odrazu, nebo konstanty vodni mlhy / meritka odrazu a lomu. Obecny lom (sklo,
+    // horky vzduch) ma jen RefractSampler + g_RefractTint a vodou neni.
+    const bool hit = t.find(" ReflectSampler=") != std::string::npos || t.find(" g_WaterFogColor=") != std::string::npos ||
+                     t.find(" g_ReflectRefractScale=") != std::string::npos;
+    std::lock_guard<std::mutex> lk(g_wtrMx);
+    int freeSlot = -1, at = -1;
+    const int hi = g_wtrHi.load(std::memory_order_relaxed);
+    for (int i = 0; i < hi; ++i) {
+        void* v = g_wtrPs[i].load(std::memory_order_relaxed);
+        if (v == ps) at = i;
+        else if (!v && freeSlot < 0) freeSlot = i;
+    }
+    if (!hit) {
+        if (at >= 0) g_wtrPs[at].store(nullptr, std::memory_order_relaxed);  // adresa po uvolnenem shaderu vody
+        return;
+    }
+    if (at < 0) {
+        if (freeSlot < 0 && hi < 64) {
+            freeSlot = hi;
+            g_wtrHi.store(hi + 1, std::memory_order_release);
+        }
+        if (freeSlot >= 0) g_wtrPs[freeSlot].store(ps, std::memory_order_release);
+    }
+    if (g_wtrLoggedTxt.size() < 24 && g_wtrLoggedTxt.insert(t).second)
+        Log("vodni hladina: pixel shader vody %s%s", t.c_str(), at < 0 && freeSlot < 0 ? " (tabulka plna)" : "");
+}
+
+// H_SetPS (hlavni zarizeni): je nastaveny PS shader vody?
+static inline void WtrOnSetPs(void* ps) {
+    bool b = false;
+    if (ps) {
+        const int hi = g_wtrHi.load(std::memory_order_acquire);
+        for (int i = 0; i < hi && !b; ++i) b = g_wtrPs[i].load(std::memory_order_relaxed) == ps;
+    }
+    g_wtrBound = b;
+}
+
+// ps_2_0: def c0, w, w, w, w; mov oC0, c0 (w = WaterReactive)
+static IDirect3DPixelShader9* WtrConstPs(IDirect3DDevice9* d) {
+    if (g_wtrConstPs) return g_wtrConstPs;
+    DWORD w;
+    const float f = WtrValue();
+    memcpy(&w, &f, sizeof w);
+    const DWORD code[] = {0xFFFF0200, 0x05000051, 0xA00F0000, w, w, w, w, 0x02000001, 0x800F0800, 0xA0E40000, 0x0000FFFF};
+    if (FAILED(o_CreatePS ? o_CreatePS(d, code, &g_wtrConstPs) : d->CreatePixelShader(code, &g_wtrConstPs)))
+        g_wtrConstPs = nullptr;
+    return g_wtrConstPs;
+}
+
+static bool WtrEnsureZ(IDirect3DDevice9* d, UINT w, UINT h) {
+    if (g_wtrZBroken || !w || !h) return false;
+    if (g_wtrZ) return true;
+    HRESULT hr = d->CreateTexture(w, h, 1, D3DUSAGE_DEPTHSTENCIL, (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z'),
+                                  D3DPOOL_DEFAULT, &g_wtrZTex, nullptr);
+    if (SUCCEEDED(hr) && g_wtrZTex) hr = g_wtrZTex->GetSurfaceLevel(0, &g_wtrZ);
+    if (FAILED(hr) || !g_wtrZ) {
+        if (g_wtrZTex) g_wtrZTex->Release();
+        g_wtrZTex = nullptr;
+        g_wtrZ = nullptr;
+        g_wtrZBroken = true;
+        Log("WARN: vodni hladina: hloubka %ux%u INTZ nejde vytvorit (0x%08X) - hladina v masce bez zakryti pozdejsimi "
+            "draw", w, h, (unsigned)hr);
+        return false;
+    }
+    Log("vodni hladina: vlastni hloubka %ux%u INTZ vytvorena", w, h);
+    return true;
+}
+
+// Maska se kresli a posila: maska reaktivity, zive obrazovky nebo vodni hladina
+static inline bool RmWanted() { return g_rmOn || g_cfg.liveScreens || WtrOn(); }
 
 static void RmReleaseTargets() {
     if (g_rmRT) g_rmRT->Release();
     if (g_rmTex) g_rmTex->Release();
+    if (g_wtrZ) g_wtrZ->Release();
+    if (g_wtrZTex) g_wtrZTex->Release();
+    g_wtrZ = nullptr;
+    g_wtrZTex = nullptr;
+    g_wtrZCleared = false;
+    g_wtrZDraws = 0;
     g_rmRT = nullptr;
     g_rmTex = nullptr;
     g_rmW = g_rmH = 0;
@@ -169,13 +283,19 @@ static inline void RmOnZClear(IDirect3DDevice9* d) {
     g_rmArmed = true;
     g_rmCleared = g_rmDirty = false;
     g_rmDraws = 0;
+    g_wtrZCleared = false;
+    g_wtrZDraws = 0;
+    {
+        const int up = Interop_ActiveUpscaler(nullptr);
+        g_wtrFrame = up == BMSD_UPSCALER_FSR ? g_cfg.waterReactive > 0.0f : up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss;
+    }
     if (!g_rmLoggedArm) {
         g_rmLoggedArm = true;
         Log("maska reaktivity: prvni nabiti (mazani hloubky sceny %p, draw %u snimku)", (void*)sds, g_drawSeq);
     }
 }
 
-enum { RM_NONE = 0, RM_ADD = 1, RM_ALPHA = 2, RM_CLEAR = 3, RM_SCREEN = 4 };
+enum { RM_NONE = 0, RM_ADD = 1, RM_ALPHA = 2, RM_CLEAR = 3, RM_SCREEN = 4, RM_WATER = 5 };
 
 static inline DWORD RmGetRS(IDirect3DDevice9* d, D3DRENDERSTATETYPE st) {
     DWORD v = 0;
@@ -190,6 +310,7 @@ static inline int RmClassify(IDirect3DDevice9* d) {
         return RM_NONE;
     // Otevreny okluzni dotaz hry: replay do masky by mu pricetl vzorky podruhe
     if (g_nOcclOpen > 0) return RM_NONE;
+    if (g_wtrBound && g_wtrFrame) return RM_WATER;  // vodni hladina (nepruhledna i michana)
     if (!g_rsAlphaBlend) {
         if (g_cfg.liveScreens && ScrIsLiveDraw(d)) return RM_SCREEN;
         // Jen zive obrazovky (bez masky reaktivity): nulovat jen zbrani v ruce (viewport Z 0..0.1). Nulovani kazdym
@@ -237,8 +358,12 @@ struct RmSaved {
     D3DVIEWPORT9 vp;
     RECT sc;
     DWORD cw, zw, ab, sb, db, bop, sep, sba, dba, bopa, sp, sf, szf, ccwp, ccwf, ccwzf;
-    DWORD fog, at;                // RM_SCREEN
-    IDirect3DPixelShader9* ps;    // RM_SCREEN: pixel shader hry (drzena reference do RmEnd)
+    bool wz;                      // RM_WATER: kresli se s vlastni hloubkou hladiny
+    DWORD se;                     // RM_WATER s vlastni hloubkou: STENCILENABLE hry
+    DWORD srgb;                   // RM_WATER: SRGBWRITEENABLE hry
+    IDirect3DSurface9* ds;        // RM_WATER s vlastni hloubkou: hloubka hry (jen ukazatel)
+    DWORD fog, at;                // RM_SCREEN, RM_WATER
+    IDirect3DPixelShader9* ps;    // RM_SCREEN, RM_WATER: pixel shader hry (drzena reference do RmEnd)
 };
 
 static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
@@ -251,6 +376,7 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
     if (!RmEnsure(d, g_sceneW, g_sceneH)) return false;
     s.ps = nullptr;
     if (kind == RM_SCREEN && !ScrWhitePs(d)) return false;
+    if (kind == RM_WATER && !WtrConstPs(d)) return false;
     if (FAILED(d->GetViewport(&s.vp))) return false;
     d->GetScissorRect(&s.sc);
     s.cw = RmGetRS(d, D3DRS_COLORWRITEENABLE);
@@ -276,10 +402,20 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
         d->SetScissorRect(&s.sc);
         return false;
     }
+    s.wz = false;
+    if (kind == RM_WATER && g_cfg.waterOccl && g_ds && WtrEnsureZ(d, g_sceneW, g_sceneH)) {
+        s.ds = g_ds;
+        if (SUCCEEDED(o_SetDS(d, g_wtrZ))) s.wz = true;
+        else o_SetDS(d, s.ds);
+    }
     if (!g_rmCleared) {
         // SetRenderTarget nastavil viewport na cely cil -> Clear smaze celou masku
         o_Clear(d, 0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
         g_rmCleared = true;
+    }
+    if (s.wz && !g_wtrZCleared) {
+        o_Clear(d, 0, nullptr, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        g_wtrZCleared = true;
     }
     o_SetViewport(d, &s.vp);  // SetRenderTarget(0) viewport i scissor resetoval
     d->SetScissorRect(&s.sc);
@@ -307,6 +443,25 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
         o_SetRenderState(d, D3DRS_FOGENABLE, FALSE);
         o_SetRenderState(d, D3DRS_ALPHATESTENABLE, FALSE);
         ScrSetPs(d, g_scrWhitePs);
+    } else if (kind == RM_WATER) {
+        // draw hladiny s vlastnim PS: RGBA = WaterReactive, bez michani (hodnota se nescita s tim, co uz v masce je)
+        s.fog = RmGetRS(d, D3DRS_FOGENABLE);
+        s.at = RmGetRS(d, D3DRS_ALPHATESTENABLE);
+        d->GetPixelShader(&s.ps);
+        o_SetRenderState(d, D3DRS_COLORWRITEENABLE, 0xF);
+        o_SetRenderState(d, D3DRS_ALPHABLENDENABLE, FALSE);
+        o_SetRenderState(d, D3DRS_FOGENABLE, FALSE);
+        o_SetRenderState(d, D3DRS_ALPHATESTENABLE, FALSE);
+        // hodnota masky je linearni cislo, ne barva: bez prevodu na sRGB (hra ho ma pri kresleni sceny zapnuty)
+        s.srgb = RmGetRS(d, D3DRS_SRGBWRITEENABLE);
+        o_SetRenderState(d, D3DRS_SRGBWRITEENABLE, FALSE);
+        if (s.wz) {
+            // vlastni hloubka: zapis zapnout, stencil hry vypnout (stencil vlastni hloubky nema obsah hry)
+            s.se = RmGetRS(d, D3DRS_STENCILENABLE);
+            o_SetRenderState(d, D3DRS_ZWRITEENABLE, TRUE);
+            o_SetRenderState(d, D3DRS_STENCILENABLE, FALSE);
+        }
+        ScrSetPs(d, g_wtrConstPs);
     } else {  // RM_CLEAR
         o_SetRenderState(d, D3DRS_COLORWRITEENABLE, 0xF);
         o_SetRenderState(d, D3DRS_ALPHABLENDENABLE, TRUE);
@@ -320,6 +475,11 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
 
 static void RmEnd(IDirect3DDevice9* d, int kind, const RmSaved& s) {
     o_SetRT(d, 0, g_sceneRT);
+    if (s.wz) {
+        o_SetDS(d, s.ds);
+        o_SetRenderState(d, D3DRS_STENCILENABLE, s.se);
+        ++g_wtrZDraws;
+    }
     o_SetViewport(d, &s.vp);
     d->SetScissorRect(&s.sc);
     o_SetRenderState(d, D3DRS_COLORWRITEENABLE, s.cw);
@@ -336,6 +496,13 @@ static void RmEnd(IDirect3DDevice9* d, int kind, const RmSaved& s) {
         o_SetRenderState(d, D3DRS_DESTBLENDALPHA, s.dba);
         o_SetRenderState(d, D3DRS_BLENDOPALPHA, s.bopa);
     } else if (kind == RM_SCREEN) {
+        o_SetRenderState(d, D3DRS_FOGENABLE, s.fog);
+        o_SetRenderState(d, D3DRS_ALPHATESTENABLE, s.at);
+        ScrSetPs(d, s.ps);
+        if (s.ps) s.ps->Release();
+    } else if (kind == RM_WATER) {
+        o_SetRenderState(d, D3DRS_SRGBWRITEENABLE, s.srgb);
+        o_SetRenderState(d, D3DRS_ALPHABLENDENABLE, s.ab);
         o_SetRenderState(d, D3DRS_FOGENABLE, s.fog);
         o_SetRenderState(d, D3DRS_ALPHATESTENABLE, s.at);
         ScrSetPs(d, s.ps);
@@ -364,16 +531,23 @@ static inline void RmReplay(IDirect3DDevice9* d, F draw) {
         if (kind == RM_CLEAR) {
             ++g_rmSt.clear;
         } else {
-            g_rmDirty = true;
+            // hladinu s vlastni hloubkou zakryje pruchod na konci sceny (i zbrani v ruce): nulovani kvuli ni netreba
+            if (!(kind == RM_WATER && s.wz)) g_rmDirty = true;
             ++g_rmDraws;
-            ++(kind == RM_ADD ? g_rmSt.add : kind == RM_SCREEN ? g_rmSt.screen : g_rmSt.alpha);
+            ++(kind == RM_ADD ? g_rmSt.add : kind == RM_SCREEN ? g_rmSt.screen : kind == RM_WATER ? g_rmSt.water : g_rmSt.alpha);
+            if (kind == RM_WATER && !g_wtrLogged) {
+                g_wtrLogged = true;
+                Log("vodni hladina: prvni draw hladiny do masky (hodnota %.2f, michani hry %d, viewport %u,%u %ux%u, %s)",
+                    WtrValue(), (int)(s.ab != 0), (unsigned)s.vp.X, (unsigned)s.vp.Y, (unsigned)s.vp.Width,
+                    (unsigned)s.vp.Height, s.wz ? "vlastni hloubka" : "hloubka sceny v okamziku draw");
+            }
             if (kind == RM_SCREEN && !g_scrLogged) {
                 g_scrLogged = true;
                 Log("zive obrazovky: prvni draw obrazovky do masky (textura %p = cil jineho pohledu, viewport %u,%u "
                     "%ux%u)", (void*)g_tex4[0], (unsigned)s.vp.X, (unsigned)s.vp.Y, (unsigned)s.vp.Width,
                     (unsigned)s.vp.Height);
             }
-            if (kind != RM_SCREEN && !g_rmLoggedFirst) {
+            if (kind != RM_SCREEN && kind != RM_WATER && !g_rmLoggedFirst) {
                 g_rmLoggedFirst = true;
                 Log("maska reaktivity: prvni %s draw do masky (cil %p %ux%u, viewport %u,%u %ux%u)",
                     kind == RM_ADD ? "aditivni" : "pruhledny", (void*)g_rmRT, g_rmW, g_rmH, (unsigned)s.vp.X,
@@ -381,6 +555,97 @@ static inline void RmReplay(IDirect3DDevice9* d, F draw) {
             }
         }
     }
+    QueryPerformanceCounter(&t1);
+    g_rmSt.qpc += (uint64_t)(t1.QuadPart - t0.QuadPart);
+}
+
+// Konec sceny (ScenePrep): vynulovat masku tam, kde hladinu zakryva neco blizsiho v hotove hloubce sceny. Stav hry se
+// uklada a vraci jako u davky MV objektu (state block + cile, viewport, scissor; hooky behem toho jen propousteji).
+static void WtrResolve(IDirect3DDevice9* d) {
+    if (!g_wtrZDraws || !g_rmRT || !g_rmCleared || !g_wtrZTex || !g_sceneDS) return;
+    if (!g_wtrKillPs) {
+        if (FAILED(o_CreatePS ? o_CreatePS(d, (const DWORD*)kWaterKillPs, &g_wtrKillPs)
+                              : d->CreatePixelShader((const DWORD*)kWaterKillPs, &g_wtrKillPs)))
+            g_wtrKillPs = nullptr;
+        if (!g_wtrKillPs) {
+            if (!g_wtrResolveLogged) {
+                g_wtrResolveLogged = true;
+                Log("WARN: vodni hladina: shader pruchodu zakryti nejde vytvorit - hladina v masce bez zakryti");
+            }
+            return;
+        }
+    }
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    g_omGuardThread = GetCurrentThreadId();
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &sb)) || !sb) {
+        g_omGuardThread = 0;
+        ++g_rmSt.fail;
+        return;
+    }
+    IDirect3DSurface9* oldRT[4] = {};
+    IDirect3DSurface9* oldDS = nullptr;
+    for (DWORD i = 0; i < 4; ++i)
+        if (FAILED(d->GetRenderTarget(i, &oldRT[i]))) oldRT[i] = nullptr;
+    if (FAILED(d->GetDepthStencilSurface(&oldDS))) oldDS = nullptr;
+    D3DVIEWPORT9 oldVP = {};
+    const bool haveVP = SUCCEEDED(d->GetViewport(&oldVP));
+    RECT oldSc = {};
+    const bool haveSc = SUCCEEDED(d->GetScissorRect(&oldSc));
+    bool ok = oldRT[0] != nullptr;
+    if (ok) {
+        for (DWORD i = 3; i >= 1; --i)
+            if (oldRT[i]) o_SetRT(d, i, nullptr);
+        ok = SUCCEEDED(o_SetRT(d, 0, g_rmRT)) && SUCCEEDED(o_SetDS(d, g_sceneDS));
+    }
+    if (ok) {
+        static const DWORD rs[][2] = {
+            {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZFUNC, D3DCMP_GREATER}, {D3DRS_ZWRITEENABLE, FALSE},
+            {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
+            {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xF},
+            {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_CLIPPLANEENABLE, 0}, {D3DRS_SRGBWRITEENABLE, FALSE},
+            {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_DEPTHBIAS, 0}, {D3DRS_SLOPESCALEDEPTHBIAS, 0}};
+        for (const auto& r : rs) d->SetRenderState((D3DRENDERSTATETYPE)r[0], r[1]);
+        d->SetTexture(0, g_wtrZTex);
+        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+        d->SetVertexShader(nullptr);
+        d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+        ScrSetPs(d, g_wtrKillPs);
+        // odstup 4 kroky D24: hloubka hladiny prectena z textury a znovu zapsana se smi lisit o zaokrouhleni
+        const float c0[4] = {4.0f / 16777215.0f, 0.0f, 0.0f, 0.0f};
+        d->SetPixelShaderConstantF(0, c0, 1);
+        const float w = (float)g_rmW - 0.5f, h = (float)g_rmH - 0.5f;
+        const float v[4][6] = {{-0.5f, -0.5f, 0.5f, 1.0f, 0.0f, 0.0f}, {w, -0.5f, 0.5f, 1.0f, 1.0f, 0.0f},
+                               {-0.5f, h, 0.5f, 1.0f, 0.0f, 1.0f},     {w, h, 0.5f, 1.0f, 1.0f, 1.0f}};
+        o_DrawPrimUP(d, D3DPT_TRIANGLESTRIP, 2, v, sizeof v[0]);
+        ++g_rmSt.resolve;
+        if (!g_wtrResolveLogged) {
+            g_wtrResolveLogged = true;
+            Log("vodni hladina: prvni pruchod zakryti na konci sceny (maska %ux%u, draw hladiny %u)", g_rmW, g_rmH,
+                g_wtrZDraws);
+        }
+    } else {
+        ++g_rmSt.fail;
+    }
+    if (oldRT[0]) o_SetRT(d, 0, oldRT[0]);
+    for (DWORD i = 1; i < 4; ++i)
+        if (oldRT[i]) o_SetRT(d, i, oldRT[i]);
+    o_SetDS(d, oldDS);
+    sb->Apply();
+    sb->Release();
+    if (haveVP) o_SetViewport(d, &oldVP);
+    if (haveSc) d->SetScissorRect(&oldSc);
+    g_omGuardThread = 0;
+    for (IDirect3DSurface9*& s : oldRT)
+        if (s) s->Release();
+    if (oldDS) oldDS->Release();
+    g_wtrZDraws = 0;
     QueryPerformanceCounter(&t1);
     g_rmSt.qpc += (uint64_t)(t1.QuadPart - t0.QuadPart);
 }
@@ -399,6 +664,8 @@ static void RmFrameEnd() {
     if (g_sceneDS) g_rmLastDS = g_sceneDS;
     g_rmArmed = g_rmCleared = g_rmDirty = false;
     g_rmDraws = 0;
+    g_wtrZCleared = false;
+    g_wtrZDraws = 0;
     g_rmPersp = false;
 }
 
@@ -408,6 +675,12 @@ static void RmBeforeReset() {
     g_rmBroken = false;
     if (g_scrWhitePs) g_scrWhitePs->Release();
     g_scrWhitePs = nullptr;
+    if (g_wtrConstPs) g_wtrConstPs->Release();
+    g_wtrConstPs = nullptr;
+    if (g_wtrKillPs) g_wtrKillPs->Release();
+    g_wtrKillPs = nullptr;
+    g_wtrZBroken = false;
+    g_wtrBound = false;
     memset(g_scrView, 0, sizeof g_scrView);
     g_scrLastSurf = nullptr;
 }
@@ -421,9 +694,10 @@ void ProxyReactivePerf(char* buf, size_t n) {
         QueryPerformanceFrequency(&f);
         const double fr = (double)g_rmSt.frames;
         snprintf(buf, n,
-                 " | maska: %.0f %% snimku, na snimek adit %.1f pruhl %.1f obrazovky %.2f nulovani %.1f (vynech. decal "
+                 " | maska: %.0f %% snimku, na snimek adit %.1f pruhl %.1f obrazovky %.2f voda %.2f (zakryti %.2f) nulovani %.1f (vynech. decal "
                  "%.1f sklo %.1f blend %.1f MRT %u chyb %u), CPU %.3f ms",
-                 100.0 * g_rmSt.masked / fr, g_rmSt.add / fr, g_rmSt.alpha / fr, g_rmSt.screen / fr, g_rmSt.clear / fr,
+                 100.0 * g_rmSt.masked / fr, g_rmSt.add / fr, g_rmSt.alpha / fr, g_rmSt.screen / fr, g_rmSt.water / fr, g_rmSt.resolve / fr,
+                 g_rmSt.clear / fr,
                  g_rmSt.decal / fr,
                  g_rmSt.glass / fr, g_rmSt.modulate / fr, g_rmSt.mrt, g_rmSt.fail,
                  1000.0 * (double)g_rmSt.qpc / (double)f.QuadPart / fr);

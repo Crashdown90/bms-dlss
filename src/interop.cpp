@@ -739,7 +739,9 @@ bool PollReq() {
 
 // rw x rh = render tohoto snimku (cast B: sub-rect; jinak = w x h), predava se helperu spolu s novymi obrazy
 // 0 = selhalo, 1 = helper obrazy importoval, 2 = import jeste bezi (snimky se do potvrzeni vynechavaji, PollReq)
-int CreateSharedImages(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh) {
+// colFmt = format COLOR_IN / COLOR_OUT: B8G8R8A8_UNORM (hodnoty sRGB), nebo R16G16B16A16_SFLOAT (linearni hodnoty barvy
+// sceny povysene DXVK, prima kopie tam i zpet - [bridge] HighPrecision)
+int CreateSharedImages(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, VkFormat colFmt) {
     if (!FinishAllSlots()) return 0;
     DestroySharedImages();
     // Selhani uprostred: uvolnit, co uz vzniklo, a zavrit handly duplikovane do helperu v tomto volani (generation se
@@ -757,13 +759,13 @@ int CreateSharedImages(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh) {
     };
     const VkImageUsageFlags xfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                    VK_IMAGE_USAGE_SAMPLED_BIT;
-    g_simg[BMSD_IMG_COLOR_IN] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_FORMAT_B8G8R8A8_UNORM, xfer,
+    g_simg[BMSD_IMG_COLOR_IN] = {VK_NULL_HANDLE, VK_NULL_HANDLE, colFmt, xfer,
                                  VK_IMAGE_ASPECT_COLOR_BIT};
     g_simg[BMSD_IMG_DEPTH_IN] = {VK_NULL_HANDLE, VK_NULL_HANDLE, g_depthFmt, xfer,
                                  VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT};
     g_simg[BMSD_IMG_LINDEPTH_IN] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_FORMAT_R32_SFLOAT,
                                     xfer | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT};
-    g_simg[BMSD_IMG_COLOR_OUT] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_FORMAT_B8G8R8A8_UNORM, xfer,
+    g_simg[BMSD_IMG_COLOR_OUT] = {VK_NULL_HANDLE, VK_NULL_HANDLE, colFmt, xfer,
                                   VK_IMAGE_ASPECT_COLOR_BIT};
     // MV pohyblivych objektu (kopie z cile OBJMV proxy; helper ho jen cte v mv.comp)
     g_simg[BMSD_IMG_OBJMV_IN] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_FORMAT_R32G32B32A32_SFLOAT, xfer,
@@ -864,6 +866,34 @@ static bool BridgeEarlyFlush() {
         s_v = GetPrivateProfileIntW(L"fg", L"EarlyFlush", 1, ini.c_str()) != 0 ? 1 : 0;
     }
     return s_v != 0;
+}
+
+// [bridge] HighPrecision (vychozi 1): barva sceny, kterou DXVK s upgradem formatu povysilo na R16G16B16A16_SFLOAT, jde
+// helperu a zpet ve stejnem formatu (prima kopie); jine povysene formaty se do nej prevadeji blitem (BridgeBlitF16). 0 = prevod pres 8bitove sRGB jako do verze 1.2.5 (v tmavych tonech
+// pak scena ztraci presnost povyseneho formatu). Bez povysene sceny se nepouzije.
+static bool BridgeHighPrecision() {
+    static int s_v = -1;
+    if (s_v < 0) {
+        const std::wstring ini = std::wstring(ProxyDir()) + L"\\bms_dlss.ini";
+        s_v = GetPrivateProfileIntW(L"bridge", L"HighPrecision", 1, ini.c_str()) != 0 ? 1 : 0;
+    }
+    return s_v != 0;
+}
+
+// [bridge] HighPrecision pro povysene formaty jine nez R16G16B16A16_SFLOAT (R16G16B16A16_UNORM, RGB10A2, RGBA32F): true =
+// barvu sceny ve formatu f jde prevest blitem do R16G16B16A16_SFLOAT a zpet (hodnoty zustavaji, v povysenych formatech
+// jsou linearni - zadny nema sRGB variantu). false = neni povyseny nebo blit neumi (pak prevod pres 8 bitu jako 1.2.5).
+static bool BridgeBlitF16(VkFormat f) {
+    if (!UpgradedColorFormat(f) || f == VK_FORMAT_R16G16B16A16_SFLOAT) return false;
+    static VkFormat s_f = VK_FORMAT_UNDEFINED;
+    static bool s_ok;
+    if (f != s_f) {
+        if (!vk.vkGetPhysicalDeviceFormatProperties) return false;  // Vulkan jeste neni pripraveny: zeptat se priste
+        const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        s_f = f;
+        s_ok = FormatHasOpt(f, blit) && FormatHasOpt(VK_FORMAT_R16G16B16A16_SFLOAT, blit);
+    }
+    return s_ok;
 }
 
 VkImage GetVkImage(IDirect3DSurface9* s, VkImageLayout* layout, VkFormat* fmt = nullptr) {
@@ -1307,11 +1337,17 @@ bool Interop_MsaaBlocked() {
     return t && GetTickCount64() - t < 2000;
 }
 
+namespace {
+bool ProbeOn();  // [debug] ProbeDump (konec souboru)
+void ProbeSceneEnd(const SceneEndInfo& in);
+}
+
 bool Interop_OnSceneEnd(const SceneEndInfo& in) {
     const bool on = g_mode != BMSD_MODE_OFF && !g_failed && in.color;
     const LONGLONG t0 = on ? Qpc() : 0;
     g_fWait = g_fFlush = g_fSubmit = g_fSlot = g_fRec = g_fLock = 0.0;
     const bool queued = SceneEnd(in);
+    if (in.color && ProbeOn()) ProbeSceneEnd(in);
     if (on) {
         g_stTotal.add(QpcMs(t0, Qpc()));
         g_stWait.add(g_fWait);
@@ -1517,10 +1553,26 @@ static bool SceneEnd(const SceneEndInfo& in) {
             in.objMvOn && !g_objMvWant ? "MV objektu" : "maska reaktivity");
         g_resW = g_resH = 0;
     }
+    // [bridge] HighPrecision: barva sceny v R16G16B16A16_SFLOAT (DXVK s upgradem formatu) -> COLOR_IN / COLOR_OUT ve
+    // stejnem formatu, kopie bez prevodu. Jiny format sceny nez u sdilenych obrazu = nova generace.
+    // Ostatni povysene formaty (R16G16B16A16_UNORM, RGB10A2, RGBA32F): sdilene obrazy taky R16G16B16A16_SFLOAT, hodnoty
+    // se prevadeji blitem 1:1 (BridgeBlitF16).
+    VkFormat wantCol = VK_FORMAT_B8G8R8A8_UNORM;
+    if (BridgeHighPrecision()) {
+        VkImageLayout l0 = VK_IMAGE_LAYOUT_GENERAL;
+        VkFormat f0 = VK_FORMAT_UNDEFINED;
+        if (GetVkImage(in.color, &l0, &f0) && (f0 == VK_FORMAT_R16G16B16A16_SFLOAT || BridgeBlitF16(f0)))
+            wantCol = VK_FORMAT_R16G16B16A16_SFLOAT;
+    }
+    if (HaveSharedImages() && g_simg[BMSD_IMG_COLOR_IN].fmt != wantCol) {
+        Log("most: barva sceny je ted %s - sdilene obrazy se vytvori znovu",
+            wantCol == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8" : "R16G16B16A16_SFLOAT");
+        g_resW = g_resH = 0;
+    }
     if (cd.Width != g_resW || cd.Height != g_resH) {
         g_objMvWant = in.objMvOn;
         g_maskWant = in.maskOn;
-        const int r = CreateSharedImages(cd.Width, cd.Height, rw, rh);
+        const int r = CreateSharedImages(cd.Width, cd.Height, rw, rh, wantCol);
         if (!r) return Fail("vytvoreni sdilenych obrazu"), false;
         if (r == 2) return false;  // helper import jeste nepotvrdil
     }
@@ -1608,8 +1660,24 @@ static bool SceneEnd(const SceneEndInfo& in) {
     }
     if (!colImg) return false;
     // Barva sceny v povysenem formatu (DXVK s upgradem formatu): kopie s prevodem, jinak beze zmeny vkCmdCopyImage
-    const bool conv = UpgradedColorFormat(colFmt);
+    // ([bridge] HighPrecision: sdilene obrazy maji format barvy sceny R16G16B16A16_SFLOAT - prima kopie)
+    // (jiny povyseny format: blit 1:1 mezi formatem sceny a R16G16B16A16_SFLOAT, hodnoty se nemeni)
+    const bool f16 = g_simg[BMSD_IMG_COLOR_IN].fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool direct = f16 && colFmt == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool blit16 = f16 && !direct && BridgeHighPrecision() && BridgeBlitF16(colFmt);
+    const bool conv = UpgradedColorFormat(colFmt) && !direct && !blit16;
+    if (g_simg[BMSD_IMG_COLOR_IN].fmt != (direct || blit16 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM))
+        return false;  // format sceny se zmenil pod rukama (dalsi snimek vytvori obrazy znovu)
     if (conv && !ConvPrepare(colFmt, w, h)) return false;
+    if (direct || blit16) {
+        static VkFormat s_logged = VK_FORMAT_UNDEFINED;
+        if (s_logged != colFmt) {
+            s_logged = colFmt;
+            Log("most: barva sceny ma Vulkan format %d (DXVK s upgradem formatu, D3D hlasi A8R8G8B8) - %s, "
+                "sdilene obrazy R16G16B16A16_SFLOAT ([bridge] HighPrecision=1)", (int)colFmt,
+                direct ? "prima kopie" : "prevod blitem bez ztraty presnosti");
+        }
+    }
     if (maskImg && !g_loggedMask) {
         g_loggedMask = true;
         Log("most: maska reaktivity: MASKA=0x%llX (layout %d), prvni kopie (%u draw)", (unsigned long long)maskImg,
@@ -1698,7 +1766,9 @@ static bool SceneEnd(const SceneEndInfo& in) {
 
         // Jen render (cast A: cely obraz; cast B: sub-rect od (0, 0), mimo nej je v povrchu hry stary obsah)
         VkImageCopy rc = CopyRegion(COLOR, rw, rh);
-        if (!conv) {
+        if (blit16) {  // povyseny format -> R16G16B16A16_SFLOAT, stejne (linearni) hodnoty
+            BlitSame(cmd, colImg, colSrcL, g_simg[BMSD_IMG_COLOR_IN].img, GEN, rw, rh);
+        } else if (!conv) {
             vk.vkCmdCopyImage(cmd, colImg, colSrcL, g_simg[BMSD_IMG_COLOR_IN].img, GEN, 1, &rc);
         } else {  // linearni -> sRGB do mezi-obrazu, pak stejne bity do COLOR_IN (B8G8R8A8_UNORM)
             BlitSame(cmd, colImg, colSrcL, g_cvIn.img, GEN, rw, rh);
@@ -1834,7 +1904,9 @@ static bool SceneEnd(const SceneEndInfo& in) {
                                 nullptr, 0, nullptr, conv ? 3 : 2, pre);
         // Vystup helperu je vzdy cely obraz W x H: v casti B prepise celou barvu sceny (misto enginoveho roztazeni)
         VkImageCopy rc = CopyRegion(COLOR, w, h);
-        if (!conv) {
+        if (blit16) {  // R16G16B16A16_SFLOAT -> povyseny format (formaty UNORM orezou na 0..1)
+            BlitSame(cmd, outImg, GEN, colImg, colDstL, w, h);
+        } else if (!conv) {
             vk.vkCmdCopyImage(cmd, outImg, GEN, colImg, colDstL, 1, &rc);
         } else {  // stejne bity do mezi-obrazu B8G8R8A8_SRGB, pak blit sRGB -> linearni do barvy sceny
             vk.vkCmdCopyImage(cmd, outImg, GEN, g_cvOut.img, GEN, 1, &rc);
@@ -1887,4 +1959,188 @@ static bool SceneEnd(const SceneEndInfo& in) {
     if (++g_okFrames == 1 || g_okFrames % 3000 == 0)
         Log("most: snimku tam a zpet: %u (rezim %s)", g_okFrames, kModeNames[g_mode]);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// [debug] ProbeDump=1 (vychozi 0; mereni presnosti barev): kdyz ve slozce modu existuje soubor bms_probe.trigger
+// (obsah = pocet ulozeni, vychozi 1), ulozi se barva sceny na konci sceny (po kopii mostu; s vypnutym mostem tak, jak
+// ji nakreslila hra) a backbuffer tehoz snimku pri Present do souboru bms_probe_<misto>_<n>.bin: hlavicka "BMPR",
+// sirka, vyska, VkFormat (4 x uint32), pak surove texely. Mezi ulozenimi 20 snimku. Kazde ulozeni ceka na GPU.
+// ---------------------------------------------------------------------------
+namespace {
+int g_pdOn = -1;        // -1 = ini necteno
+unsigned g_pdLeft;      // kolik ulozeni jeste zbyva
+unsigned g_pdIdx;       // poradove cislo ulozeni
+unsigned g_pdTick;      // citac koncu scen (dotaz na soubor / rozestup)
+bool g_pdArmed;         // konec sceny tohoto snimku se ulozil: ulozit i backbuffer pri Present
+struct PdFns {
+    PFN_vkCreateBuffer vkCreateBuffer;
+    PFN_vkDestroyBuffer vkDestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements vkGetBufferMemoryRequirements;
+    PFN_vkBindBufferMemory vkBindBufferMemory;
+    PFN_vkMapMemory vkMapMemory;
+    PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer;
+    PFN_vkDestroyFence vkDestroyFence;
+    PFN_vkFreeCommandBuffers vkFreeCommandBuffers;
+} pdv;
+bool g_pdFnsOk;
+
+bool ProbeOn() {
+    if (g_pdOn < 0) {
+        const std::wstring ini = std::wstring(ProxyDir()) + L"\\bms_dlss.ini";
+        g_pdOn = GetPrivateProfileIntW(L"debug", L"ProbeDump", 0, ini.c_str()) != 0 ? 1 : 0;
+        if (g_pdOn) Log("sonda: [debug] ProbeDump=1 - ceka na soubor bms_probe.trigger");
+    }
+    return g_pdOn > 0;
+}
+
+uint32_t ProbeTexelBytes(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return 4;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_UNORM: return 8;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+    default: return 0;
+    }
+}
+
+bool ProbeDumpSurface(IDirect3DDevice9* dev, IDirect3DSurface9* s, const char* tag, unsigned idx) {
+    if (!s || (!g_vkReady && !InitVk(dev)) || g_devLost) return false;
+    if (!g_pdFnsOk) {
+        HMODULE vkdll = GetModuleHandleW(L"vulkan-1.dll");
+        auto gipa = vkdll ? (PFN_vkGetInstanceProcAddr)GetProcAddress(vkdll, "vkGetInstanceProcAddr") : nullptr;
+        auto gdpa = gipa ? (PFN_vkGetDeviceProcAddr)gipa(g_inst, "vkGetDeviceProcAddr") : nullptr;
+        if (!gdpa) return false;
+        pdv.vkCreateBuffer = (PFN_vkCreateBuffer)gdpa(g_dev, "vkCreateBuffer");
+        pdv.vkDestroyBuffer = (PFN_vkDestroyBuffer)gdpa(g_dev, "vkDestroyBuffer");
+        pdv.vkGetBufferMemoryRequirements = (PFN_vkGetBufferMemoryRequirements)gdpa(g_dev, "vkGetBufferMemoryRequirements");
+        pdv.vkBindBufferMemory = (PFN_vkBindBufferMemory)gdpa(g_dev, "vkBindBufferMemory");
+        pdv.vkMapMemory = (PFN_vkMapMemory)gdpa(g_dev, "vkMapMemory");
+        pdv.vkCmdCopyImageToBuffer = (PFN_vkCmdCopyImageToBuffer)gdpa(g_dev, "vkCmdCopyImageToBuffer");
+        pdv.vkDestroyFence = (PFN_vkDestroyFence)gdpa(g_dev, "vkDestroyFence");
+        pdv.vkFreeCommandBuffers = (PFN_vkFreeCommandBuffers)gdpa(g_dev, "vkFreeCommandBuffers");
+        if (!pdv.vkCreateBuffer || !pdv.vkDestroyBuffer || !pdv.vkGetBufferMemoryRequirements || !pdv.vkBindBufferMemory ||
+            !pdv.vkMapMemory || !pdv.vkCmdCopyImageToBuffer || !pdv.vkDestroyFence || !pdv.vkFreeCommandBuffers)
+            return false;
+        g_pdFnsOk = true;
+    }
+    g_idev->FlushRenderingCommands();
+    ID3D9VkInteropTexture* tex = nullptr;
+    VkImage img = VK_NULL_HANDLE;
+    VkImageLayout L = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    if (SUCCEEDED(s->QueryInterface(__uuidof(ID3D9VkInteropTexture), (void**)&tex)) && tex) {
+        if (FAILED(tex->GetVulkanImageInfo(&img, &L, &ci))) img = VK_NULL_HANDLE;
+        tex->Release();
+    }
+    const uint32_t bpt = ProbeTexelBytes(ci.format);
+    if (!img || ci.samples != VK_SAMPLE_COUNT_1_BIT || !bpt || !ci.extent.width || !ci.extent.height)
+        return Log("sonda: %s - obraz nejde ulozit (VkFormat %d, vzorku %d)", tag, (int)ci.format, (int)ci.samples), false;
+    const uint32_t w = ci.extent.width, h = ci.extent.height;
+    const VkDeviceSize size = (VkDeviceSize)w * h * bpt;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    void* ptr = nullptr;
+    bool ok = false;
+    do {
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        if (pdv.vkCreateBuffer(g_dev, &bci, nullptr, &buf) != VK_SUCCESS) break;
+        VkMemoryRequirements req = {};
+        pdv.vkGetBufferMemoryRequirements(g_dev, buf, &req);
+        VkPhysicalDeviceMemoryProperties mp = {};
+        vk.vkGetPhysicalDeviceMemoryProperties(g_pd, &mp);
+        const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        uint32_t type = UINT32_MAX;
+        for (uint32_t t = 0; t < mp.memoryTypeCount && type == UINT32_MAX; ++t)
+            if ((req.memoryTypeBits & (1u << t)) && (mp.memoryTypes[t].propertyFlags & need) == need) type = t;
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, type};
+        if (type == UINT32_MAX || vk.vkAllocateMemory(g_dev, &ai, nullptr, &mem) != VK_SUCCESS) break;
+        if (pdv.vkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS) break;
+        if (pdv.vkMapMemory(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &ptr) != VK_SUCCESS || !ptr) break;
+        VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, g_pool,
+                                           VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        if (vk.vkAllocateCommandBuffers(g_dev, &cai, &cmd) != VK_SUCCESS) break;
+        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vk.vkCreateFence(g_dev, &fci, nullptr, &fence) != VK_SUCCESS) break;
+        const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+        const VkImageLayout srcL = CopyLayout(L, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                       VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vk.vkBeginCommandBuffer(cmd, &bi);
+        VkImageMemoryBarrier pre = Barrier(img, COLOR, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, L, srcL);
+        vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                nullptr, 1, &pre);
+        VkBufferImageCopy r = {};
+        r.imageSubresource = {COLOR, 0, 0, 1};
+        r.imageExtent = {w, h, 1};
+        pdv.vkCmdCopyImageToBuffer(cmd, img, srcL, buf, 1, &r);
+        VkImageMemoryBarrier post = Barrier(img, COLOR, VK_ACCESS_TRANSFER_READ_BIT,
+                                            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, srcL, L);
+        const VkMemoryBarrier host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                      VK_ACCESS_HOST_READ_BIT};
+        vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr,
+                                1, &post);
+        vk.vkEndCommandBuffer(cmd);
+        if (!Submit(cmd, fence, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, 0)) break;
+        if (vk.vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) {
+            Log("sonda: %s - GPU nedobehla do 10 s", tag);
+            return false;  // (prikazy mozna jeste bezi: buffer ani pamet se neuvolnuji)
+        }
+        wchar_t path[MAX_PATH];
+        swprintf(path, MAX_PATH, L"%s\\bms_probe_%hs_%u.bin", ProxyDir(), tag, idx);
+        FILE* f = _wfopen(path, L"wb");
+        if (!f) break;
+        const uint32_t hdr[4] = {0x52504D42u, w, h, (uint32_t)ci.format};  // "BMPR"
+        fwrite(hdr, sizeof hdr, 1, f);
+        fwrite(ptr, 1, (size_t)size, f);
+        fclose(f);
+        Log("sonda: %s #%u ulozeno (%ux%u, VkFormat %d)", tag, idx, w, h, (int)ci.format);
+        ok = true;
+    } while (false);
+    if (!ok) Log("sonda: %s - ulozeni selhalo", tag);
+    if (fence) pdv.vkDestroyFence(g_dev, fence, nullptr);
+    if (cmd) pdv.vkFreeCommandBuffers(g_dev, g_pool, 1, &cmd);
+    if (buf) pdv.vkDestroyBuffer(g_dev, buf, nullptr);
+    if (mem) vk.vkFreeMemory(g_dev, mem, nullptr);
+    return ok;
+}
+
+// Konec sceny (po mostu): soubor bms_probe.trigger hledat jednou za 30 snimku
+void ProbeSceneEnd(const SceneEndInfo& in) {
+    ++g_pdTick;
+    if (!g_pdLeft) {
+        if (g_pdTick % 30) return;
+        const std::wstring trig = std::wstring(ProxyDir()) + L"\\bms_probe.trigger";
+        FILE* f = _wfopen(trig.c_str(), L"rb");
+        if (!f) return;
+        unsigned n = 0;
+        if (fscanf(f, "%u", &n) != 1 || !n) n = 1;
+        fclose(f);
+        DeleteFileW(trig.c_str());
+        g_pdLeft = n > 64 ? 64 : n;
+        g_pdTick = 0;
+    } else if (g_pdTick % 20) {
+        return;
+    }
+    --g_pdLeft;
+    ++g_pdIdx;
+    g_pdArmed = ProbeDumpSurface(in.dev, in.color, "scena", g_pdIdx);
+}
+}  // namespace
+
+void Interop_ProbePresent(IDirect3DDevice9* dev) {
+    if (!g_pdArmed) return;
+    g_pdArmed = false;
+    IDirect3DSurface9* bb = nullptr;
+    if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
+    ProbeDumpSurface(dev, bb, "present", g_pdIdx);
+    bb->Release();
 }

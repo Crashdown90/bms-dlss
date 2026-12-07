@@ -9,6 +9,11 @@
 // Reinhardem h = rgb / (1 - k * lum(rgb)), rozsah 0..1 -> 0..1/(1-k) (k = 0.95 -> 20). Plati
 // lum(h) = lum / (1 - k * lum), proto alpha.comp HDR_IN vraci presne rgb = h / (1 + k * lum(h)) se stejnym k.
 // Pro modu 1 a 2 je k = 0 (identita).
+//
+// Varianta SC_IN (build.ps1 -> linearize_sc_comp.h, [bridge] HighPrecision): COLOR_IN je R16G16B16A16_SFLOAT s linearnimi
+// hodnotami (barva sceny povysena DXVK s upgradem formatu). Vystup podle pc.enc: 0 = linearni (zaporne a NaN -> 0,
+// hodnoty nad 1.0 zustavaji; s k > 0 orez na 1.0 a rozsireni jako vyse), 1 = hodnoty sRGB 0..1 (vstup LDR pro DLSS,
+// stejne hodnoty jako s COLOR_IN v B8G8R8A8, jen bez zaokrouhleni na 8 bitu), 2 = krivka sRGB bez orezu nad 1.0 (FSR).
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -18,6 +23,9 @@ layout(binding = 5, rgba16f) uniform writeonly image2D uLin;  // vstup DLSS (lin
 
 layout(push_constant) uniform Push {
     float k;  // sila inverzniho tone mappingu 0..0.99, 0 = vypnuto
+#ifdef SC_IN
+    uint enc;  // 0 = linearni vystup, 1 = hodnoty sRGB 0..1, 2 = krivka sRGB i nad 1.0
+#endif
 } pc;
 
 const vec3 kLumW = vec3(0.2126, 0.7152, 0.0722);  // Rec. 709
@@ -31,7 +39,18 @@ void main() {
     ivec2 size = imageSize(uLin);
     if (p.x >= size.x || p.y >= size.y) return;
     vec4 c = texelFetch(uColor, p, 0);
+#ifdef SC_IN
+    vec3 l = mix(vec3(0.0), min(c.rgb, vec3(65504.0)), greaterThan(c.rgb, vec3(0.0)));
+    if (pc.enc != 0u) {
+        if (pc.enc == 1u) l = min(l, vec3(1.0));
+        l = mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));
+    } else if (pc.k > 0.0) {
+        l = min(l, vec3(1.0));
+        l *= 1.0 / max(1.0 - dot(l, kLumW) * pc.k, 1e-3);
+    }
+#else
     vec3 l = SrgbToLinear(c.rgb);
     l *= 1.0 / max(1.0 - dot(l, kLumW) * pc.k, 1e-3);  // k <= 0.99 a lum <= 1 -> jmenovatel >= 0.01
+#endif
     imageStore(uLin, p, vec4(l, c.a));
 }

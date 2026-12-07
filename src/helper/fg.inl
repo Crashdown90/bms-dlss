@@ -34,6 +34,7 @@ static struct FgCfg {
     float uiAlphaThr = 3.0f;  // [fg] UiAlphaThreshold: prah rozdilu v 1/255
     int uiAlphaWeapon = 1;    // [fg] UiAlphaWeapon: zbran v ruce (hloubka <= ViewmodelDepth) take do masky UI (v25w)         // [fg] DlssgUir: UserInterfaceRecompositionEnabled pri vytvoreni DLSS-G (pokus v25t: preset B?)
     int dlssgLite = -1;       // [fg] DlssgLiteBlending: -1 = nenastavovat (vychozi NGX), 0/1 = LiteCandidateBlendingEnabled (v25p)
+    int dumpEvery = 0;        // [fg] DumpEvery=N: mezi dumpy vynechat N vyhodnocenych snimku (zapis BMP hru zdrzi; 0 = po sobe)
     int dumpTrigger = 0;      // [fg] DumpTrigger=1: dump zacne az po vytvoreni souboru fgdump_go vedle helperu
     int dynRes = 1;           // DynamicResolutionScaling pri vytvoreni feature (cast B: sub-rect MV a hloubky)
     int separateQueue = 1;    // vlastni fronta pro present (kdyz ji GPU ma)
@@ -102,6 +103,9 @@ static Img g_fgHl[kFgK];
 static VkImageView g_fgHlView[kFgK];
 static bool g_fgHlOk;
 static bool FgHlGen() { return g_fgHlOk && g_fgCfg.hudlessUse; }  // generator dostava HUD-less
+// DLSS-G: bez HUD-less, kdyz ho proxy urcila jen pro FSR (hudlessImages bit 1; ReShade D3D9, [fg] HudLessReShade=2)
+static bool g_fgHlNoDlssg;
+static bool FgHlGenD() { return FgHlGen() && !g_fgHlNoDlssg; }
 static VkFormat g_fgFmt = VK_FORMAT_UNDEFINED;
 static uint32_t g_fgBbW, g_fgBbH;
 static VkSemaphore g_fgSemReady, g_fgSemDone;  // timeline od proxy
@@ -181,6 +185,7 @@ static uint64_t g_fgFrameId;
 static unsigned g_fgGenTotal;           // vygenerovanych snimku celkem (pro DumpAfter)
 static int g_fgDumpLeft, g_fgDumpIdx;
 static bool g_fgDumpArmed;
+static unsigned g_fgDumpWait;  // [fg] DumpEvery: snimku do dalsiho dumpu
 static unsigned g_fgDumpPoll;
 // DumpTrigger (v25h): dump az po vytvoreni souboru fgdump_go vedle helperu (testy: pohled nastaveny, kamera se toci)
 static bool FgDumpArmed() {
@@ -2268,7 +2273,7 @@ static void FgUiaCreate() {
     FgUiaDestroy();
     if (!g_fgCfg.dlssgUiAlpha) return;
     const char* why = nullptr;
-    if (!g_fgHlOk) why = "chybi HUD-less";
+    if (!g_fgHlOk || g_fgHlNoDlssg) why = "chybi HUD-less";
     else if (!FormatHas(g_fgFmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) why = "backbuffer neumi sampler";
     else if (!FormatHas(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
         why = "R8 neumi storage";
@@ -2861,6 +2866,7 @@ static bool FgImport() {
         }
     }
     g_fgHlOk = hl;
+    g_fgHlNoDlssg = hl && (ps->hudlessImages & 2u) != 0;
     g_fgGen = gen;
     if (!ok) {
         FgResume();
@@ -2911,7 +2917,7 @@ static bool FgImport() {
     FgUiaCreate();
     Log("prezentace: obrazy importovany %ux%u x%d, VkFormat %d, usage 0x%X (generace %d)%s; vystupy x%d (generovane "
         "x%d = nasobek zatim az %dx, dalsi podle potreby)%s",
-        g_fgBbW, g_fgBbH, kFgK, (int)g_fgFmt, ps->img[0].usage, gen, g_fgHlOk ? " + HUD-less" : " bez HUD-less", kFgOut,
+        g_fgBbW, g_fgBbH, kFgK, (int)g_fgFmt, ps->img[0].usage, gen, g_fgHlOk ? g_fgHlNoDlssg ? " + HUD-less (jen FSR FG)" : " + HUD-less" : " bez HUD-less", kFgOut,
         g_fgInterpN, g_fgInterpN + 1, g_fgOutStorage ? "" : " bez STORAGE (generator nepujde)");
     MemoryBarrier();
     ps->helperGeneration = gen;
@@ -3340,13 +3346,13 @@ static void FgEnsureFeature(uint32_t mode) {
         cp.DynamicResolutionScaling = dyn;
         // HUD-less (K5): s obrazy od proxy se predava vzdy (snimek bez platneho HUD-less = backbuffer)
         const unsigned hlFlag = NVSDK_NGX_DLSSG_ResourceFlags_HUDLess;
-        const bool uia = g_uaOk && FgHlGen();  // maska UI (DlssgUiAlpha, v25u)
+        const bool uia = g_uaOk && FgHlGenD();  // maska UI (DlssgUiAlpha, v25u)
         const unsigned uaFlag = NVSDK_NGX_DLSSG_ResourceFlags_UIAlpha;
         const unsigned always = NVSDK_NGX_DLSSG_ResourceFlags_Backbuffer | NVSDK_NGX_DLSSG_ResourceFlags_MVecs |
                                 NVSDK_NGX_DLSSG_ResourceFlags_Depth | NVSDK_NGX_DLSSG_ResourceFlags_OutputInterpolated |
-                                NVSDK_NGX_DLSSG_ResourceFlags_OutputReal | (FgHlGen() ? hlFlag : 0u) | (uia ? uaFlag : 0u);
+                                NVSDK_NGX_DLSSG_ResourceFlags_OutputReal | (FgHlGenD() ? hlFlag : 0u) | (uia ? uaFlag : 0u);
         const unsigned never = NVSDK_NGX_DLSSG_ResourceFlags_UI | (uia ? 0u : uaFlag) |
-                               NVSDK_NGX_DLSSG_ResourceFlags_BidirectionalDistortionField | (FgHlGen() ? 0u : hlFlag);
+                               NVSDK_NGX_DLSSG_ResourceFlags_BidirectionalDistortionField | (FgHlGenD() ? 0u : hlFlag);
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_ResourceAlwaysProvided_Flags, always);
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_ResourceNeverProvided_Flags, never);
         // UIR (skladani UI z HUD-less a UI barva/alfa): UI barvu/alfu nedodavame; DlssgUir=1 jen pokus, zda ovladac
@@ -3393,7 +3399,7 @@ static void FgEnsureFeature(uint32_t mode) {
     g_fgSnapWanted = true;
     Log("FG: DLSS-G feature vytvorena: backbuffer %ux%u (VkFormat %d), MV/hloubka %ux%u, DynamicResolutionScaling=%d, "
         "MatrixTranspose=%d, HUD-less %s, %.0f ms",
-        g_fgBbW, g_fgBbH, (int)g_fgFmt, g_w, g_h, (int)dyn, g_fgCfg.matrixTranspose, FgHlGen() ? "ano" : "ne",
+        g_fgBbW, g_fgBbH, (int)g_fgFmt, g_w, g_h, (int)dyn, g_fgCfg.matrixTranspose, FgHlGenD() ? "ano" : "ne",
         (t1.QuadPart - t0.QuadPart) * 1000.0 / (double)g_qpf.QuadPart);
     LogVram("po vytvoreni DLSS-G");
     if (!g_fgDlssgVersionTried) {  // verze skutecne nactene knihovny pro menu (NVIDIA App override nacita vlastni)
@@ -3441,8 +3447,8 @@ static NVSDK_NGX_Result FgRecordDlssg(VkCommandBuffer cmd, int k, int j, const F
     const VkImageSubresourceRange uaRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     NVSDK_NGX_Resource_VK rUa = NVSDK_NGX_Create_ImageView_Resource_VK(g_uaImg.view, g_uaImg.img, uaRange,
                                                                        VK_FORMAT_R8_UNORM, g_fgBbW, g_fgBbH, false);
-    const bool uia = g_uaOk && FgHlGen();  // i bez HUD-less snimku (prazdna maska, FgUiaRecord)
-    NVSDK_NGX_VK_DLSSG_Eval_Params ep = {&rBB, &rDep, &rMv, FgHlGen() ? &rHl : nullptr, nullptr, uia ? &rUa : nullptr,
+    const bool uia = g_uaOk && FgHlGenD();  // i bez HUD-less snimku (prazdna maska, FgUiaRecord)
+    NVSDK_NGX_VK_DLSSG_Eval_Params ep = {&rBB, &rDep, &rMv, FgHlGenD() ? &rHl : nullptr, nullptr, uia ? &rUa : nullptr,
                                          nullptr, &rInt, &rReal, nullptr};
     NVSDK_NGX_DLSSG_Opt_Eval_Params op = NVSDK_NGX_DLSSG_Opt_Eval_Params{};
     op.multiFrameCount = (unsigned)count;
@@ -4256,6 +4262,7 @@ static void FgInit(DWORD pid) {
     g_fgCfg.matrixTranspose = num(L"MatrixTranspose", 1) != 0;
     g_fgCfg.dumpFrames = std::max(0, std::min(64, num(L"DumpFrames", 0)));
     g_fgCfg.dumpAfter = std::max(0, num(L"DumpAfter", 300));
+    g_fgCfg.dumpEvery = std::max(0, std::min(100000, num(L"DumpEvery", 0)));
     g_fgCfg.dumpTrigger = num(L"DumpTrigger", 0);
     {
         const std::wstring t = IniStr(L"debug", L"SelfCheckTest", L"");
@@ -5356,10 +5363,10 @@ static void FgOnPresentMsg(LONGLONG tWake) {
             } else {
                 // nasobek > 2: nGen vyhodnoceni za sebou (idx 1..nGen) do jednoho command bufferu
                 NVSDK_NGX_Result er = NVSDK_NGX_Result_Success;
-                if (g_uaOk && FgHlGen()) FgUiaRecord(cmd, k, hl, *sn);  // maska UI (DlssgUiAlpha) + zbran (v25w)
+                if (g_uaOk && FgHlGenD()) FgUiaRecord(cmd, k, hl, *sn);  // maska UI (DlssgUiAlpha) + zbran (v25w)
                 if (dgAdapt) {  // volani podle planu (posledni je uzaviraci); reset jen u jedineho volani (1,1)
                     for (int q = 0; q < apl.nCalls && NVSDK_NGX_SUCCEED(er); ++q)
-                        er = FgRecordDlssg(cmd, k, j, *sn, reset, hl && FgHlGen(), apl.call[q].idx, apl.call[q].cnt,
+                        er = FgRecordDlssg(cmd, k, j, *sn, reset, hl && FgHlGenD(), apl.call[q].idx, apl.call[q].cnt,
                                            apl.call[q].img);
                     // hlidani: miniatury skutecneho snimku ("real" od NGX) a zobrazenych mezisnimku
                     g_dw.pend[c].used = false;
@@ -5381,7 +5388,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                     }
                 }
                 for (int g = 1; g <= nGen && !dgAdapt && NVSDK_NGX_SUCCEED(er); ++g)
-                    er = FgRecordDlssg(cmd, k, j, *sn, reset, hl && FgHlGen(), g, nGen);
+                    er = FgRecordDlssg(cmd, k, j, *sn, reset, hl && FgHlGenD(), g, nGen);
                 if (NVSDK_NGX_FAILED(er)) {
                     // cmd buffer je v neznamem stavu: zahodit a snimek poslat jen jako kopii
                     FgFail("vyhodnoceni DLSS-G selhalo: %s", NgxStr(er).c_str());
@@ -5404,7 +5411,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                 IB(g_fgPres[k].img, COLOR, VK_ACCESS_SHADER_READ_BIT, 0, SRO, GEN),
                 hl ? IB(g_fgHl[k].img, COLOR, VK_ACCESS_SHADER_READ_BIT, 0, SRO, GEN) : VkImageMemoryBarrier{}};
             PB(cmd, ALL, ALL, hl ? 2 : 1, post);
-            if (hl && FgHlGen()) ++g_fgSt.hudless;
+            if (hl && (afg || fsrGen ? FgHlGen() : FgHlGenD())) ++g_fgSt.hudless;
             // FSR si skutecny snimek nevyrabi: kopie backbufferu do "real" (jako bez generatoru); DLSS-G ho kopiruje sam
             if (fsrGen || (adapt && !dgAdapt)) {
                 VkImageMemoryBarrier rb = IB(g_fgOut[j].real.img, COLOR, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -5565,7 +5572,8 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     }
 
     // Ladeni: ulozit dvojice interp / real
-    if (showInterp && g_fgDumpLeft > 0 && g_fgGenTotal > (unsigned)g_fgCfg.dumpAfter && FgDumpArmed()) {
+    if (g_fgDumpWait > 0) --g_fgDumpWait;
+    if (showInterp && g_fgDumpLeft > 0 && !g_fgDumpWait && g_fgGenTotal > (unsigned)g_fgCfg.dumpAfter && FgDumpArmed()) {
         if (vk.vkWaitForFences(g_dev, 1, &g_fgFence[c], VK_TRUE, 1000000000ull) == VK_SUCCESS) {
             wchar_t p1[MAX_PATH + 64], p2[MAX_PATH + 64], p0[MAX_PATH + 64];
             swprintf(p2, MAX_PATH + 64, L"%ls\\fgdump_%02d_real.bmp", g_dir.c_str(), g_fgDumpIdx);
@@ -5605,6 +5613,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
             }
             ++g_fgDumpIdx;
             --g_fgDumpLeft;
+            g_fgDumpWait = (unsigned)g_fgCfg.dumpEvery;
         }
     }
     g_fgPrevOutSlot = j;  // pro dump pristiho snimku
