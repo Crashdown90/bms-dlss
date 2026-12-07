@@ -192,7 +192,9 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - **Steam overlay with frame generation** (Shift+Tab, since 1.2.6): while the overlay is open the game is shown without
   frame generation, capped at the frame generation output target; frame generation comes back about a second after
   closing it (`[fg] OverlayFallback=1`). Steam notifications and the Steam FPS counter are still not visible with
-  frame generation on.
+  frame generation on. The overlay appears about 2 seconds after Shift+Tab (without frame generation about 0.2 s):
+  Steam needs that long to start drawing into the game window again. A second Shift+Tab during that wait is ignored,
+  and pressing it right after the overlay appears closes it again.
 - Security-camera monitors: ghost trails behind objects moving in the camera image were reported but could not be
   reproduced; the grain and image changes are fixed in 1.2.5. If you still see trails, please report the place.
 - Do not use the mod in multiplayer.
@@ -489,6 +491,9 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - **Steam overlay s Frame Generation** (Shift+Tab, od 1.2.6): dokud je overlay otevřený, hra se zobrazuje bez Frame
   Generation se stropem podle výstupu Frame Generation; Frame Generation se vrátí asi sekundu po zavření
   (`[fg] OverlayFallback=1`). Oznámení Steamu a počítadlo FPS Steamu se zapnutou Frame Generation pořád vidět nejsou.
+  Overlay se objeví asi 2 sekundy po Shift+Tab (bez Frame Generation asi za 0,2 s): Steamu tak dlouho trvá, než
+  začne do okna hry znovu kreslit. Druhý Shift+Tab během čekání Steam ignoruje a stisk hned po objevení overlay zase
+  zavře.
 - Monitory bezpečnostních kamer: hlášené stopy za pohybujícími se objekty v obraze kamery se nepodařilo vyvolat;
   zrnění a změny obrazu jsou opravené v 1.2.5. Pokud stopy pořád vidíš, napiš prosím, na kterém místě.
 - Mod nepoužívej v multiplayeru.

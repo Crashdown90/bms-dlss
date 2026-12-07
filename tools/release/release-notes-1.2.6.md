@@ -26,7 +26,10 @@ Unofficial mod for Black Mesa (Steam, Windows): NVIDIA DLSS / DLAA, AMD FSR and 
   game's image are not visible. Instead: the mod's own FPS counter (menu, or `[menu] FpsCounter=1`), OBS window or
   display capture; a frame rate limit set in RTSS still limits the game's real frames. With frame generation off
   these overlays work as usual.
-- Steam overlay with frame generation: Steam notifications and the Steam FPS counter are not visible.
+- Steam overlay with frame generation: it appears about 2 seconds after Shift+Tab (without frame generation about
+  0.2 s), because Steam needs that long to start drawing into the game window again. A second Shift+Tab during that
+  wait is ignored, and pressing it right after the overlay appears closes it again. Steam notifications and the Steam
+  FPS counter are not visible.
 - With ReShade and FSR frame generation, effects that change the colour of the HUD differently from the scene (e.g.
   Daltonize, DisplayDepth with blending, depth of field) can leave a faint coloured fringe next to the crosshair;
   UIMask with a widened or blurred mask leaves a faint halo around the HUD.
