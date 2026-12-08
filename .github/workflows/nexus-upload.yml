@@ -1,0 +1,139 @@
+name: Nexus Mods - upload release
+
+# Manual only. Takes the zip from a GitHub release, checks its SHA256 and uploads it to Nexus Mods
+# as a new version of the existing mod file. dry_run (default) only checks everything and uploads nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: GitHub release tag (e.g. V1.2.8)
+        required: true
+      dry_run:
+        description: Only check, upload nothing
+        type: boolean
+        default: true
+      update_description:
+        description: Also replace the mod page description with tools/release/nexus-description.bbcode
+        type: boolean
+        default: false
+      archive_existing:
+        description: Move the previous version to the archive
+        type: boolean
+        default: true
+      file_id:
+        description: Nexus mod file id to add the version to
+        default: "8441322"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    env:
+      API: https://api.nexusmods.com/v3
+      GAME: blackmesa
+      MOD: "58"
+      TAG: ${{ inputs.tag }}
+      FILE_ID: ${{ inputs.file_id }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      UPDATE_DESC: ${{ inputs.update_description }}
+      ARCHIVE: ${{ inputs.archive_existing }}
+      GH_TOKEN: ${{ github.token }}
+      NEXUS_API_KEY: ${{ secrets.NEXUS_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Download and verify the release zip
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^V[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Tag must look like V1.2.8"; exit 1; }
+          VER="${TAG#V}"
+          ZIP="bms-dlss-$VER.zip"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$ZIP" -p "$ZIP.sha256" -D dl
+          (cd dl && sha256sum -c "$ZIP.sha256")
+          SIZE=$(stat -c %s "dl/$ZIP")
+          echo "size $SIZE bytes"
+          [ "$SIZE" -lt $((100*1024*1024)) ] || { echo "Zip is over 100 MiB: multipart upload is not implemented here"; exit 1; }
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          echo "SIZE=$SIZE" >> "$GITHUB_ENV"
+          echo "MD5=$(md5sum "dl/$ZIP" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Check API key, mod and mod file
+        run: |
+          set -euo pipefail
+          [ -n "${NEXUS_API_KEY:-}" ] || { echo "Secret NEXUS_API_KEY is missing"; exit 1; }
+          get() {
+            code=$(curl -sS -o resp.json -w '%{http_code}' -H "apikey: $NEXUS_API_KEY" -H 'Accept: application/json' "$API$1")
+            echo "GET $1 -> HTTP $code"
+            [ "$code" = "200" ] || { head -c 800 resp.json; echo; exit 1; }
+          }
+          get "/games/$GAME/mods/$MOD"
+          MODID=$(jq -r '.data.id' resp.json)
+          echo "mod: $(jq -r '.data.name' resp.json), version on Nexus $(jq -r '.data.version' resp.json)"
+          echo "MODID=$MODID" >> "$GITHUB_ENV"
+          get "/mod-files/$FILE_ID"
+          jq -c '.data | {id, name}' resp.json
+          if [ "$UPDATE_DESC" = "true" ]; then
+            [ -s tools/release/nexus-description.bbcode ] || { echo "nexus-description.bbcode missing"; exit 1; }
+            grep -q "$VER" tools/release/nexus-description.bbcode || { echo "nexus-description.bbcode does not mention $VER"; exit 1; }
+            ! grep -q "PENDING" tools/release/nexus-description.bbcode || echo "Warning: description still contains PENDING"
+          fi
+          echo "Plan: upload $ZIP ($SIZE bytes, md5 $MD5) as version $VER of mod file $FILE_ID, archive previous: $ARCHIVE, update description: $UPDATE_DESC"
+          if [ "$DRY_RUN" = "true" ]; then echo "dry_run: nothing uploaded"; fi
+
+      - name: Upload to Nexus Mods
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          api() {  # method path [json]
+            if [ $# -ge 3 ]; then
+              code=$(curl -sS -o resp.json -w '%{http_code}' -X "$1" -H "apikey: $NEXUS_API_KEY" \
+                -H 'Accept: application/json' -H 'Content-Type: application/json' --data "$3" "$API$2")
+            else
+              code=$(curl -sS -o resp.json -w '%{http_code}' -X "$1" -H "apikey: $NEXUS_API_KEY" \
+                -H 'Accept: application/json' "$API$2")
+            fi
+            echo "$1 $2 -> HTTP $code"
+            case "$code" in 2*) ;; *) head -c 1500 resp.json; echo; exit 1;; esac
+          }
+          # 1. upload session
+          api POST /uploads "$(jq -n --arg f "$ZIP" --argjson s "$SIZE" --arg m "$MD5" '{filename: $f, size_bytes: $s, md5: $m}')"
+          UPID=$(jq -r '.data.id' resp.json)
+          URL=$(jq -r '.data.presigned_url' resp.json)
+          echo "upload $UPID"
+          # 2. data
+          MD5B64=$(openssl dgst -md5 -binary "dl/$ZIP" | base64)
+          code=$(curl -sS -o put.txt -w '%{http_code}' -X PUT -T "dl/$ZIP" \
+            -H "Content-Disposition: attachment; filename=\"$ZIP\"" -H "Content-MD5: $MD5B64" "$URL")
+          echo "PUT data -> HTTP $code"
+          case "$code" in 2*) ;; *) head -c 1500 put.txt; echo; exit 1;; esac
+          # 3. finalise and wait until available
+          api POST "/uploads/$UPID/finalise"
+          for i in $(seq 1 60); do
+            api GET "/uploads/$UPID"
+            STATE=$(jq -r '.data.state' resp.json)
+            echo "state $STATE"
+            [ "$STATE" = "available" ] && break
+            sleep 10
+          done
+          [ "$STATE" = "available" ] || { echo "Upload did not become available in 10 minutes"; exit 1; }
+          # 4. new version of the mod file
+          BODY=$(jq -n --arg u "$UPID" --arg n "bms-dlss $VER" --arg v "$VER" --argjson a "$ARCHIVE" \
+            --arg d "bms-dlss $VER - see the changelog and README.md in the zip." \
+            '{upload_id: $u, name: $n, version: $v, file_category: "main", description: $d,
+              update_mod_version: true, archive_existing_file: $a}')
+          api POST "/mod-files/$FILE_ID/versions" "$BODY"
+          jq -c '.data | {file: .file.id, version: .version}' resp.json
+          # 5. optional: mod page description
+          if [ "$UPDATE_DESC" = "true" ]; then
+            api PATCH "/mods/$MODID" "$(jq -n --rawfile d tools/release/nexus-description.bbcode '{description: ($d | gsub("\r"; ""))}')"
+            echo "description updated"
+          fi
