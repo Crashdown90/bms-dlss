@@ -154,6 +154,7 @@ struct PCfg {
     // monitor -> swapchain presenteru znovu (ScHealComposed). 0 = vypnuto.
     bool healComposed = true;
     bool ovlFallback = true;  // [fg] OverlayFallback=1: se Steam overlayem otevrenym zobrazuje DXVK (FG docasne stranou)
+    bool keepPresWnd = false;  // [debug] KeepPresentWindow=1: prezentacni okno mezi zapnutimi presenteru stejne (g_presWndKept)
     // [fg] GamePresent=1 (vychozi): snimky FG zobrazuje proxy v procesu hry (src/gamepresent.inl) - jen tak ovladac
     // zapne VRR (G-SYNC / FreeSync v okne); 0 = jako do v19 (helper prezentuje sam, monitor na pevne frekvenci)
     bool gamePresent = true;
@@ -187,6 +188,7 @@ const UINT WMP_CHILD = WM_APP + 0x52;    // wParam = rodic -> HWND
 const UINT WMP_DESTROY = WM_APP + 0x53;  // wParam = okno
 const UINT WMP_UNSTICK = WM_APP + 0x54;  // wParam = okno hry
 const UINT WMP_SHOW = WM_APP + 0x55;     // wParam = dcerine okno proxy, lParam = SW_* (synchronne, jen vlastni okna)
+const UINT WMP_REUSE = WM_APP + 0x56;    // wParam = skryte prezentacni okno, lParam = rodic -> 1 = na celou plochu, nahoru, ukazat
 HINSTANCE g_hinst;
 HWND g_ctl;  // okno pro zpravy (HWND_MESSAGE) vlakna oken
 // alttab.inl: flip DXVK podle popredi okna hry (vlakno oken; udalost zmeny popredi a pro jistotu kazdych ~50 ms)
@@ -220,6 +222,13 @@ LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                         rc.bottom, parent, nullptr, g_hinst, nullptr);
     }
     if (m == WMP_DESTROY) return DestroyWindow((HWND)w);
+    if (m == WMP_REUSE) {  // [debug] KeepPresentWindow: okno nad ostatnimi detmi okna hry (jako nove vytvorene)
+        HWND cw = (HWND)w, parent = (HWND)l;
+        if (!IsWindow(cw) || GetParent(cw) != parent) return 0;
+        RECT rc = {};
+        GetClientRect(parent, &rc);
+        return SetWindowPos(cw, HWND_TOP, 0, 0, rc.right, rc.bottom, SWP_SHOWWINDOW | SWP_NOACTIVATE) ? 1 : 0;
+    }
     if (m == WM_TIMER) {
         AtTick();
         return 0;
@@ -422,6 +431,10 @@ volatile LONG64 g_maxDoneWait;  // nejvyssi hodnota semDone, na kterou GPU (fron
 // videt (overeno ve hre 2026-11-18) - proto se pri zaloze toto okno znici a DXVK kresli do okna hry, na kterem
 // zadny swapchain nikdy nebyl.
 HWND g_presWnd;
+// [debug] KeepPresentWindow=1 (pokus, GitHub #3): prezentacni okno se pri vypnuti presenteru jen skryje a pri dalsim
+// zapnuti pouzije znovu (Steam overlay pak nevidi pri kazdem prepnuti nove okno). Jen kdyz na nem uz zadny swapchain
+// neni (vlakno zobrazeni skoncilo, helper swapchain uvolnil); pri zaloze se nici jako drive.
+HWND g_presWndKept;
 int g_offShrink;  // [fg] OffWindow: 1..2 = DXVK jeste tolik snimku do zmenseneho okna, 3 = skryt
 
 void SyncChild(HWND child) {
@@ -1337,6 +1350,8 @@ void Fallback(const char* reason) {
     g_fbTick = GetTickCount64();
     g_direct = false;
     g_probeGaveUp = false;
+    if (g_presWndKept && g_ctl) SendMessageW(g_ctl, WMP_DESTROY, (WPARAM)g_presWndKept, 0);  // KeepPresentWindow
+    g_presWndKept = nullptr;
     // Prezentacni okno helperu znicit (helper uz nebezi): s nim zmizi i swapchain helperu, i kdyz ho helper
     // neuvolnil (zabit) - jinak by DWM v tom miste dal ukazoval jeho posledni snimek.
     if (g_presWnd && g_presWnd == g_gameWnd) {  // Target=1: okno hry nejde znicit
@@ -1530,7 +1545,17 @@ bool StopPresenter(const char* why) {
     GpStop("FG vypnuta");
     g_gpActive = false;
     if (g_presWnd && g_presWnd != g_gameWnd) {
-        SendMessageW(g_ctl, WMP_DESTROY, (WPARAM)g_presWnd, 0);
+        // [debug] KeepPresentWindow: okno jen skryt, kdyz na nem uz zadny swapchain neni (vlakno zobrazeni skoncilo,
+        // helper swapchain uvolnil); jinak znicit jako drive (s oknem zmizi i neuvolneny swapchain)
+        const bool keep = cfg.keepPresWnd && !g_gpZombie && !(g_sh && g_sh->swapchainAlive);
+        if (keep && SendMessageW(g_ctl, WMP_SHOW, (WPARAM)g_presWnd, SW_HIDE)) {
+            g_presWndKept = g_presWnd;
+        } else {
+            if (cfg.keepPresWnd)
+                Log("prezentace: KeepPresentWindow - prezentacni okno %p se nici (swapchain %s)", (void*)g_presWnd,
+                    g_gpZombie ? "vlakna zobrazeni neuvolnen" : (g_sh && g_sh->swapchainAlive) ? "helperu neuvolnen" : "?");
+            SendMessageW(g_ctl, WMP_DESTROY, (WPARAM)g_presWnd, 0);
+        }
     }
     g_presWnd = nullptr;
     if (g_vkReady && FinishAll()) {
@@ -1591,10 +1616,19 @@ bool StartPresenter(IDirect3DDevice9* d) {
     g_startChk = g_startPaused = 0;
     if (!g_vkReady && !InitVk(d)) return Fallback("Vulkan DXVK nedostupny"), false;
     if (d != g_vkDev) return Fallback("nove hlavni zarizeni"), false;
-    if (cfg.target == 1)
+    if (cfg.target == 1) {
         g_presWnd = g_gameWnd;  // primo okno hry (nejmensi latence; tvrdy konec helperu ho ale "zamrazi")
-    else if (EnsureWndThread())
-        g_presWnd = (HWND)SendMessageW(g_ctl, WMP_CHILD, (WPARAM)g_gameWnd, 0);
+    } else if (EnsureWndThread()) {
+        // [debug] KeepPresentWindow: skryte okno z minuleho zapnuti znovu (jen dite aktualniho okna hry)
+        HWND kept = g_presWndKept;
+        g_presWndKept = nullptr;
+        if (kept && cfg.keepPresWnd && SendMessageW(g_ctl, WMP_REUSE, (WPARAM)kept, (LPARAM)g_gameWnd)) {
+            g_presWnd = kept;
+        } else {
+            if (kept) SendMessageW(g_ctl, WMP_DESTROY, (WPARAM)kept, 0);
+            g_presWnd = (HWND)SendMessageW(g_ctl, WMP_CHILD, (WPARAM)g_gameWnd, 0);
+        }
+    }
     if (!g_presWnd) return Fallback("prezentacni okno helperu nevzniklo"), false;
     const bool shrink = g_child && g_state == PS_OFF && cfg.offOwn;
     if (shrink)
@@ -4207,6 +4241,9 @@ void FgLimiter() {
 
 }  // namespace
 
+// Diagnostika kurzoru hry pro radek "vykon" (gamethreads.inl MdPerf; vola menu.inl)
+void Gt_MouseDiag(char* buf, size_t n) { MdPerf(buf, n); }
+
 // ---------------------------------------------------------------------------------------------------------------
 void Present_LoadConfig(const wchar_t* ini) {
     auto num = [ini](const wchar_t* key, int def) {
@@ -4243,6 +4280,10 @@ void Present_LoadConfig(const wchar_t* ini) {
     if (cfg.noFgCap > 0) cfg.noFgCap = std::max(20, std::min(9999, cfg.noFgCap));
     else if (cfg.noFgCap < 0) cfg.noFgCap = -1;
     g_ssPumpOn = g_ssOn || cfg.noFgCap != 0;
+    g_minNoAct = num(L"MinimizeNoActivate", 1) != 0;  // gamethreads.inl Md_ShowWindow (hacek IAT modulu hry)
+    if (g_minNoAct && !g_gtOn) g_gtOn = true;
+    if (!g_minNoAct)
+        Log("config [present]: MinimizeNoActivate=0 - hra minimalizuje okno s aktivaci dalsiho okna (chovani do 1.2.6)");
     if (cfg.noFgCap)
         Log("config [present]: NoFgCap=%d - strop FPS bez Frame Generation %s, spanek v pumpe zprav pred odberem vstupu "
             "(zaloha spanek po Present)", cfg.noFgCap, cfg.noFgCap < 0 ? "podle monitoru (Hz - Hz^2/3600 minus LimiterMargin)" : "presne");
@@ -4390,6 +4431,7 @@ void Present_LoadConfig(const wchar_t* ini) {
     cfg.offOwn = GetPrivateProfileIntW(L"fg", L"OffWindow", 0, ini) == 1;
     cfg.healComposed = GetPrivateProfileIntW(L"fg", L"HealComposed", 1, ini) == 1;
     cfg.ovlFallback = GetPrivateProfileIntW(L"fg", L"OverlayFallback", 1, ini) != 0;
+    cfg.keepPresWnd = GetPrivateProfileIntW(L"debug", L"KeepPresentWindow", 0, ini) == 1;
     if (cfg.offOwn) cfg.offChild = true;
     // FG zapnuta za behu: swapchain presenteru jednou znovu vytvorit tolik ms po prvnim (proti zamrzlemu obrazu,
     // kdyz DWM swapchain po DXVK v okne hry nezobrazi). 0 = vypnuto.
@@ -4504,6 +4546,8 @@ void Present_LoadConfig(const wchar_t* ini) {
             cfg.fgResumeGuard, cfg.fgResumeGuard ? " s (po Alt+Tab strop / stupen z doby pred nim, nic nesrazet)" : " (vyp)");
         Log("config [fg]: OverlayFallback=%d%s", (int)cfg.ovlFallback,
             cfg.ovlFallback ? " (Steam overlay otevreny: zobrazuje DXVK, FG docasne stranou)" : " (vyp)");
+        if (cfg.keepPresWnd)
+            Log("config [debug]: KeepPresentWindow=1 (prezentacni okno se pri vypnuti presenteru jen skryje a pouzije znovu)");
         Log("config [fg] adaptivni: AdaptMinFps=%d%s AdaptLowMult=%d", cfg.adaptMinFps,
             cfg.adaptMinFps ? " (zamek nejde pod, hra pod ni = cil vystupu nejvys AdaptLowMult x skutecne)" : " (vyp)",
             cfg.adaptLowMult);

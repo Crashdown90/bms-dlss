@@ -26,6 +26,10 @@
 // kresli do sub-rectu (viewport hry), most kopiruje jen render.
 
 #include "water_kill_ps.h"  // kWaterKillPs (src/shaders/water.hlsl)
+#include "water_edge_vs.h"   // kWaterEdgeVs: zuzeni hladiny u toho, co ji zakryva ([upscale] WaterEdge)
+#include "water_edge1_ps.h"  // kWaterEdge1Ps
+#include "water_edge2_ps.h"  // kWaterEdge2Ps
+#include "water_edge3_ps.h"  // kWaterEdge3Ps
 
 static IDirect3DTexture9* g_rmTex;
 static IDirect3DSurface9* g_rmRT;
@@ -41,7 +45,7 @@ static bool g_rmLoggedArm, g_rmLoggedFirst, g_rmLoggedGlass;
 static IDirect3DSurface9* g_rmLastDS;  // depth-stencil sceny minuleho snimku (jen identita; g_sceneDS se nuluje v Present)
 // Statistika intervalu radku "vykon" (RmPerf)
 static struct {
-    unsigned frames, masked, add, alpha, clear, decal, modulate, mrt, fail, glass, screen, water, resolve;
+    unsigned frames, masked, add, alpha, clear, decal, modulate, mrt, fail, glass, screen, water, resolve, edge;
     uint64_t qpc;
 } g_rmSt;
 
@@ -148,6 +152,16 @@ static bool g_wtrZCleared;        // od nabiti masky uz vlastni hloubka smazana
 static unsigned g_wtrZDraws;      // draw hladiny s vlastni hloubkou od nabiti masky
 static IDirect3DPixelShader9* g_wtrKillPs;
 static bool g_wtrResolveLogged;
+// Zuzeni hladiny ([upscale] WaterEdge = N px, vychozi 3, 0 = jako 1.2.6): tenka stebla travy a hrany vetvi ve vode se s jitterem
+// kazdou fazi kresli do jinych pixelu. Pixel na jejich okraji pak stridave byl a nebyl v masce (DLSS bez historie /
+// s historii, FSR reactive / bez) a trava se trasla. Po pruchodu zakryti se proto z masky vynuluji pixely hladiny,
+// ktere maji do N px pixel bez masky (kopie masky + jeden pruchod, src/shaders/water.hlsl PSEdgeN).
+static IDirect3DTexture9* g_wtrEdgeTex;  // kopie masky po zakryti (A8R8G8B8, velikost masky)
+static IDirect3DSurface9* g_wtrEdgeSurf;
+static IDirect3DVertexShader9* g_wtrEdgeVs;
+static IDirect3DPixelShader9* g_wtrEdgePs;
+static bool g_wtrEdgeBroken;             // do Resetu bez zuzeni (chyba vytvoreni)
+static bool g_wtrEdgeLogged;
 
 static bool g_wtrFrame;           // tento snimek se hladina do masky kresli (podle beziciho upscaleru, RmOnZClear)
 
@@ -236,6 +250,10 @@ static void RmReleaseTargets() {
     if (g_wtrZTex) g_wtrZTex->Release();
     g_wtrZ = nullptr;
     g_wtrZTex = nullptr;
+    if (g_wtrEdgeSurf) g_wtrEdgeSurf->Release();
+    if (g_wtrEdgeTex) g_wtrEdgeTex->Release();
+    g_wtrEdgeSurf = nullptr;
+    g_wtrEdgeTex = nullptr;
     g_wtrZCleared = false;
     g_wtrZDraws = 0;
     g_rmRT = nullptr;
@@ -559,6 +577,37 @@ static inline void RmReplay(IDirect3DDevice9* d, F draw) {
     g_rmSt.qpc += (uint64_t)(t1.QuadPart - t0.QuadPart);
 }
 
+// Kopie masky a shadery pro zuzeni hladiny ([upscale] WaterEdge); false = zuzeni se tento snimek nedela
+static bool WtrEdgeEnsure(IDirect3DDevice9* d) {
+    if (g_wtrEdgeBroken) return false;
+    const char* what = nullptr;
+    HRESULT hr = S_OK;
+    if (!g_wtrEdgeTex) {
+        hr = d->CreateTexture(g_rmW, g_rmH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_wtrEdgeTex,
+                              nullptr);
+        if (SUCCEEDED(hr) && g_wtrEdgeTex) hr = g_wtrEdgeTex->GetSurfaceLevel(0, &g_wtrEdgeSurf);
+        if (FAILED(hr) || !g_wtrEdgeSurf) what = "kopie masky";
+    }
+    if (!what && !g_wtrEdgeVs) {
+        hr = o_CreateVS ? o_CreateVS(d, (const DWORD*)kWaterEdgeVs, &g_wtrEdgeVs)
+                        : d->CreateVertexShader((const DWORD*)kWaterEdgeVs, &g_wtrEdgeVs);
+        if (FAILED(hr) || !g_wtrEdgeVs) what = "vertex shader";
+    }
+    if (!what && !g_wtrEdgePs) {
+        const int r = g_cfg.waterEdge;
+        const DWORD* code = (const DWORD*)(r <= 1 ? kWaterEdge1Ps : r == 2 ? kWaterEdge2Ps : kWaterEdge3Ps);
+        hr = o_CreatePS ? o_CreatePS(d, code, &g_wtrEdgePs) : d->CreatePixelShader(code, &g_wtrEdgePs);
+        if (FAILED(hr) || !g_wtrEdgePs) what = "pixel shader";
+    }
+    if (what) {
+        g_wtrEdgeBroken = true;
+        Log("WARN: vodni hladina: zuzeni u zakryti (WaterEdge) nejde pripravit (%s, 0x%08X) - hladina v masce bez "
+            "zuzeni", what, (unsigned)hr);
+        return false;
+    }
+    return true;
+}
+
 // Konec sceny (ScenePrep): vynulovat masku tam, kde hladinu zakryva neco blizsiho v hotove hloubce sceny. Stav hry se
 // uklada a vraci jako u davky MV objektu (state block + cile, viewport, scissor; hooky behem toho jen propousteji).
 static void WtrResolve(IDirect3DDevice9* d) {
@@ -630,6 +679,37 @@ static void WtrResolve(IDirect3DDevice9* d) {
             Log("vodni hladina: prvni pruchod zakryti na konci sceny (maska %ux%u, draw hladiny %u)", g_rmW, g_rmH,
                 g_wtrZDraws);
         }
+        // Zuzeni hladiny u toho, co ji zakryva (WaterEdge px): kopie masky po zakryti, pak pruchod, ktery pixel hladiny
+        // s pixelem bez masky v okoli vynuluje (cil je dal maska, bez testu hloubky)
+        if (g_cfg.waterEdge > 0 && WtrEdgeEnsure(d) &&
+            SUCCEEDED(o_StretchRect(d, g_rmRT, nullptr, g_wtrEdgeSurf, nullptr, D3DTEXF_POINT))) {
+            d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+            d->SetTexture(1, g_wtrEdgeTex);
+            d->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            d->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            d->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+            d->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+            d->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
+            d->SetVertexShader(g_wtrEdgeVs);
+            d->SetFVF(D3DFVF_XYZW | D3DFVF_TEX1);
+            ScrSetPs(d, g_wtrEdgePs);
+            const float iw = 1.0f / (float)g_rmW, ih = 1.0f / (float)g_rmH;
+            // hodnota hladiny tak, jak ji cil A8R8G8B8 ulozil (8 bitu)
+            const float c1[4] = {iw, ih, floorf(WtrValue() * 255.0f + 0.5f) / 255.0f, 0.0f};
+            d->SetPixelShaderConstantF(1, c1, 1);
+            // ctyruhelnik v prostoru orezu posunuty o pul pixelu: stred pixelu i cte texel i (D3D9)
+            const float x0 = -1.0f - iw, x1 = 1.0f - iw, y0 = 1.0f + ih, y1 = -1.0f + ih;
+            const float q[4][6] = {{x0, y0, 0.5f, 1.0f, 0.0f, 0.0f}, {x1, y0, 0.5f, 1.0f, 1.0f, 0.0f},
+                                   {x0, y1, 0.5f, 1.0f, 0.0f, 1.0f}, {x1, y1, 0.5f, 1.0f, 1.0f, 1.0f}};
+            o_DrawPrimUP(d, D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]);
+            ++g_rmSt.edge;
+            if (!g_wtrEdgeLogged) {
+                g_wtrEdgeLogged = true;
+                Log("vodni hladina: prvni zuzeni u zakryti (WaterEdge %d px, hodnota hladiny %.4f)", g_cfg.waterEdge,
+                    c1[2]);
+            }
+        }
     } else {
         ++g_rmSt.fail;
     }
@@ -679,6 +759,11 @@ static void RmBeforeReset() {
     g_wtrConstPs = nullptr;
     if (g_wtrKillPs) g_wtrKillPs->Release();
     g_wtrKillPs = nullptr;
+    if (g_wtrEdgeVs) g_wtrEdgeVs->Release();
+    if (g_wtrEdgePs) g_wtrEdgePs->Release();
+    g_wtrEdgeVs = nullptr;
+    g_wtrEdgePs = nullptr;
+    g_wtrEdgeBroken = false;
     g_wtrZBroken = false;
     g_wtrBound = false;
     memset(g_scrView, 0, sizeof g_scrView);
@@ -694,9 +779,9 @@ void ProxyReactivePerf(char* buf, size_t n) {
         QueryPerformanceFrequency(&f);
         const double fr = (double)g_rmSt.frames;
         snprintf(buf, n,
-                 " | maska: %.0f %% snimku, na snimek adit %.1f pruhl %.1f obrazovky %.2f voda %.2f (zakryti %.2f) nulovani %.1f (vynech. decal "
+                 " | maska: %.0f %% snimku, na snimek adit %.1f pruhl %.1f obrazovky %.2f voda %.2f (zakryti %.2f zuzeni %.2f) nulovani %.1f (vynech. decal "
                  "%.1f sklo %.1f blend %.1f MRT %u chyb %u), CPU %.3f ms",
-                 100.0 * g_rmSt.masked / fr, g_rmSt.add / fr, g_rmSt.alpha / fr, g_rmSt.screen / fr, g_rmSt.water / fr, g_rmSt.resolve / fr,
+                 100.0 * g_rmSt.masked / fr, g_rmSt.add / fr, g_rmSt.alpha / fr, g_rmSt.screen / fr, g_rmSt.water / fr, g_rmSt.resolve / fr, g_rmSt.edge / fr,
                  g_rmSt.clear / fr,
                  g_rmSt.decal / fr,
                  g_rmSt.glass / fr, g_rmSt.modulate / fr, g_rmSt.mrt, g_rmSt.fail,

@@ -195,7 +195,8 @@ void AtTick() {
     if (!top && !msTop) s_forced = false;
     if (((top && s_mins) || msTop) && !s_forced && now - g_atLostAt >= 700) {
         s_forced = true;
-        ShowWindowAsync(g_gameWnd, SW_MINIMIZE);
+        // bez aktivace jineho okna (jinak Windows obcas aktivuje minimalizovane okno hry, gamethreads.inl Md_ShowWindow)
+        ShowWindowAsync(g_gameWnd, g_minNoAct ? SW_SHOWMINNOACTIVE : SW_MINIMIZE);
         Log("alt+tab: hra se ani po 0,7 s neminimalizovala - minimalizuji");
     }
     {

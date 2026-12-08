@@ -18,3 +18,35 @@ KillOut PSKill(float2 uv : TEXCOORD0) {
     o.depth = w - cBias.x;
     return o;
 }
+
+// PSEdgeN ([upscale] WaterEdge = N px): po zakryti zuzit hladinu v masce kolem toho, co ji zakryva (trava, vetve, breh).
+// Tenka stebla a hrany se s jitterem v kazde fazi kresli do jinych pixelu, takze by jejich okraj stridave byl a nebyl
+// v masce (bez historie / s historii) a trasl se. Pixel hladiny (hodnota = cWater.z) se vynuluje, kdyz je do N px od
+// nej pixel bez masky (0). Jine hodnoty (zive obrazovky, castice) se nemeni a hladinu nezuzuji.
+// sMask = kopie masky po zakryti; cWater.xy = velikost pixelu v uv, cWater.z = hodnota hladiny v masce.
+sampler2D sMask : register(s1);
+float4 cWater : register(c1);
+
+float4 WaterEdge(float2 uv, int r) {
+    float4 c = tex2D(sMask, uv);
+    if (abs(c.a - cWater.z) > 0.006) return c;  // +-1,5 kroku 8 bitu (zaokrouhleni zapisu)
+    float e = 1.0;
+    [unroll] for (int y = -r; y <= r; ++y)
+        [unroll] for (int x = -r; x <= r; ++x)
+            e = min(e, tex2Dlod(sMask, float4(uv + float2(x, y) * cWater.xy, 0, 0)).a);
+    return e < 0.002 ? 0 : c;
+}
+// ps_3_0 potrebuje vs_3_0: ctyruhelnik pres cely cil uz v prostoru orezu (posun o pul pixelu dela proxy ve vrcholech)
+struct EdgeVsOut {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+EdgeVsOut VSEdge(float4 pos : POSITION, float2 uv : TEXCOORD0) {
+    EdgeVsOut o;
+    o.pos = pos;
+    o.uv = uv;
+    return o;
+}
+float4 PSEdge1(float2 uv : TEXCOORD0) : COLOR0 { return WaterEdge(uv, 1); }
+float4 PSEdge2(float2 uv : TEXCOORD0) : COLOR0 { return WaterEdge(uv, 2); }
+float4 PSEdge3(float2 uv : TEXCOORD0) : COLOR0 { return WaterEdge(uv, 3); }

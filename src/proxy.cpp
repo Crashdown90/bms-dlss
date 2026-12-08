@@ -253,6 +253,9 @@ struct Config {
     // [upscale] WaterDlss (vychozi 1; 0 = chovani 1.2.5): hladina do masky i s DLSS - helper jejim pixelum da MV mimo
     // obraz (DLSS na hladine nepouzije historii)
     bool waterDlss = true;
+    // [upscale] WaterEdge (vychozi 3, 0-3 px; 0 = chovani 1.2.6): hladina v masce se zuzi o tolik pixelu kolem toho, co
+    // ji zakryva (trava a vetve ve vode, breh) - okraje tenkych stebel s jitterem nestridaji maskou a netrasou se
+    int waterEdge = 3;
     // [debug] WaterOcclusion (vychozi 1): hladina do masky s vlastni hloubkou + pruchod zakryti na konci sceny;
     // 0 = jen test proti hloubce sceny v okamziku draw
     bool waterOccl = true;
@@ -554,10 +557,12 @@ static void LoadConfig() {
         g_cfg.waterReactive = w;
         g_cfg.waterDlss = wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0) != 0;
         g_cfg.waterOccl = wcstol(IniStr(L"debug", L"WaterOcclusion", L"1").c_str(), nullptr, 0) != 0;
-        Log("config [upscale]: WaterReactive=%.2f (%s) WaterDlss=%d (%s)%s", w,
+        g_cfg.waterEdge = std::min(3, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterEdge", L"3").c_str(), nullptr, 0)));
+        Log("config [upscale]: WaterReactive=%.2f (%s) WaterDlss=%d (%s) WaterEdge=%d (%s)%s", w,
             w > 0.0f ? "vodni hladina do masky: FSR na ni drzi mene historie" : "vypnuto, hladina s FSR jako v 1.2.5",
             (int)g_cfg.waterDlss,
-            g_cfg.waterDlss ? "s DLSS hladina bez historie" : "vypnuto, hladina s DLSS jako v 1.2.5",
+            g_cfg.waterDlss ? "s DLSS hladina bez historie" : "vypnuto, hladina s DLSS jako v 1.2.5", g_cfg.waterEdge,
+            g_cfg.waterEdge > 0 ? "hladina v masce zuzena u travy a predmetu ve vode" : "bez zuzeni, jako v 1.2.6",
             (w > 0.0f || g_cfg.waterDlss) && !g_cfg.waterOccl ? " [debug] WaterOcclusion=0" : "");
     }
     // [keys] DebugKeys=0 (vychozi): ladici klavesy vypnute (kod 0 = zadna klavesa; KeyDown(0) je vzdy false, hacek je

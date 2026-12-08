@@ -33,9 +33,11 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <vulkan/vulkan.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "bmsd_shared.h"
 #include "dxvk_interop.h"  // ID3D9VkInteropTexture, ID3D9VkInteropDevice (DXVK v3.1.1)
@@ -434,8 +436,43 @@ bool StartHelper() {
     std::wstring cmd = L"\"" + exe + L"\" " + std::to_wstring(pid);
     STARTUPINFOW si = {sizeof si};
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, ProxyDir(), &si,
-                        &pi)) {
+    // [debug] HelperNoSteamOverlay (pokus, GitHub #3; vychozi 0 = beze zmeny): Steam overlay v procesu hry zachytava
+    // CreateProcess a vklada se i do helperu - dve instance overlaye. Helper dostane vlastni prostredi (kopie prostredi
+    // hry): 1 = navic SteamNoOverlayUIDrawing=1 (overlay v helperu nekresli UI) a DISABLE_VK_LAYER_VALVE_steam_overlay_1=1
+    // (zavadec Vulkanu helperu vrstvu Steam overlaye nenacte), 2 = navic bez SteamGameId / SteamOverlayGameId.
+    // Nic se neodpojuje ani neukoncuje.
+    std::vector<wchar_t> env;
+    const int noOvl = (int)GetPrivateProfileIntW(L"debug", L"HelperNoSteamOverlay", 0,
+                                                 (std::wstring(ProxyDir()) + L"\\bms_dlss.ini").c_str());
+    if (noOvl == 1 || noOvl == 2) {
+        std::vector<std::wstring> vars;
+        if (wchar_t* blk = GetEnvironmentStringsW()) {
+            for (const wchar_t* p = blk; *p; p += wcslen(p) + 1) {
+                const std::wstring v = p;
+                auto is = [&v](const wchar_t* name) {
+                    const size_t n = wcslen(name);
+                    return v.size() > n && v[n] == L'=' && _wcsnicmp(v.c_str(), name, n) == 0;
+                };
+                if (is(L"SteamNoOverlayUIDrawing") || is(L"DISABLE_VK_LAYER_VALVE_steam_overlay_1")) continue;
+                if (noOvl == 2 && (is(L"SteamGameId") || is(L"SteamOverlayGameId"))) continue;
+                vars.push_back(v);
+            }
+            FreeEnvironmentStringsW(blk);
+        }
+        vars.push_back(L"SteamNoOverlayUIDrawing=1");
+        vars.push_back(L"DISABLE_VK_LAYER_VALVE_steam_overlay_1=1");  // vrstva Vulkan Steam overlaye (manifest Steamu)
+        // blok prostredi seradit podle jmena (bez rozliseni velikosti; "=C:" apod. zustanou na zacatku)
+        std::sort(vars.begin(), vars.end(),
+                  [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+        for (const std::wstring& v : vars) env.insert(env.end(), v.c_str(), v.c_str() + v.size() + 1);
+        env.push_back(0);
+        Log("most: [debug] HelperNoSteamOverlay=%d - helper s SteamNoOverlayUIDrawing=1 a bez vrstvy Vulkan Steam "
+            "overlaye%s", noOvl,
+            noOvl == 2 ? " a bez SteamGameId / SteamOverlayGameId" : "");
+    }
+    if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | (env.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT), env.empty() ? nullptr : env.data(),
+                        ProxyDir(), &si, &pi)) {
         Log("most: nelze spustit %ls (chyba %lu)", exe.c_str(), GetLastError());
         return false;
     }
@@ -1285,8 +1322,8 @@ void Interop_OnPresent() {
         ProxyPartBPerf(partB, sizeof partB);  // cast B: prazdne, kdyz se v intervalu neobjevila
         ProxyLatencyPerf(lat, sizeof lat);    // regulator latence: prazdne pri [latency] Mode=0
         ProxyReactivePerf(rm, sizeof rm);     // maska reaktivity: prazdne pri [upscale] ReactiveMask=0
-        char cam[200];
-        ProxyCamInputPerf(cam, sizeof cam);   // otaceni kamery a vstup mysi za interval
+        char cam[640];
+        ProxyCamInputPerf(cam, sizeof cam);   // otaceni kamery a vstup mysi za interval (+ diagnostika kurzoru hry)
         Log("vykon %.1f s: %.1f FPS, snimek prum %.2f / max %.2f ms | %s | %s%s%s%s%s%s", el / 1000.0,
             g_stFrame.n * 1000.0 / el, g_stFrame.avg(), g_stFrame.max, bridge, obj, objHelper, partB, lat, rm, cam);
     } else {

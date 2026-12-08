@@ -314,6 +314,127 @@ static BOOL WINAPI Gt_PeekMessageA(LPMSG m, HWND h, UINT a, UINT b, UINT f) {
     return r;
 }
 
+// Kurzor a mys z modulu hry (diagnostika "mys mrtva po Alt+Tab", 2026-12-08): volani SetCursorPos, SetCursor,
+// ShowCursor, SetCapture / ReleaseCapture, ShowWindow a SetForegroundWindow z modulu hry se jen pocitaji a predaji
+// dal. Cast radku "vykon" (Gt_MouseDiag); ShowWindow / SetForegroundWindow / zmena pocitadla ShowCursor rovnou do logu.
+typedef BOOL(WINAPI* PFN_MdSetCursorPos)(int, int);
+typedef HCURSOR(WINAPI* PFN_MdSetCursor)(HCURSOR);
+typedef int(WINAPI* PFN_MdShowCursor)(BOOL);
+typedef HWND(WINAPI* PFN_MdSetCapture)(HWND);
+typedef BOOL(WINAPI* PFN_MdReleaseCapture)();
+typedef BOOL(WINAPI* PFN_MdShowWindow)(HWND, int);
+typedef BOOL(WINAPI* PFN_MdSetFg)(HWND);
+static PFN_MdSetCursorPos o_MdSetCursorPos;
+static PFN_MdSetCursor o_MdSetCursor;
+static PFN_MdShowCursor o_MdShowCursor;
+static PFN_MdSetCapture o_MdSetCapture;
+static PFN_MdReleaseCapture o_MdReleaseCapture;
+static PFN_MdShowWindow o_MdShowWindow;
+static PFN_MdSetFg o_MdSetFg;
+enum { MDM_INPUT, MDM_VGUI2, MDM_ENGINE, MDM_SURF, MDM_OTHER, MDM_N };
+static uintptr_t g_mdLo[MDM_N], g_mdHi[MDM_N];
+static const char* const kMdName[MDM_N] = {"inputsystem", "vgui2", "engine", "vguimatsurface", "jine"};
+static int MdCaller(uintptr_t ra) {
+    for (int i = 0; i < MDM_OTHER; ++i)
+        if (ra >= g_mdLo[i] && ra < g_mdHi[i]) return i;
+    return MDM_OTHER;
+}
+static volatile LONG g_mdPosN[MDM_N], g_mdPosHit, g_mdPosX, g_mdPosY;
+static volatile LONG g_mdCurN, g_mdCurNull, g_mdShowN, g_mdShowLvl = 0x7fffffff, g_mdCapN, g_mdRelN;
+static volatile LONG g_mdLogN;  // radku do logu (nejvys 300)
+static bool MdLogOk() { return InterlockedIncrement(&g_mdLogN) <= 300; }
+static BOOL WINAPI Md_SetCursorPos(int x, int y) {
+    InterlockedIncrement(&g_mdPosN[MdCaller((uintptr_t)_ReturnAddress())]);
+    const BOOL r = o_MdSetCursorPos(x, y);
+    CURSORINFO ci = {sizeof ci};
+    if (GetCursorInfo(&ci) && labs(ci.ptScreenPos.x - x) <= 1 && labs(ci.ptScreenPos.y - y) <= 1)
+        InterlockedIncrement(&g_mdPosHit);
+    InterlockedExchange(&g_mdPosX, x);
+    InterlockedExchange(&g_mdPosY, y);
+    return r;
+}
+static HCURSOR WINAPI Md_SetCursor(HCURSOR c) {
+    InterlockedIncrement(&g_mdCurN);
+    if (!c) InterlockedIncrement(&g_mdCurNull);
+    return o_MdSetCursor(c);
+}
+static int WINAPI Md_ShowCursor(BOOL s) {
+    InterlockedIncrement(&g_mdShowN);
+    const int r = o_MdShowCursor(s);
+    const LONG old = InterlockedExchange(&g_mdShowLvl, r);
+    if (old != r && (old == 0x7fffffff || (old >= 0) != (r >= 0)) && MdLogOk())
+        Log("mys diag: ShowCursor(%d) z %s -> pocitadlo %d (kurzor %s)", s, kMdName[MdCaller((uintptr_t)_ReturnAddress())],
+            r, r >= 0 ? "ukazan" : "skryt");
+    return r;
+}
+static HWND WINAPI Md_SetCapture(HWND h) {
+    InterlockedIncrement(&g_mdCapN);
+    const HWND r = o_MdSetCapture(h);
+    if (MdLogOk())
+        Log("mys diag: SetCapture(%p) z %s (predtim %p)", (void*)h, kMdName[MdCaller((uintptr_t)_ReturnAddress())], (void*)r);
+    return r;
+}
+static BOOL WINAPI Md_ReleaseCapture() {
+    InterlockedIncrement(&g_mdRelN);
+    return o_MdReleaseCapture();
+}
+// [present] MinimizeNoActivate=1 (vychozi): hra po ztrate popredi minimalizuje sve okno ShowWindow(SW_MINIMIZE), ktery
+// navic aktivuje "dalsi" okno. Kdyz uz je v popredi jina aplikace (Alt+Tab), Windows obcas aktivuje
+// prave minimalizovane okno hry: hra dostane WM_ACTIVATEAPP(TRUE) minimalizovana, Source ji zpracuje bez obnoveni okna
+// a pri skutecnem navratu uz WM_ACTIVATEAPP neprijde -> mys mrtva (kurzor skryty, hra ho nevraci doprostred, kamera
+// stoji), dokud dalsi Alt+Tab. SW_SHOWMINNOACTIVE minimalizuje stejne, jen bez zmeny aktivace.
+bool g_minNoAct = true;
+static volatile LONG g_minNoActN;
+static BOOL WINAPI Md_ShowWindow(HWND h, int cmd) {
+    if (g_minNoAct && cmd == SW_MINIMIZE && h && h == g_gameWnd && GetForegroundWindow() != h) {
+        cmd = SW_SHOWMINNOACTIVE;
+        if (InterlockedIncrement(&g_minNoActN) <= 200)
+            Log("alt+tab: hra minimalizuje okno mimo popredi - bez aktivace jineho okna (SW_SHOWMINNOACTIVE, "
+                "[present] MinimizeNoActivate=1)");
+    }
+    const BOOL r = o_MdShowWindow(h, cmd);
+    if (MdLogOk())
+        Log("mys diag: ShowWindow(%p, %d) z %s -> %d, popredi %p, minimalizovane %d", (void*)h, cmd,
+            kMdName[MdCaller((uintptr_t)_ReturnAddress())], r, (void*)GetForegroundWindow(), IsIconic(h) ? 1 : 0);
+    return r;
+}
+static BOOL WINAPI Md_SetForegroundWindow(HWND h) {
+    const BOOL r = o_MdSetFg(h);
+    if (MdLogOk())
+        Log("mys diag: SetForegroundWindow(%p) z %s -> %d, popredi %p", (void*)h,
+            kMdName[MdCaller((uintptr_t)_ReturnAddress())], r, (void*)GetForegroundWindow());
+    return r;
+}
+// Cast radku "vykon" (menu.inl ProxyCamInputPerf pres Gt_MouseDiag v present.cpp, vlakno renderu): rozdily od minuleho
+// volani
+void MdPerf(char* buf, size_t n) {
+    static LONG s_pos[MDM_N], s_hit, s_cur, s_null, s_show, s_cap, s_rel;
+    if (!n) return;
+    LONG pos[MDM_N], tot = 0;
+    for (int i = 0; i < MDM_N; ++i) {
+        pos[i] = g_mdPosN[i] - s_pos[i];
+        s_pos[i] = g_mdPosN[i];
+        tot += pos[i];
+    }
+    const LONG hit = g_mdPosHit - s_hit, cur = g_mdCurN - s_cur, nul = g_mdCurNull - s_null, sh = g_mdShowN - s_show,
+               cap = g_mdCapN - s_cap, rel = g_mdRelN - s_rel;
+    s_hit = g_mdPosHit, s_cur = g_mdCurN, s_null = g_mdCurNull, s_show = g_mdShowN, s_cap = g_mdCapN, s_rel = g_mdRelN;
+    CURSORINFO ci = {sizeof ci};
+    GetCursorInfo(&ci);
+    RECT clip = {};
+    GetClipCursor(&clip);
+    GUITHREADINFO gi = {sizeof gi};
+    GetGUIThreadInfo(g_gtMainTid, &gi);
+    snprintf(buf, n,
+             " | kurzor hry: SetCursorPos %ld (inputsystem %ld, vgui2 %ld, engine %ld, jine %ld; kurzor na cili %ld), "
+             "posledni %ld,%ld, kurzor %ld,%ld; SetCursor %ld (NULL %ld); ShowCursor %ld (pocitadlo %ld); SetCapture %ld "
+             "ReleaseCapture %ld; capture %p, aktivni %p, fokus %p, clip %ld,%ld-%ld,%ld",
+             tot, pos[MDM_INPUT], pos[MDM_VGUI2], pos[MDM_ENGINE], pos[MDM_SURF] + pos[MDM_OTHER], hit,
+             (long)g_mdPosX, (long)g_mdPosY, ci.ptScreenPos.x, ci.ptScreenPos.y, cur, nul, sh,
+             g_mdShowLvl == 0x7fffffff ? -999L : (long)g_mdShowLvl, cap, rel, (void*)gi.hwndCapture,
+             (void*)gi.hwndActive, (void*)gi.hwndFocus, clip.left, clip.top, clip.right, clip.bottom);
+}
+
 struct GtFn {
     const char* name;
     void* hook;
@@ -334,6 +455,13 @@ static const GtFn kGtFns[] = {
     {"SleepConditionVariableSRW", (void*)&Gt_SleepConditionVariableSRW, (void**)&o_GtScvSrw, false},
     {"SwitchToThread", (void*)&Gt_SwitchToThread, (void**)&o_GtYield, false},
     {"PeekMessageA", (void*)&Gt_PeekMessageA, (void**)&o_GtPeekA, true, true},
+    {"SetCursorPos", (void*)&Md_SetCursorPos, (void**)&o_MdSetCursorPos, true},
+    {"SetCursor", (void*)&Md_SetCursor, (void**)&o_MdSetCursor, true},
+    {"ShowCursor", (void*)&Md_ShowCursor, (void**)&o_MdShowCursor, true},
+    {"SetCapture", (void*)&Md_SetCapture, (void**)&o_MdSetCapture, true},
+    {"ReleaseCapture", (void*)&Md_ReleaseCapture, (void**)&o_MdReleaseCapture, true},
+    {"ShowWindow", (void*)&Md_ShowWindow, (void**)&o_MdShowWindow, true},
+    {"SetForegroundWindow", (void*)&Md_SetForegroundWindow, (void**)&o_MdSetFg, true},
 };
 static const int kGtFnN = (int)(sizeof kGtFns / sizeof kGtFns[0]);
 
@@ -411,6 +539,18 @@ static void GtPatchGame() {
         if (wcsstr(p + s_rootN, L"thirdparty")) continue;
         const size_t pl = wcslen(p);
         const bool input = pl > 16 && !wcscmp(p + pl - 16, L"\\inputsystem.dll");
+        {  // diagnostika mysi: rozsahy modulu pro urceni volajiciho
+            static const wchar_t* const kMd[MDM_OTHER] = {L"\\inputsystem.dll", L"\\vgui2.dll", L"\\engine.dll",
+                                                          L"\\vguimatsurface.dll"};
+            for (int k = 0; k < MDM_OTHER; ++k) {
+                const size_t kl = wcslen(kMd[k]);
+                if (pl > kl && !wcscmp(p + pl - kl, kMd[k])) {
+                    auto nt = (const IMAGE_NT_HEADERS*)((const BYTE*)mods[i] + ((const IMAGE_DOS_HEADER*)mods[i])->e_lfanew);
+                    g_mdLo[k] = (uintptr_t)mods[i];
+                    g_mdHi[k] = g_mdLo[k] + nt->OptionalHeader.SizeOfImage;
+                }
+            }
+        }
         if (input) {
             auto nt = (const IMAGE_NT_HEADERS*)((const BYTE*)mods[i] + ((const IMAGE_DOS_HEADER*)mods[i])->e_lfanew);
             g_gtInLo = (uintptr_t)mods[i];

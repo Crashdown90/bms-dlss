@@ -35,6 +35,10 @@ foreach ($sh in @(@('vs_3_0', 'VSBrush', 'kObjMvVsBrush', 'objmv_vs_brush'),
                   @('vs_3_0', 'VSSkinned', 'kObjMvVsSkin', 'objmv_vs_skin'),
                   @('ps_3_0', 'PSMain', 'kObjMvPs', 'objmv_ps'),
                   @('ps_2_0', 'PSKill', 'kWaterKillPs', 'water_kill_ps', 'water.hlsl'),
+                  @('vs_3_0', 'VSEdge', 'kWaterEdgeVs', 'water_edge_vs', 'water.hlsl'),
+                  @('ps_3_0', 'PSEdge1', 'kWaterEdge1Ps', 'water_edge1_ps', 'water.hlsl'),
+                  @('ps_3_0', 'PSEdge2', 'kWaterEdge2Ps', 'water_edge2_ps', 'water.hlsl'),
+                  @('ps_3_0', 'PSEdge3', 'kWaterEdge3Ps', 'water_edge3_ps', 'water.hlsl'),
                   @('ps_2_0', 'PSCompose', 'kHudRsPs', 'hudrs_ps', 'hudrs.hlsl'))) {
     $src = "$root\src\shaders\$(if ($sh.Count -gt 4) { $sh[4] } else { 'objmv.hlsl' })"
     $hdr = "$gen\$($sh[3]).h"

@@ -1,4 +1,4 @@
-# bms-dlss 1.2.6 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.2.7 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -184,8 +184,9 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   experimental `[debug] HdrSdrEncode=1` brings it close to normal without frame generation. HDR output was not tested.
 - Thin shiny edges (e.g. on the weapon) can shimmer slightly with DLSS / FSR; without them they show aliasing instead.
 - Animated water surfaces are much less smeared since 1.2.6, but with FSR still a little softer than without the mod
-  (the water animation has no motion vectors). Checked on a few places only; other kinds of water (Xen, Blue Shift)
-  were not checked.
+  (the water animation has no motion vectors). Things seen through the water surface (the bottom, submerged parts of
+  plants) are not anti-aliased and can look pixelated, because the surface is drawn without the upscaler's history.
+  Checked on a few places only; other kinds of water (Xen, Blue Shift) were not checked.
 - With ReShade for Direct3D 9 and FSR frame generation, some effects (e.g. Daltonize, DisplayDepth with blending,
   depth of field) can leave a faint coloured fringe next to the crosshair, and UIMask a faint halo around the HUD (see
   "ReShade").
@@ -200,6 +201,14 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.2.7**
+- Grass and other thin things standing in water no longer shake with DLSS / FSR. The water mask from 1.2.6 now keeps a
+  few pixels away from them (`[upscale] WaterEdge=3`, default; `0` = as in 1.2.6).
+- Fixed: after Alt+Tab the mouse sometimes stopped turning the camera (the keyboard still worked) until the next
+  Alt+Tab. The game window is now minimized without activating another window (`[present] MinimizeNoActivate=1`,
+  default; `0` = as in 1.2.6).
+- Two test options for the Steam overlay with frame generation (GitHub #3), both off by default:
+  `[debug] KeepPresentWindow` and `[debug] HelperNoSteamOverlay`. Nothing changes unless you turn them on.
 **1.2.6**
 - The Steam overlay (Shift+Tab) now works with frame generation. While it is open, the game is shown without frame
   generation (capped at the frame generation output target); frame generation comes back about a second after
@@ -306,7 +315,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.2.6 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.2.7 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -485,7 +494,9 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   pokusné `[debug] HdrSdrEncode=1` ho bez Frame Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
 - Tenké lesklé hrany (např. na zbrani) se s DLSS / FSR mohou mírně mihotat; bez nich je tam místo toho aliasing.
 - Animovaná vodní hladina je od 1.2.6 výrazně méně rozmazaná, s FSR ale pořád o něco měkčí než bez modu (animace vody
-  nemá pohybové vektory). Ověřeno jen na několika místech; jiné druhy vody (Xen, Blue Shift) ověřené nejsou.
+  nemá pohybové vektory). Co je vidět skrz hladinu (dno, ponořené části rostlin), je bez vyhlazení a může vypadat
+  rozpixelovaně, protože hladina se kreslí bez historie upscaleru. Ověřeno jen na několika místech; jiné druhy vody
+  (Xen, Blue Shift) ověřené nejsou.
 - S ReShade pro Direct3D 9 a FSR Frame Generation mohou některé efekty (např. Daltonize, DisplayDepth s prolnutím,
   hloubka ostrosti) nechat vedle zaměřovače slabý barevný lem a UIMask slabou svatozář kolem HUD (viz „ReShade“).
 - **Steam overlay s Frame Generation** (Shift+Tab, od 1.2.6): dokud je overlay otevřený, hra se zobrazuje bez Frame
@@ -499,6 +510,13 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.2.7**
+- Tráva a jiné tenké věci stojící ve vodě se už s DLSS / FSR netřesou. Maska vody z 1.2.6 od nich teď drží odstup
+  několika pixelů (`[upscale] WaterEdge=3`, výchozí; `0` = jako v 1.2.6).
+- Oprava: po Alt+Tabu myš občas přestala otáčet kamerou (klávesnice fungovala) až do dalšího Alt+Tabu. Okno hry se
+  teď minimalizuje bez aktivace jiného okna (`[present] MinimizeNoActivate=1`, výchozí; `0` = jako v 1.2.6).
+- Dvě pokusné volby pro Steam overlay s Frame Generation (GitHub #3), obě výchozí vypnuté: `[debug] KeepPresentWindow`
+  a `[debug] HelperNoSteamOverlay`. Dokud je nezapneš, nic se nemění.
 **1.2.6**
 - Steam overlay (Shift+Tab) funguje i s Frame Generation. Dokud je otevřený, hra se zobrazuje bez Frame Generation
   (se stropem podle výstupu Frame Generation); Frame Generation se vrátí asi sekundu po zavření

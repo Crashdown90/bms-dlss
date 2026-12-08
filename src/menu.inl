@@ -413,10 +413,46 @@ static void CiNoteActivate(HWND h, WPARAM wp) {
     g_ciAppActTick.store(GetTickCount64(), std::memory_order_relaxed);
     g_ciAppActN.fetch_add(1, std::memory_order_relaxed);
 }
+// Diagnostika "mys mrtva po Alt+Tab" (2026-12-08): zpravy aktivace / fokusu / velikosti okna hry do logu (nejvys 1500 radku)
+static void CiTraceMsg(HWND h, UINT m, WPARAM wp, LPARAM lp, bool sent) {
+    if (h != g_menuGameWnd) return;
+    const char* nm = nullptr;
+    switch (m) {
+    case WM_ACTIVATEAPP: nm = "WM_ACTIVATEAPP"; break;
+    case WM_ACTIVATE: nm = "WM_ACTIVATE"; break;
+    case WM_NCACTIVATE: nm = "WM_NCACTIVATE"; break;
+    case WM_SETFOCUS: nm = "WM_SETFOCUS"; break;
+    case WM_KILLFOCUS: nm = "WM_KILLFOCUS"; break;
+    case WM_SIZE: nm = "WM_SIZE"; break;
+    case WM_SHOWWINDOW: nm = "WM_SHOWWINDOW"; break;
+    case WM_SYSCOMMAND: nm = "WM_SYSCOMMAND"; break;
+    case WM_CAPTURECHANGED: nm = "WM_CAPTURECHANGED"; break;
+    case WM_WINDOWPOSCHANGED: nm = "WM_WINDOWPOSCHANGED"; break;
+    case WM_MOUSEACTIVATE: nm = "WM_MOUSEACTIVATE"; break;
+    case WM_INPUT_DEVICE_CHANGE: nm = "WM_INPUT_DEVICE_CHANGE"; break;
+    case WM_DISPLAYCHANGE: nm = "WM_DISPLAYCHANGE"; break;
+    default: return;
+    }
+    static std::atomic<int> s_n{0};
+    if (s_n.fetch_add(1, std::memory_order_relaxed) >= 1500) return;
+    CURSORINFO ci = {sizeof ci};
+    GetCursorInfo(&ci);
+    if (m == WM_WINDOWPOSCHANGED && lp) {
+        const WINDOWPOS* p = (const WINDOWPOS*)lp;
+        Log("mys diag: %s %s %d,%d %dx%d flags 0x%X, popredi %p, minimalizovane %d, kurzor %s", sent ? "->" : "<-", nm,
+            p->x, p->y, p->cx, p->cy, p->flags, (void*)GetForegroundWindow(), IsIconic(h) ? 1 : 0,
+            (ci.flags & CURSOR_SHOWING) ? "viditelny" : "skryty");
+        return;
+    }
+    Log("mys diag: %s %s wp 0x%IX lp 0x%IX, popredi %p, aktivni %p, fokus %p, minimalizovane %d, kurzor %s", sent ? "->" : "<-",
+        nm, wp, lp, (void*)GetForegroundWindow(), (void*)GetActiveWindow(), (void*)GetFocus(), IsIconic(h) ? 1 : 0,
+        (ci.flags & CURSOR_SHOWING) ? "viditelny" : "skryty");
+}
 static LRESULT CALLBACK CiCallWndProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && lp) {
         const CWPSTRUCT* c = (const CWPSTRUCT*)lp;
         if (c->message == WM_ACTIVATEAPP) CiNoteActivate(c->hwnd, c->wParam);
+        CiTraceMsg(c->hwnd, c->message, c->wParam, c->lParam, true);
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
@@ -425,6 +461,7 @@ static LRESULT CALLBACK CiGetMsgProc(int code, WPARAM wp, LPARAM lp) {
         MSG* m = (MSG*)lp;
         if (Lc_OnPumpMsg(m, false)) return CallNextHookEx(nullptr, code, wp, lp);  // znacka mereni latence -> WM_NULL
         if (m->message == WM_ACTIVATEAPP) CiNoteActivate(m->hwnd, m->wParam);
+        CiTraceMsg(m->hwnd, m->message, m->wParam, m->lParam, false);
         if (m->message == WM_INPUT) {
             RAWINPUT ri;
             UINT n = sizeof ri;
@@ -447,6 +484,7 @@ static uint32_t g_ciLastEv, g_ciLastMove;
 static double g_ciLastTurn;
 static unsigned g_ciLastCamFrames;
 
+void Gt_MouseDiag(char* buf, size_t n);  // gamethreads.inl (present.cpp)
 // Cast radku "vykon" (interop.cpp): otaceni kamery a vstup mysi za interval
 void ProxyCamInputPerf(char* buf, size_t n) {
     if (!n) return;
@@ -460,6 +498,8 @@ void ProxyCamInputPerf(char* buf, size_t n) {
              g_ciTurnDeg - g_ciLastTurn, g_ciCamFrames - g_ciLastCamFrames, g_ciHooked ? "" : " (bez hacku)", ev - g_ciLastEv,
              (unsigned long long)(dist - g_ciLastDist), mv - g_ciLastMove, cur ? "viditelny" : "skryty",
              act < 0 ? "?" : act ? "ano" : "NE", g_ciAppActN.load(std::memory_order_relaxed));
+    const size_t used = strlen(buf);
+    if (used + 1 < n) Gt_MouseDiag(buf + used, n - used);  // diagnostika mysi (gamethreads.inl)
     g_ciLastTurn = g_ciTurnDeg;
     g_ciLastCamFrames = g_ciCamFrames;
     g_ciLastDist = dist;
