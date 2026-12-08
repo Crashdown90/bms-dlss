@@ -1,0 +1,42 @@
+name: Nexus Mods - check API key
+
+# Manual only. Read-only: checks that the NEXUS_API_KEY secret works and lists the mod's files.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      API: https://api.nexusmods.com/v3
+      GAME: blackmesa
+      MOD: "58"
+    steps:
+      - name: Check key and list files
+        env:
+          NEXUS_API_KEY: ${{ secrets.NEXUS_API_KEY }}
+        run: |
+          set -u
+          if [ -z "${NEXUS_API_KEY:-}" ]; then echo "Secret NEXUS_API_KEY is empty or missing"; exit 1; fi
+          call() {
+            code=$(curl -sS -o resp.json -w '%{http_code}' -H "apikey: $NEXUS_API_KEY" -H 'Accept: application/json' "$1")
+            echo "GET $1 -> HTTP $code"
+            if [ "$code" != "200" ]; then head -c 800 resp.json; echo; exit 1; fi
+          }
+          call "$API/games/$GAME/mods/$MOD"
+          jq '.data | {id, name, version, status: (.status // null)}' resp.json
+          MODID=$(jq -r '.data.id' resp.json)
+          call "$API/team-mods?page_size=50"
+          echo "Mods on your team:"
+          jq -r '.data[]? | "  \(.id)  \(.name // .title // "?")"' resp.json
+          if jq -e --arg id "$MODID" '[.data[]?.id] | index($id)' resp.json > /dev/null; then
+            echo "OK: the key belongs to an account on the mod's team"
+          else
+            echo "WARNING: mod $MODID not found among your team mods"
+          fi
+          call "$API/mods/$MODID/files"
+          echo "Files of the mod:"
+          jq -r '.data[]? | "  file \(.id)  \(.name // "?")  category \(.category // .file_category // "?")"' resp.json
