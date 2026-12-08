@@ -46,9 +46,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       NEXUS_API_KEY: ${{ secrets.NEXUS_API_KEY }}
     steps:
+      # Texts (nexus-description.bbcode) from the default branch: they are often finished after the tag
+      # (e.g. the VirusTotal result). The zip itself always comes from the release.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
 
       - name: Download and verify the release zip
         run: |
