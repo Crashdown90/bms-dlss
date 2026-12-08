@@ -31,12 +31,12 @@ jobs:
           MODID=$(jq -r '.data.id' resp.json)
           call "$API/team-mods?page_size=50"
           echo "Mods on your team:"
-          jq -r '.data[]? | "  \(.id)  \(.name // .title // "?")"' resp.json
-          if jq -e --arg id "$MODID" '[.data[]?.id] | index($id)' resp.json > /dev/null; then
+          jq -r '[.. | objects | select(has("id") and has("name")) | "  \(.id)  \(.name)"] | unique[]' resp.json
+          if jq -e --arg id "$MODID" '[.. | objects | .id? // empty | tostring] | index($id)' resp.json > /dev/null; then
             echo "OK: the key belongs to an account on the mod's team"
           else
             echo "WARNING: mod $MODID not found among your team mods"
           fi
           call "$API/mods/$MODID/files"
           echo "Files of the mod:"
-          jq -r '.data[]? | "  file \(.id)  \(.name // "?")  category \(.category // .file_category // "?")"' resp.json
+          jq -c '[.. | objects | select(has("id") and has("name")) | {id, name, category: (.category // .file_category // null), version: (.version // null)}] | unique[]' resp.json
