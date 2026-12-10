@@ -1,0 +1,242 @@
+// bms-dlss: zahozeni historie DLSS tam, kde se meni osvetleni ([dlaa] LightHistoryFix).
+//
+// Svitilna se hybe s kamerou: pri otaceni se jeji svetlo po stene posouva, ale MV popisuji pohyb steny. Preset K
+// drzi historii dlouho a stary jas kuzelu zustava za nim jako svetla stopa (pred nim je stena tmavsi). Za snimek se
+// jas zmeni jen malo (mekky okraj kuzelu), stopa je zpozdeni historie za vic snimku.
+//
+// Proto si helper drzi vlastni "stinovou historii": klouzavy prumer (EMA) linearniho jasu v blocich 8 x 8 px,
+// reprojektovany podle MV jako historie upscaleru. Kde se reprojektovany prumer lisi od aktualniho jasu bloku vic nez
+// o prah (log2), historie upscaleru by zaostavala -> pixel dostane MV mimo obraz (DLSS pouzije jen aktualni snimek,
+// stejny mechanismus jako vodni hladina a zive obrazovky v mv.comp). Stinova historie se pri oznaceni NEnuluje: jinak
+// by se oznaceni stridalo s neoznacenim (pulzovani vyhlazovani).
+//
+// Pruchod 1a (bity 0 a 6 = 0, pracovni skupina = blok): jas bloku, rozsah hloubky (rovinnost) -> uBlk
+//   (R = jas, G = 1 - hloubka stredu, B = 1 rovinny blok bez oblohy a zbrane).
+// Pruchod 1b (bit 6, vlakno = blok): jas vyhlazeny stanem 3 x 3 bloky po stejne plose (historie i aktualni jas jsou tak
+//   ze stejneho hladkeho pole: opakovane bilinearni prevzorkovani historie a aliasing jemnych textur (mrize, dlazba)
+//   nevytvori rozdil), MV bloku z obrazu MV pro DLSS, reprojekce stavu minuleho snimku, kontrola disokluze hloubkou,
+//   novy stav do uStateW[parita]:
+//   R = EMA jasu, G = 1 - hloubka stredu bloku, B = log2 rozdil (historie - aktualni; > 0 = pokles svetla), A = 1 platny.
+// Pruchod 2 (bit 0, vlakno = pixel): log2 rozdil bilinearne z bloku; nad prahem MV mimo obraz.
+// Bloky s hranou hloubky (ploty, draty, okraje predmetu), obloha, zbran v ruce, voda / obrazovky (MV uz mimo obraz)
+// a bloky bez pohybu se neoznacuji nikdy.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uDepth;                // DEPTH_IN
+layout(binding = 1) uniform sampler2D uColor;                // COLOR_IN (sRGB, s HighPrecision linearni)
+layout(set = 1, binding = 0, rg32f) uniform image2D uMV;     // MV pro DLSS (g_mvImg), cteni i zapis
+layout(std430, binding = 10) buffer Stats { uint v[]; } st;  // pocitadla (kose po 64 jako v mv.comp)
+layout(binding = 15) uniform sampler2D uState[2];            // stav bloku: cteni minuleho
+layout(binding = 16, rgba16f) uniform writeonly image2D uStateW[2];
+layout(binding = 17, rgba16f) uniform image2D uBlk;          // jas bloku tohoto snimku (1a -> 1b)
+
+layout(push_constant) uniform Push {
+    vec4 r0, r1, r2, r3;  // radky matice clip -> clip minuleho snimku (jako mv.comp)
+    vec2 size;            // render v pixelech
+    vec2 jitter;          // jitter tohoto snimku (+x doprava, +y dolu)
+    vec2 prevJitter;      // jitter minuleho snimku
+    float alpha;          // vaha aktualniho snimku v EMA
+    float thresh;         // prah log2 rozdilu
+    float minMotion;      // blok s |MV| pod timto (px) se neoznacuje
+    float vmDepth;        // hloubka <= vmDepth = zbran v ruce
+    uint flags;           // bit 0 = pruchod 2, bit 1 = novy stav (bez minuleho), bit 2 = parita (zapis do uStateW[1]),
+                          // bit 3 = barva je linearni, bit 4 = oznacit pokles svetla, bit 5 = oznacit narust,
+                          // bit 6 = pruchod 1b
+    uint statBase;        // zacatek pocitadel slotu (kose 11 * 64 = oznacene pixely, 12 * 64 = bloky v pohybu,
+                          // 13 * 64 + 0 / 1 / 2 = bloky v pohybu s poklesem nad prahem / vsechny / s narustem)
+    float maxArea;        // podil bloku v pohybu s poklesem (narustem) nad prahem, nad kterym se ten smer neoznacuje
+} pc;
+
+const int B = 8;
+const float EPS = 0.005;       // linearni jas: tma pod ~0.005 (sRGB ~13/255) nema na log2 rozdil vliv
+const float PLANAR = 1.25;     // max / min (1 - hloubka) v bloku: vic = hrana hloubky
+const float DISOCC = 0.25;     // |log2| ocekavane / ulozene (1 - hloubka): vic = disokluze
+
+shared uint sCount, sExc, sInc;
+shared float sSum[64], sWmin[64], sWmax[64];
+shared uint sN[64], sVm[64];
+
+vec4 StateFetch(ivec2 q) {
+    ivec2 g = (ivec2(pc.size) + B - 1) / B;
+    q = clamp(q, ivec2(0), g - 1);
+    // cist se ma minuly stav (pruchod 1b) nebo prave zapsany (pruchod 2)
+    const bool par = (pc.flags & 4u) != 0u;
+    const bool one = (pc.flags & 1u) != 0u ? par : !par;
+    return one ? texelFetch(uState[1], q, 0) : texelFetch(uState[0], q, 0);
+}
+
+float Lin(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sCount = 0u;
+        sExc = 0u;
+        sInc = 0u;
+    }
+    barrier();
+    const ivec2 size = ivec2(pc.size);
+    const ivec2 grid = (size + B - 1) / B;
+    const ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    bool counted = false;
+
+    if ((pc.flags & 64u) != 0u) {
+        // ---- pruchod 1b: vlakno = blok
+        const ivec2 blk = id;
+        float lg = 0.0;  // log2 rozdil bloku (historie - aktualni)
+        if (blk.x < grid.x && blk.y < grid.y) {
+            const vec4 b = imageLoad(uBlk, blk);
+            const bool planar = b.b > 0.5;
+            const ivec2 pc0 = min(blk * B + ivec2(B / 2), size - 1);
+            const float dc = texelFetch(uDepth, pc0, 0).r;
+            float cur = b.r;
+            float hist = cur;
+            if (planar) {
+                // stan 3 x 3 bloky (vahy 1-2-1), jen sousedni bloky na stejne plose (rovinne, hloubka do DISOCC)
+                float sw = 0.0, sl = 0.0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const ivec2 n = blk + ivec2(dx, dy);
+                        if (n.x < 0 || n.y < 0 || n.x >= grid.x || n.y >= grid.y) continue;
+                        const vec4 nb = imageLoad(uBlk, n);
+                        if (nb.b < 0.5 || abs(log2(max(nb.g, 1e-7) / max(b.g, 1e-7))) >= DISOCC) continue;
+                        const float wt = float((2 - abs(dx)) * (2 - abs(dy)));
+                        sw += wt;
+                        sl += wt * nb.r;
+                    }
+                }
+                cur = sl / max(sw, 1.0);  // stred je zapocten vzdy (sw >= 4)
+                hist = cur;
+                const vec2 mv = imageLoad(uMV, pc0).xy;
+                const bool mvOk = abs(mv.x) < pc.size.x && abs(mv.y) < pc.size.y;  // mimo obraz = voda, obrazovky
+                if ((pc.flags & 2u) == 0u && mvOk) {
+                    // obsah bloku (stred p0 + 3.5) byl v minulem snimku v q (pixely minuleho snimku s jeho jitterem)
+                    const vec2 q = vec2(blk * B) + 3.5 - pc.jitter + mv + pc.prevJitter;
+                    const vec2 g = (q - 3.5) / float(B);
+                    if (g.x >= 0.0 && g.y >= 0.0 && g.x <= float(grid.x - 1) && g.y <= float(grid.y - 1)) {
+                        const ivec2 i = ivec2(floor(g));
+                        const vec2 t = g - vec2(i);
+                        const vec4 s00 = StateFetch(i), s10 = StateFetch(i + ivec2(1, 0));
+                        const vec4 s01 = StateFetch(i + ivec2(0, 1)), s11 = StateFetch(i + ivec2(1, 1));
+                        const vec4 s = mix(mix(s00, s10, t.x), mix(s01, s11, t.x), t.y);
+                        // ocekavana hloubka stredu bloku v minulem snimku (kamera) proti ulozene
+                        const vec2 u = vec2(pc0) - pc.jitter;
+                        const vec4 clip = vec4(2.0 * u.x / pc.size.x - 1.0, 1.0 - 2.0 * u.y / pc.size.y,
+                                               min(dc, 0.999999), 1.0);
+                        const vec4 pr = vec4(dot(pc.r0, clip), dot(pc.r1, clip), dot(pc.r2, clip), dot(pc.r3, clip));
+                        const float wE = pr.w > 1e-6 ? 1.0 - pr.z / pr.w : 0.0;
+                        const bool taps = min(min(s00.a, s10.a), min(s01.a, s11.a)) > 0.5;
+                        if (taps && wE > 1e-7 && s.g > 1e-7 && abs(log2(wE / s.g)) < DISOCC) {
+                            const float hp = max(s.r, 0.0);
+                            if (length(mv) >= pc.minMotion) {
+                                lg = log2(hp + EPS) - log2(cur + EPS);
+                                counted = true;
+                            }
+                            hist = mix(hp, cur, pc.alpha);
+                        }
+                    }
+                }
+            }
+            const vec4 o = vec4(hist, 1.0 - dc, lg, planar ? 1.0 : 0.0);
+            if ((pc.flags & 4u) != 0u) imageStore(uStateW[1], blk, o);
+            else imageStore(uStateW[0], blk, o);
+        }
+        if (counted) {
+            atomicAdd(sCount, 1u);
+            if (lg > pc.thresh) atomicAdd(sExc, 1u);
+            if (lg < -pc.thresh) atomicAdd(sInc, 1u);
+        }
+        barrier();
+        if (gl_LocalInvocationIndex == 0u && sCount > 0u) {
+            atomicAdd(st.v[pc.statBase + 12u * 64u + ((gl_WorkGroupID.x + gl_WorkGroupID.y * 7u) & 63u)], sCount);
+            atomicAdd(st.v[pc.statBase + 13u * 64u + 1u], sCount);
+            if (sExc > 0u) atomicAdd(st.v[pc.statBase + 13u * 64u], sExc);
+            if (sInc > 0u) atomicAdd(st.v[pc.statBase + 13u * 64u + 2u], sInc);
+        }
+        return;
+    }
+
+    if ((pc.flags & 1u) == 0u) {
+        // ---- pruchod 1a: pracovni skupina = blok 8 x 8 px, vlakno = pixel; soucty pres podskupiny a sdilenou pamet
+        const ivec2 blk = ivec2(gl_WorkGroupID.xy);
+        const ivec2 p0 = blk * B;
+        const uint li = gl_LocalInvocationIndex;
+        {
+            const ivec2 p = p0 + ivec2(gl_LocalInvocationID.xy);
+            float l = 0.0, w = 1e9, wx = 0.0;
+            uint nn = 0u, vmv = 0u;
+            if (p.x < size.x && p.y < size.y) {
+                vec3 c = texelFetch(uColor, p, 0).rgb;
+                if ((pc.flags & 8u) == 0u) c = vec3(Lin(c.r), Lin(c.g), Lin(c.b));
+                l = dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                const float d = texelFetch(uDepth, p, 0).r;
+                vmv = d <= pc.vmDepth ? 1u : 0u;
+                w = 1.0 - d;
+                wx = w;
+                nn = 1u;
+            }
+            // soucty v podskupine (NVIDIA 32 vlaken), mezivysledky podskupin pres sdilenou pamet
+            l = subgroupAdd(l);
+            w = subgroupMin(w);
+            wx = subgroupMax(wx);
+            nn = subgroupAdd(nn);
+            vmv = subgroupMax(vmv);
+            if (subgroupElect()) {
+                sSum[gl_SubgroupID] = l;
+                sWmin[gl_SubgroupID] = w;
+                sWmax[gl_SubgroupID] = wx;
+                sN[gl_SubgroupID] = nn;
+                sVm[gl_SubgroupID] = vmv;
+            }
+        }
+        barrier();
+        if (li == 0u && blk.x < grid.x && blk.y < grid.y) {
+            float sum = 0.0, wmin = 1e9, wmax = 0.0;
+            uint n = 0u;
+            bool vm = false;
+            for (uint k = 0u; k < gl_NumSubgroups; ++k) {
+                sum += sSum[k];
+                wmin = min(wmin, sWmin[k]);
+                wmax = max(wmax, sWmax[k]);
+                n += sN[k];
+                vm = vm || sVm[k] != 0u;
+            }
+            const ivec2 pc0 = min(p0 + ivec2(B / 2), size - 1);
+            const float dc = texelFetch(uDepth, pc0, 0).r;
+            const bool planar = !vm && wmin > 1e-6 && wmax <= wmin * PLANAR;
+            imageStore(uBlk, blk, vec4(sum / float(max(n, 1u)), 1.0 - dc, planar ? 1.0 : 0.0, 0.0));
+        }
+        return;
+    }
+
+    // ---- pruchod 2: pixel. Pokles (nebo narust) nad prahem ve velke casti bloku v pohybu = plosna zmena svetla (zablesk
+    // vystrelu a jeho dohasnuti, vybuch, rozsviceni mistnosti), ne posun kuzelu svitilny (ten ma pokles na jedne
+    // strane a narust na druhe): pak se ten smer neoznacuje (vyhlazovani nepulzuje se strelbou).
+    const float tot = float(st.v[pc.statBase + 13u * 64u + 1u]);
+    const bool decOk = float(st.v[pc.statBase + 13u * 64u]) <= pc.maxArea * tot;
+    const bool incOk = float(st.v[pc.statBase + 13u * 64u + 2u]) <= pc.maxArea * tot;
+    if (id.x < size.x && id.y < size.y) {
+        const float d = texelFetch(uDepth, id, 0).r;
+        if (d > pc.vmDepth && d < 0.999999) {
+            const vec2 g = (vec2(id) - 3.5) / float(B);
+            const ivec2 i = ivec2(floor(g));
+            const vec2 t = g - vec2(i);
+            const float lg = mix(mix(StateFetch(i).b, StateFetch(i + ivec2(1, 0)).b, t.x),
+                                 mix(StateFetch(i + ivec2(0, 1)).b, StateFetch(i + ivec2(1, 1)).b, t.x), t.y);
+            if (((pc.flags & 16u) != 0u && decOk && lg > pc.thresh) || ((pc.flags & 32u) != 0u && incOk && lg < -pc.thresh)) {
+                const vec2 mv = imageLoad(uMV, id).xy;
+                if (abs(mv.x) < pc.size.x && abs(mv.y) < pc.size.y) {
+                    imageStore(uMV, id, vec4(-2.0 * pc.size, 0.0, 0.0));
+                    counted = true;
+                }
+            }
+        }
+    }
+    if (counted) atomicAdd(sCount, 1u);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && sCount > 0u)
+        atomicAdd(st.v[pc.statBase + 11u * 64u + ((gl_WorkGroupID.x + gl_WorkGroupID.y * 7u) & 63u)], sCount);
+}

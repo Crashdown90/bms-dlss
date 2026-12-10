@@ -14,6 +14,9 @@
 // Varianta HDR_IN + SC_OUT (alpha_hdr_sc_comp.h, [bridge] HighPrecision): finalni obraz je R16G16B16A16_SFLOAT
 // s linearnimi hodnotami. Vystup upscaleru podle pc.enc (stejne jako v linearize.comp SC_IN): 0 = linearni (jen
 // ocisteni a inverze rozsireni, bez orezu nad 1.0), 1 = hodnoty sRGB 0..1, 2 = krivka sRGB i nad 1.0 -> linearni.
+//
+// Varianta HDR_IN + DEM ([dlaa] LightDemod): vystup DLSS se nejdriv vynasobi L^s z mrizky bloku demod.comp (vazba 21,
+// souradnice vstupu = (p + 0.5) * alphaScale) - vraceni demodulace bez samostatneho pruchodu pres cely obraz.
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -27,6 +30,10 @@ layout(push_constant) uniform Push {
     uint enc;         // kodovani vystupu upscaleru (na miste vyplne, offset 4)
 #endif
     vec2 alphaScale;  // velikost vstupu / velikost vystupu po osach (1 = stejna mrizka)
+#ifdef DEM
+    int gw, gh;       // mrizka bloku demod.comp (offset 16)
+    float pw;         // sila s (exponent L)
+#endif
 } pc;
 
 #ifdef HDR_IN
@@ -38,6 +45,25 @@ layout(binding = 3, rgba8) uniform writeonly image2D uOut;   // vystup v sRGB (R
 #endif
 
 const vec3 kLumW = vec3(0.2126, 0.7152, 0.0722);  // Rec. 709
+
+#ifdef DEM
+layout(binding = 21, rgba16f) uniform readonly image2D uA;   // mrizka bloku demod.comp (R = log2 L)
+
+float GridL(vec2 g) {  // L^s bilinearne z mrizky (stredy bloku na (i + 0.5) * 8 px), jako demod.comp
+    vec2 f = g - 0.5;
+    ivec2 i0 = ivec2(floor(f));
+    vec2 t = f - vec2(i0);
+    ivec2 mx = ivec2(pc.gw - 1, pc.gh - 1);
+    // R = log2 L, G = log2 L sirokeho okoli (LightDemodWide; bez nej G = 0): L / L_siroke drzi uroven jasu sceny
+    vec2 a = imageLoad(uA, clamp(i0, ivec2(0), mx)).rg;
+    vec2 b = imageLoad(uA, clamp(i0 + ivec2(1, 0), ivec2(0), mx)).rg;
+    vec2 c = imageLoad(uA, clamp(i0 + ivec2(0, 1), ivec2(0), mx)).rg;
+    vec2 d = imageLoad(uA, clamp(i0 + ivec2(1, 1), ivec2(0), mx)).rg;
+    const vec2 v = mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+    // B bloku (0, 0) = prumer log2 L pres cely obraz (LightDemodGlobal, pruchod 256; jinak 0): X = I * Lsceny / L
+    return exp2(pc.pw * (v.x - v.y - imageLoad(uA, ivec2(0)).b));
+}
+#endif
 
 vec3 InverseItm(vec3 h) {
     // zaporne a NaN -> 0, +inf -> max. RGBA16F (jinak by inf / inf dalo NaN)
@@ -67,10 +93,15 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uOut);
     if (p.x >= size.x || p.y >= size.y) return;
-#if defined(HDR_IN) && defined(SC_OUT)
-    vec4 c = vec4(FromUpscaler(imageLoad(uHdr, p).rgb), 0.0);
+#ifdef DEM
+    const vec3 hin = imageLoad(uHdr, p).rgb * GridL((vec2(p) + 0.5) * pc.alphaScale / 8.0);
 #elif defined(HDR_IN)
-    vec4 c = vec4(LinearToSrgb(InverseItm(imageLoad(uHdr, p).rgb)), 0.0);
+    const vec3 hin = imageLoad(uHdr, p).rgb;
+#endif
+#if defined(HDR_IN) && defined(SC_OUT)
+    vec4 c = vec4(FromUpscaler(hin), 0.0);
+#elif defined(HDR_IN)
+    vec4 c = vec4(LinearToSrgb(InverseItm(hin)), 0.0);
 #else
     vec4 c = imageLoad(uOut, p);
 #endif

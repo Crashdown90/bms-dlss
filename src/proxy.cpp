@@ -251,8 +251,8 @@ struct Config {
     // (src/reactive.inl) - FSR na hladine drzi mene historie (animovana hladina se nerozmazava)
     float waterReactive = kWaterReactiveDef;
     // [upscale] WaterDlss (vychozi 1; 0 = chovani 1.2.5): hladina do masky i s DLSS - helper jejim pixelum da MV mimo
-    // obraz (DLSS na hladine nepouzije historii)
-    bool waterDlss = true;
+    // obraz (DLSS na hladine nepouzije historii). 2 = jen horni strana hladiny (pohled zespodu s historii DLSS).
+    int waterDlss = 1;
     // [upscale] WaterEdge (vychozi 3, 0-3 px; 0 = chovani 1.2.6): hladina v masce se zuzi o tolik pixelu kolem toho, co
     // ji zakryva (trava a vetve ve vode, breh) - okraje tenkych stebel s jitterem nestridaji maskou a netrasou se
     int waterEdge = 3;
@@ -555,13 +555,14 @@ static void LoadConfig() {
         if (!(w > 0.0f)) w = 0.0f;
         else w = std::min(0.9f, std::max(0.05f, w));
         g_cfg.waterReactive = w;
-        g_cfg.waterDlss = wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0) != 0;
+        g_cfg.waterDlss = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0)));
         g_cfg.waterOccl = wcstol(IniStr(L"debug", L"WaterOcclusion", L"1").c_str(), nullptr, 0) != 0;
         g_cfg.waterEdge = std::min(3, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterEdge", L"3").c_str(), nullptr, 0)));
         Log("config [upscale]: WaterReactive=%.2f (%s) WaterDlss=%d (%s) WaterEdge=%d (%s)%s", w,
             w > 0.0f ? "vodni hladina do masky: FSR na ni drzi mene historie" : "vypnuto, hladina s FSR jako v 1.2.5",
-            (int)g_cfg.waterDlss,
-            g_cfg.waterDlss ? "s DLSS hladina bez historie" : "vypnuto, hladina s DLSS jako v 1.2.5", g_cfg.waterEdge,
+            g_cfg.waterDlss,
+            g_cfg.waterDlss == 2 ? "s DLSS jen horni strana hladiny bez historie, zespodu s historii"
+            : g_cfg.waterDlss ? "s DLSS hladina bez historie" : "vypnuto, hladina s DLSS jako v 1.2.5", g_cfg.waterEdge,
             g_cfg.waterEdge > 0 ? "hladina v masce zuzena u travy a predmetu ve vode" : "bez zuzeni, jako v 1.2.6",
             (w > 0.0f || g_cfg.waterDlss) && !g_cfg.waterOccl ? " [debug] WaterOcclusion=0" : "");
     }
@@ -6363,6 +6364,51 @@ static void LogHeader() {
 }
 
 // ---------------------------------------------------------------------------
+// [present] DpiAware (vychozi 1 od 1.2.8): hra je "system DPI aware" (DPI pevne od startu). Rezimy DLDSR (3413x1920, 3840x2160)
+// maji ve Windows doporucene skalovani 150 %, takze po prepnuti monitoru na ne Windows okno hry roztahuje (kompozice
+// DWM, okno i UI hry v souradnicich 2560x1440 = levy horni roh, presenter FG 2560x1440). 1 = vlakno, ktere nacita
+// proxy (hlavni vlakno hry), dostane per-monitor DPI awareness (V2) - okna, ktera pak vytvori, vidi skutecne pixely.
+// Musi to byt pred vytvorenim okna hry, proto uz v DllMain; kdyz okno uz existuje, zalogovat (pak nema ucinek).
+static void DpiAwareEarly() {
+    const int mode = (int)wcstol(IniStr(L"present", L"DpiAware", L"1").c_str(), nullptr, 0);
+    if (mode <= 0) return;
+    typedef HANDLE(WINAPI * PFN_SetCtx)(HANDLE);
+    typedef HANDLE(WINAPI * PFN_GetCtx)();
+    typedef int(WINAPI * PFN_Aw)(HANDLE);
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    PFN_SetCtx setCtx = u ? (PFN_SetCtx)GetProcAddress(u, "SetThreadDpiAwarenessContext") : nullptr;
+    PFN_GetCtx getCtx = u ? (PFN_GetCtx)GetProcAddress(u, "GetThreadDpiAwarenessContext") : nullptr;
+    PFN_Aw aw = u ? (PFN_Aw)GetProcAddress(u, "GetAwarenessFromDpiAwarenessContext") : nullptr;
+    if (!setCtx || !getCtx || !aw) {
+        Log("config [present]: DpiAware=%d - Windows nema SetThreadDpiAwarenessContext (starsi nez 10 1607), beze zmeny", mode);
+        return;
+    }
+    struct Q { DWORD pid; int n; } q = {GetCurrentProcessId(), 0};
+    EnumWindows(
+        [](HWND w, LPARAM p) -> BOOL {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            if (pid == ((Q*)p)->pid && IsWindowVisible(w)) ++((Q*)p)->n;
+            return TRUE;
+        },
+        (LPARAM)&q);
+    typedef BOOL(WINAPI * PFN_SetProc)(HANDLE);
+    PFN_SetProc setProc = (PFN_SetProc)GetProcAddress(u, "SetProcessDpiAwarenessContext");
+    const int before = aw(getCtx());
+    // Cely proces (i vlakno presenteru FG a helperova okna v procesu hry); hra pozdeji SetProcessDPIAware uz nezmeni.
+    // Kdyz proces uz awareness ma (manifest), aspon toto vlakno.
+    const BOOL procOk = setProc ? setProc((HANDLE)-4) : FALSE;  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    const DWORD procErr = procOk ? 0 : GetLastError();
+    const HANDLE prev = procOk ? (HANDLE)1 : setCtx((HANDLE)-4);
+    const int after = aw(getCtx());
+    Log("config [present]: DpiAware=%d (%s; vlakno %lu: DPI awareness %d -> %d, 0 = zadna, 1 = systemova, 2 = per-monitor%s; "
+        "viditelnych oken procesu uz %d%s)",
+        mode, procOk ? "cely proces" : "jen vlakno", GetCurrentThreadId(), before, after,
+        procOk ? "" : prev ? ", proces odmitl" : ", SetThreadDpiAwarenessContext selhal", q.n,
+        q.n ? " - okno hry mozna uz existuje, pak se awareness neuplatni" : "");
+    if (!procOk) Log("config [present]: DpiAware - SetProcessDpiAwarenessContext chyba %lu", procErr);
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(h);
@@ -6400,6 +6446,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         Present_SetSafeStart(prevFail ? prevWhy : "");
         CrashLogInstall(h);
         LoadConfig();
+        DpiAwareEarly();
         Present_LoadConfig(IniPath().c_str());  // S2 a Frame Generation; pri HelperPresent=0 a [fg] Mode=0 nic (ani log)
         g_jitterOn = g_cfg.startEnabled;
         g_preset = g_cfg.preset;

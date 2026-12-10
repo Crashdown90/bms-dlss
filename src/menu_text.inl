@@ -72,6 +72,7 @@
     X(S_IT_FG_PREFSTATE, L"Rozhodnutí", L"Decision")                                                                 \
     X(S_IT_LATENCY, L"Snížení odezvy", L"Latency reduction")                                                         \
     X(S_IT_SAMPLESYNC, L"Synchronizace vstupu s FG", L"Input sync with FG")                                          \
+    X(S_IT_DPIAWARE, L"Správné měřítko při DLDSR", L"Correct scaling with DLDSR")                                    \
     X(S_IT_FPSCOUNTER, L"Ukazatel FPS", L"FPS counter")                                                              \
     X(S_IT_OVERLAYVER, L"Zobrazit verze", L"Show versions")                                                          \
     X(S_OV_FG_OFF, L"FG vyp", L"FG off")                                                                             \
@@ -324,6 +325,11 @@
                       L"do logu.",                                                                                   \
       L"Lower mouse latency when the graphics card limits the game (up to ~9 ms without FG). Turns itself off "      \
       L"when the CPU or the FPS cap is the limit. Turn off only for FPS benchmarks; Measure only = log only.")       \
+    X(S_HELP_DPIAWARE, L"Rozlišení nad rozlišením plochy (DLDSR / DSR): obraz, menu a myš přes celou "               \
+                      L"obrazovku. Vypni, jen když by se s tím obraz nebo menu zobrazovaly špatně. "                 \
+                      L"Projeví se po restartu hry.",                                                                \
+      L"Resolutions above the desktop (DLDSR / DSR): image, menus and mouse cover the whole screen. "                \
+      L"Turn off only if the image or menus look wrong with it. Takes effect after a game restart.")                 \
     X(S_HELP_SAMPLESYNC, L"S Frame Generation čte myš těsně před vykreslením snímku hry: odezva typicky o 11–14 ms "  \
                          L"nižší, při nízkých FPS i víc. Bez FG nic nemění. Výchozí vypnuto. Projeví se po restartu " \
                          L"hry.",                                                                                    \

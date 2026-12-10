@@ -76,6 +76,15 @@
 #include "linearize_comp.h"  // SPIR-V z src/helper/linearize.comp (sRGB -> linearni RGBA16F)
 #include "depthmin_comp.h"   // SPIR-V z src/helper/depthmin.comp (hloubka pro DLSS: min 3x3 / konstanta)
 #include "reactive_comp.h"   // SPIR-V z src/helper/reactive.comp (maska reaktivity pro FSR / DLSS)
+#include "light_comp.h"      // SPIR-V z src/helper/light.comp (zmena osvetleni -> bez historie DLSS)
+#include "light2_comp.h"     // SPIR-V z src/helper/light2.comp (vystup DLSS zaostava za vstupem -> bez historie)
+#include "light2_sc_comp.h"
+#include "demod_comp.h"     // SPIR-V z src/helper/demod.comp ([dlaa] LightDemod)
+#include "demod_out_comp.h" // ... varianta DEM_OUT (vystup DLSS * L)
+#include "linearize_dem_comp.h"     // linearize.comp DEM: vstup DLSS rovnou / L ([dlaa] LightDemod)
+#include "linearize_sc_dem_comp.h"  // ... SC_IN + DEM
+#include "alpha_hdr_dem_comp.h"     // alpha.comp HDR_IN + DEM: vystup DLSS rovnou * L
+#include "alpha_hdr_sc_dem_comp.h"  // ... HDR_IN + SC_OUT + DEM
 #include "downsample_comp.h"      // SPIR-V z src/helper/downsample.comp (vystup DLSS S > 1 -> W x H)
 #include "downsample_hdr_comp.h"  // totez s -DHDR_IN (zdroj linearni RGBA16F, prevod do sRGB pro kazdy tap)
 // [bridge] HighPrecision (sdilene obrazy barvy R16G16B16A16_SFLOAT, linearni hodnoty): varianty SC_IN / SC_OUT
@@ -389,7 +398,35 @@ static struct {
     // ([upscale] WaterReactive cte proxy). [upscale] WaterDlss (vychozi 1): s DLSS dostanou pixely hladiny MV mimo obraz
     // (jako zive obrazovky) - DLSS na ne nepouzije historii a animovana hladina se neprumeruje. 0 = jako 1.2.5.
     bool waterDlss = true;
-    int reactiveDump = 0;                          // [upscale] ReactiveDump (ladeni): ulozit tolik trojic vstup / vystup / maska
+    // [dlaa] LightHistoryFix: s DLSS dostanou pixely, kde se meni osvetleni (svitilna pri otaceni), MV mimo obraz
+    // (light.comp). 0 = vypnuto, 1 = jen pokles svetla (stopa za kuzelem), 2 = i narust (tmavsi okraj pred kuzelem).
+    // V ini: -1 = auto (vychozi, jen s presetem K), 0 = vypnuto, 1 / 2 = vzdy; smer urcuje LightHistoryRising.
+    int lightFix = 2;
+    bool lightAuto = true;                         // LightHistoryFix=-1: oprava (vcetne LightDemod) jen s presetem K
+    float lightThresh = 0.15f;                     // [dlaa] LightHistoryThreshold: prah log2 rozdilu jasu
+    float lightAlpha = 0.2f;                       // [dlaa] LightHistoryAlpha: vaha snimku ve stinove historii
+    float lightMinMotion = 0.5f;                   // [dlaa] LightHistoryMinMotion: min. pohyb bloku v px / snimek
+    float lightMaxArea = 30.0f;                    // [dlaa] LightHistoryMaxArea: % bloku v pohybu, nad tim nic
+    // [dlaa] LightHistoryMethod: 2 (vychozi) = obe, 1 = vystup DLSS proti vstupu (light2.comp), 0 = stinova historie
+    // (light.comp)
+    int lightMethod = 2;
+    bool lightMeasure = false;                     // [dlaa] LightHistoryMeasure: mereni light2.comp i bez opravy (log)
+    int lightHoldMs = 1000;                        // [dlaa] LightHistoryHoldMs: metoda 1 bezi jeste tolik ms po pohybu
+    float lightLatchMs = 0.0f;                     // [dlaa] LightHistoryLatchMs: drzeni oznaceni bloku (metoda 1)
+    bool lightDilate = false;                      // [dlaa] LightHistoryDilate: oznaceni i ze sousednich bloku (metoda 1)
+    int lightNbr = 0;                              // [dlaa] LightHistoryNeighborhood: 1 = okoli vstupu 3 x 3, 0 = tentyz blok
+    bool lightOldHold = true;                      // [dlaa] LightHistoryOldHold: stara metoda i ve snimcich bez pohybu (HoldMs)
+    bool lightDemod = true;                        // [dlaa] LightDemod: demodulace osvetleni (vstup / L, vystup * L)
+    int demodRadius = 3;                           // [dlaa] LightDemodRadius: polomer rozmazani L v blocich 8 px
+    float demodStrength = 1.0f;                    // [dlaa] LightDemodStrength: exponent s (I / L^s), 0..1
+    bool demodLinMean = true;                      // [dlaa] LightDemodMean: 1 = log2 prumeru jasu bloku, 0 = prumer log2
+    int demodWide = 0;                             // [dlaa] LightDemodWide: L / L sirokeho okoli (polomer v blocich), 0 = ne
+    float demodGlobal = 1.0f;                      // [dlaa] LightDemodGlobal: X = I * Lsceny^g / L (g 0..1, 0 = vypnuto)
+    float demodGlobalMs = 1000.0f;                 // [dlaa] LightDemodGlobalMs: casova konstanta vyhlazeni Lsceny (0 = zadne)
+    bool demodMotionOnly = false;                  // [dlaa] LightDemodMotionOnly: jen pri pohybu kamery (+ HoldMs), ve stoji ne
+                                                   // (vychozi 0: prechod meni jas i ostrost DLSS na ~1-2 s, test sg7h)
+    float dlssDtMs = 0.0f;                         // [debug] DlssFrameTimeMs (test): cas snimku pro DLSS / FSR, 0 = skutecny
+    int reactiveDump = 0;                        // [upscale] ReactiveDump (ladeni): ulozit tolik trojic vstup / vystup / maska
     int reactiveDumpAfter = 300;                   // ... az po tolika snimcich s maskou od proxy (-1 = po souboru rmdump.go)
     int reactiveDumpEvery = 1;                     // ... kazdy N-ty takovy snimek
     bool autoPresetK = true;                       // [dlaa] AutoPresetK: Preset=0 = K pro vsechny rezimy (SDK by dal M / L)
@@ -495,6 +532,57 @@ static void LoadConfig() {
     g_cfg.waterDlss = wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0) != 0;
     Log("config [upscale] WaterDlss=%d (%s)", (int)g_cfg.waterDlss,
         g_cfg.waterDlss ? "vodni hladina z masky proxy: s DLSS MV mimo obraz" : "vypnuto, hladina s DLSS jako v 1.2.5");
+    {
+        int v = (int)wcstol(IniStr(L"dlaa", L"LightHistoryFix", L"-1").c_str(), nullptr, 0);
+        if (v < -1 || v > 2) {
+            Log("WARN: [dlaa] LightHistoryFix=%d neni -1 az 2 - pouzivam -1 (auto)", v);
+            v = -1;
+        }
+        // LightHistoryRising=0 (ladeni): jen pokles svetla (drivejsi LightHistoryFix=1); 1 a 2 jsou ted totez (zapnuto)
+        const bool rising = wcstol(IniStr(L"dlaa", L"LightHistoryRising", L"1").c_str(), nullptr, 0) != 0;
+        g_cfg.lightAuto = v == -1;
+        g_cfg.lightFix = v == 0 ? 0 : rising ? 2 : 1;
+    }
+    g_cfg.lightThresh = std::min(4.0f, std::max(0.02f, IniFloat(L"LightHistoryThreshold", 0.15f)));
+    g_cfg.lightAlpha = std::min(1.0f, std::max(0.02f, IniFloat(L"LightHistoryAlpha", 0.2f)));
+    g_cfg.lightMinMotion = std::max(0.0f, IniFloat(L"LightHistoryMinMotion", 0.5f));
+    g_cfg.lightMaxArea = std::min(100.0f, std::max(1.0f, IniFloat(L"LightHistoryMaxArea", 30.0f)));
+    Log("config [dlaa] LightHistoryFix=%d%s (%s) LightHistoryThreshold=%.3f LightHistoryAlpha=%.2f "
+        "LightHistoryMinMotion=%.2f px LightHistoryMaxArea=%.0f %%",
+        g_cfg.lightFix, g_cfg.lightAuto && g_cfg.lightFix ? " auto - jen s presetem K" : "",
+        g_cfg.lightFix == 0   ? "vypnuto"
+        : g_cfg.lightFix == 1 ? "DLSS bez historie, kde svetlo ubylo (stopa za kuzelem svitilny)"
+                              : "DLSS bez historie, kde svetlo ubylo i pribylo",
+        g_cfg.lightThresh, g_cfg.lightAlpha, g_cfg.lightMinMotion, g_cfg.lightMaxArea);
+    g_cfg.lightMethod = std::min(2, std::max(0, (int)wcstol(IniStr(L"dlaa", L"LightHistoryMethod", L"2").c_str(), nullptr, 0)));
+    g_cfg.lightOldHold = wcstol(IniStr(L"dlaa", L"LightHistoryOldHold", L"1").c_str(), nullptr, 0) != 0;
+    g_cfg.lightDemod = wcstol(IniStr(L"dlaa", L"LightDemod", L"1").c_str(), nullptr, 0) != 0;
+    g_cfg.demodRadius = std::min(40, std::max(1, (int)(IniFloat(L"LightDemodRadius", 24.0f) / 8.0f + 0.5f)));
+    g_cfg.demodStrength = std::min(1.0f, std::max(0.0f, IniFloat(L"LightDemodStrength", 1.0f)));
+    g_cfg.demodLinMean = wcstol(IniStr(L"dlaa", L"LightDemodMean", L"1").c_str(), nullptr, 0) != 0;
+    g_cfg.demodGlobal = std::min(1.0f, std::max(0.0f, IniFloat(L"LightDemodGlobal", 1.0f)));
+    g_cfg.demodGlobalMs = std::min(10000.0f, std::max(0.0f, IniFloat(L"LightDemodGlobalMs", 1000.0f)));
+    g_cfg.demodMotionOnly = wcstol(IniStr(L"dlaa", L"LightDemodMotionOnly", L"0").c_str(), nullptr, 0) != 0;
+    {
+        const float wpx = IniFloat(L"LightDemodWide", 0.0f);
+        g_cfg.demodWide = wpx <= 0.0f ? 0 : std::min(80, std::max(g_cfg.demodRadius + 1, (int)(wpx / 8.0f + 0.5f)));
+    }
+    g_cfg.lightMeasure = wcstol(IniStr(L"dlaa", L"LightHistoryMeasure", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.lightHoldMs = std::min(60000, std::max(0, (int)IniFloat(L"LightHistoryHoldMs", 1000.0f)));
+    g_cfg.lightLatchMs = std::min(1000.0f, std::max(0.0f, IniFloat(L"LightHistoryLatchMs", 0.0f)));
+    g_cfg.lightDilate = wcstol(IniStr(L"dlaa", L"LightHistoryDilate", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.lightNbr = wcstol(IniStr(L"dlaa", L"LightHistoryNeighborhood", L"0").c_str(), nullptr, 0) != 0 ? 1 : 0;
+    g_cfg.dlssDtMs = std::min(1000.0f, std::max(0.0f, IniFloat(L"DlssFrameTimeMs", 0.0f, L"debug")));
+    Log("config [dlaa] LightHistoryMethod=%d (%s) LightHistoryMeasure=%d LightHistoryHoldMs=%d LightHistoryLatchMs=%.0f LightHistoryDilate=%d LightHistoryNeighborhood=%d LightHistoryOldHold=%d",
+        g_cfg.lightMethod,
+        g_cfg.lightMethod == 2 ? "oboji: stinova historie + vystup DLSS proti vstupu" : g_cfg.lightMethod ? "vystup DLSS proti okoli vstupu" : "stinova historie (EMA po snimcich)",
+        (int)g_cfg.lightMeasure, g_cfg.lightHoldMs, g_cfg.lightLatchMs, (int)g_cfg.lightDilate, g_cfg.lightNbr, (int)g_cfg.lightOldHold);
+    if (g_cfg.lightDemod && g_cfg.lightFix)
+        Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodWide=%d px LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodMotionOnly=%d (demodulace osvetleni pro DLSS s LightHistoryFix, jen vstup HDR - InputMode 1 / 2)",
+            g_cfg.demodRadius * 8, g_cfg.demodStrength, (int)g_cfg.demodLinMean, g_cfg.demodWide * 8, g_cfg.demodGlobal, g_cfg.demodGlobalMs,
+            (int)g_cfg.demodMotionOnly);
+    if (g_cfg.dlssDtMs > 0.0f)
+        Log("config [debug] DlssFrameTimeMs=%.3f: DLSS / FSR dostava pevny cas snimku (test)", g_cfg.dlssDtMs);
     g_cfg.reactiveDump = std::max(0, std::min(200, (int)wcstol(IniStr(L"upscale", L"ReactiveDump", L"0").c_str(), nullptr, 0)));
     g_cfg.reactiveDumpAfter = std::max(-1, (int)wcstol(IniStr(L"upscale", L"ReactiveDumpAfter", L"300").c_str(), nullptr, 0));
     g_cfg.reactiveDumpEvery = std::max(1, (int)wcstol(IniStr(L"upscale", L"ReactiveDumpEvery", L"1").c_str(), nullptr, 0));
@@ -805,6 +893,14 @@ static int32_t g_perfQuality = -1;       // NVSDK_NGX_PerfQuality_Value feature,
 static bool g_upFailPending;             // vyhodnoceni pri S > 1 selhalo: po snimku spadnout na S = 1
 static uint32_t g_dlssPreset;            // preset, se kterym byla vytvorena (nebo naposledy pozadovana) feature
 static uint32_t g_dlssInputMode;         // inputMode od proxy, naposledy zpracovany (potvrzeni pro proxy)
+// [dlaa] LightHistoryFix (vcetne LightDemod) v tomto snimku: -1 (auto) jen s presetem K (i Preset=0 s AutoPresetK),
+// ostatni hodnoty bez ohledu na preset. Preset se meni za behu z menu, proto po snimcich.
+static bool LightFixActive() {
+    if (!g_cfg.lightFix) return false;
+    if (!g_cfg.lightAuto) return true;
+    return g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K || (g_dlssPreset == 0 && g_cfg.autoPresetK);
+}
+static int g_lightFixLogged = -1;        // posledni zalogovany stav LightFixActive (auto: zmena presetu)
 static uint32_t g_hdrMode;               // vstup, se kterym feature skutecne bezi (BMSD_INPUT_*; LDR pri fallbacku)
 static bool g_dlssFresh;                 // prvni vyhodnoceni po vytvoreni -> reset
 static uint32_t g_lastMode = BMSD_MODE_OFF;
@@ -856,7 +952,10 @@ static float g_fsrLoggedNear = -1.0f, g_fsrLoggedFar, g_fsrLoggedFov;  // parame
 // SHADER_WRITE -> HOST_READ); prumery jdou do logu kazdych ~5 s, do sdilene pameti vse krome odmitnutych statickych.
 const uint32_t kObjStatBuckets = 64;
 // + (v25a) zbran v ruce: pixelu, s MV objektu, soucet |MV| (1/256 px), fotometricka chyba s MV / s MV = 0 (1/1024)
-const uint32_t kObjStatPerSlot = 11 * kObjStatBuckets;
+// + [dlaa] LightHistoryFix (light.comp): pole 11 = pixely s MV mimo obraz, pole 12 = bloky v pohybu s platnou historii,
+//   pole 13: [0] bloky v pohybu s poklesem nad prahem, [1] bloky v pohybu, [2] s narustem nad prahem (celkem za snimek;
+//   pruchod pixelu podle nich pozna plosnou zmenu svetla)
+const uint32_t kObjStatPerSlot = 14 * kObjStatBuckets;
 static VkBuffer g_objStatBuf;
 static VkDeviceMemory g_objStatMem;
 static uint32_t* g_objStatPtr;
@@ -866,6 +965,59 @@ static uint32_t g_objValMax, g_objFrames;
 static uint64_t g_vmPx, g_vmAcc, g_vmMv, g_vmE1, g_vmE0;
 static float g_objTolLogged;
 static uint32_t g_loggedObjMode = UINT32_MAX;    // naposledy zalogovany objMvMode od proxy
+// [dlaa] LightHistoryFix: stav bloku 8 x 8 px (RGBA16F, light.comp) stridave 0 / 1, vazby 15 (cteni) a 16 (zapis);
+// jas bloku tohoto snimku (pruchod 1a -> 1b) ve vazbe 17. Vytvari se az pri prvnim pouziti (EnsureLightImg), rusi
+// v DestroySized. Pocitadla ve stejnem bufferu jako MV objektu.
+static VkPipeline g_lightPipe;
+static bool g_lightPipeOk;
+static OwnImg g_lightImg[2], g_lightBlkImg;
+static bool g_lightOk, g_lightPending, g_lightValid, g_lightInit;
+static uint32_t g_lightPar;                      // do ktereho obrazu se zapisuje tento snimek
+static float g_lightPrevJit[2];
+static uint64_t g_lightStillMs;                  // od kdy kamera stoji (0 = v pohybu)
+static bool g_lightSlotUsed[kSlots];
+static uint64_t g_lightPx, g_lightBlk, g_lightPxTotal, g_lightBlkTotal;
+static uint32_t g_lightFrames, g_lightFramesMarked, g_lightPxMax, g_lightPxMaxTotal, g_lightNew, g_lightOverArea;
+static uint32_t g_lightSlotPx[kSlots], g_lightSlotBlk[kSlots];  // velikost renderu a mrizky bloku snimku ve slotu
+// [dlaa] LightHistoryMethod=1 (light2.comp): stav bloku 2x (vazby 18 cteni / 19 zapis), bloky snimku (vazba 20).
+// Pocty mezi snimky (plosna zmena) za pocitadly slotu: kLight2Tail = 2 x 4 uint podle parity (CPU je nenuluje).
+// Statistika slotu v poli 13: [4] platne bloky, [5] / [6] vystup jasnejsi / tmavsi nez okoli vstupu nad prahem,
+// [7] / [8] soucet log2 rozdilu * 1024, [9] pixely s MV mimo obraz.
+const uint32_t kLight2Tail = 8;
+struct Light2Push {  // push konstanty light2.comp
+    float rows[16];
+    float size[2], jitter[2], prevJitter[2];
+    float thresh, latchStep, vmDepth;
+    uint32_t flags, statBase, tailBase;
+    float maxArea;
+};
+static_assert(sizeof(Light2Push) <= 116, "Light2Push");
+static VkPipeline g_light2Pipe, g_light2ScPipe;
+// [dlaa] LightDemod (demod.comp): mrizka bloku 8 x 8 px velikosti vstupu, RGBA16F (vazby 21 a 22)
+static VkPipeline g_demPipe, g_demOutPipe;
+static VkPipeline g_linDemPipe, g_linScDemPipe, g_alphaHdrDemPipe, g_alphaHdrScDemPipe;  // varianty DEM
+static bool g_demPipeOk, g_demPending, g_demOk, g_demInit;
+static bool g_light2PipeOk;
+static OwnImg g_light2Img[2], g_light2BlkImg;
+static OwnImg g_demImg[2];
+struct DemPush {  // demod.comp
+    uint32_t flags;
+    int32_t gw, gh, radius, rw, rh, ow, oh;
+    float pw;  // sila s (exponent L)
+    int32_t radiusWide;  // polomer sirokeho okoli v blocich (LightDemodWide), 0 = vypnuto
+    float ga;            // pruchod 256: vaha noveho prumeru sceny (1 = bez vyhlazeni)
+    float gb;            // pruchod 256: podil urovne sceny v log2 (LightDemodGlobal)
+};
+static_assert(sizeof(DemPush) <= 116, "DemPush");
+static bool g_light2Ok, g_light2Pending, g_light2Valid, g_light2Init;
+static uint32_t g_light2Par;
+static float g_light2PrevJit[2];
+static uint64_t g_light2MoveMs;                  // posledni snimek s pohybem kamery (GetTickCount64)
+static LARGE_INTEGER g_light2Qpc;                // cas minuleho snimku s pruchody (drzeni oznaceni)
+static bool g_light2SlotUsed[kSlots], g_light2SlotMark[kSlots];
+static uint32_t g_light2SlotPx[kSlots];
+static uint64_t g_l2Blk, g_l2Exc, g_l2Dfc, g_l2SumE, g_l2SumD, g_l2Px, g_l2PxTotal;
+static uint32_t g_l2Frames, g_l2FramesMarked, g_l2MarkFrames, g_l2PxMax, g_l2PxMaxTotal, g_l2OverArea, g_l2ExcMaxPm;
 // Limit cekani na vlastni GPU praci: snimek trva milisekundy, ale na pomalem PC (strankovani VRAM pri nacitani mapy,
 // karta se 4-6 GB) muze GPU stat i sekundy. Skutecne zaseknuti GPU konci pres TDR ztratou zarizeni
 // (VK_ERROR_DEVICE_LOST), takze dlouhy limit je jen pojistka. Pri ztracenem zarizeni hry by semafor od proxy nemusel
@@ -1434,7 +1586,9 @@ static bool InitCompute() {
     // Vazby 9 (OBJMV_IN, zapisuje CreateSized) a 10 (pocitadla MV objektu, zapsana niz) cte jen mv.comp.
     // Vazby 11 (MASK_IN) a 12 (maska R8) zapisuje CreateSized, cte / pise jen reactive.comp.
     // Vazby 13 a 14 (pole 2, jas minuleho snimku pro ViewmodelCheck) zapisuje EnsureVmPrev, pouziva jen mv.comp.
-    VkDescriptorSetLayoutBinding b[15] = {
+    // Vazby 15 a 16 (pole 2, stav bloku pro LightHistoryFix) a 17 (jas bloku) zapisuje EnsureLightImg, pouziva jen
+    // light.comp.
+    VkDescriptorSetLayoutBinding b[23] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1449,8 +1603,16 @@ static bool InitCompute() {
         {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-    VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 15, b};
+        {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {16, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {19, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {21, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 23, b};
     if (vk.vkCreateDescriptorSetLayout(g_dev, &dlci, nullptr, &g_dsl) != VK_SUCCESS) return false;
     const VkDescriptorSetLayoutBinding bMv = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     const VkDescriptorSetLayoutCreateInfo dlciMv = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1,
@@ -1519,8 +1681,28 @@ static bool InitCompute() {
         g_upOk = false;
     if (!g_upOk) Log("WARN: shader downsample.comp nejde vytvorit - OutputScale > 1 pobezi jako 1 (DLAA)");
 
-    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + 2},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 + 4 + 2},
+    // [dlaa] LightHistoryFix: stav bloku RGBA16F storage + sampled; bez podpory nebo shaderu volba nepobezi
+    g_lightPipeOk = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+                    makePipe(kLightCompSpv, sizeof kLightCompSpv, &g_lightPipe);
+    if (!g_lightPipeOk && g_cfg.lightFix && g_cfg.lightMethod != 1)
+        Log("WARN: shader light.comp nebo obraz RGBA16F nejde - LightHistoryFix nepobezi");
+    g_light2PipeOk = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+                     makePipe(kLight2CompSpv, sizeof kLight2CompSpv, &g_light2Pipe) &&
+                     makePipe(kLight2ScCompSpv, sizeof kLight2ScCompSpv, &g_light2ScPipe);
+    if (!g_light2PipeOk && ((g_cfg.lightFix && g_cfg.lightMethod != 0) || g_cfg.lightMeasure))
+        Log("WARN: shader light2.comp nebo obraz RGBA16F nejde - LightHistoryFix (metoda 1) nepobezi");
+    g_demPipeOk = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+                  makePipe(kDemodCompSpv, sizeof kDemodCompSpv, &g_demPipe) &&
+                  makePipe(kDemodOutCompSpv, sizeof kDemodOutCompSpv, &g_demOutPipe) &&
+                  makePipe(kLinearizeDemCompSpv, sizeof kLinearizeDemCompSpv, &g_linDemPipe) &&
+                  makePipe(kLinearizeScDemCompSpv, sizeof kLinearizeScDemCompSpv, &g_linScDemPipe) &&
+                  makePipe(kAlphaHdrDemCompSpv, sizeof kAlphaHdrDemCompSpv, &g_alphaHdrDemPipe) &&
+                  makePipe(kAlphaHdrScDemCompSpv, sizeof kAlphaHdrScDemCompSpv, &g_alphaHdrScDemPipe);
+    if (!g_demPipeOk && g_cfg.lightDemod && g_cfg.lightFix) Log("WARN: shader demod.comp nebo obraz RGBA16F nejde - LightDemod nepobezi");
+
+    // (+ 2 a 2 + 1: vazby 15, 16 a 17, LightHistoryFix; + 2 a 2 + 1: vazby 18, 19 a 20, metoda 1)
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + 2 + 2 + 2},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 + 4 + 2 + 2 + 1 + 2 + 1 + 2},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     // 1 hlavni set + set 1 (MV) pro g_mvImg a 3 snapshoty FG
     VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 5, 3, ps};
@@ -1532,7 +1714,8 @@ static bool InitCompute() {
 
     // Pocitadla MV objektu (mv.comp, vazba 10): maly buffer mapovany do pameti, cast pro kazdy slot
     {
-        const VkDeviceSize size = (VkDeviceSize)kSlots * kObjStatPerSlot * sizeof(uint32_t);
+        // (+ kLight2Tail: pocty light2.comp mezi snimky)
+        const VkDeviceSize size = ((VkDeviceSize)kSlots * kObjStatPerSlot + kLight2Tail) * sizeof(uint32_t);
         VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size,
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
         if (vk.vkCreateBuffer(g_dev, &bci, nullptr, &g_objStatBuf) != VK_SUCCESS) return false;
@@ -1811,9 +1994,15 @@ static void DestroySized() {
     ReleaseFsr();
     DestroyHdr();
     DestroyBig();
-    for (OwnImg* o : {&g_mvImg, &g_outImg, &g_sharpImg, &g_depthImg, &g_reactImg, &g_vmPrev[0], &g_vmPrev[1]})
+    for (OwnImg* o : {&g_mvImg, &g_outImg, &g_sharpImg, &g_depthImg, &g_reactImg, &g_vmPrev[0], &g_vmPrev[1],
+                      &g_lightImg[0], &g_lightImg[1], &g_lightBlkImg, &g_light2Img[0], &g_light2Img[1], &g_light2BlkImg,
+                      &g_demImg[0], &g_demImg[1]})
         DestroyOwn(*o);
+    if (g_demOk) g_demPending = true;  // vazby 21 a 22: obrazy znovu pri dalsim pouziti (nova velikost)
+    g_demOk = false;
     g_vmPrevOk = g_vmPrevValid = false;  // vazby 13 a 14 ted ukazuji na zrusene pohledy
+    g_lightOk = g_lightValid = false;    // vazby 15 az 17 taky
+    g_light2Ok = g_light2Valid = false;  // vazby 18 az 20 taky
     g_depthImgOk = false;  // vazba 7 ted ukazuje na zruseny pohled; depthmin.comp bez g_depthImgOk nebezi
     g_reactImgOk = false;  // vazby 11 a 12 taky
     if (g_maskInView) vk.vkDestroyImageView(g_dev, g_maskInView, nullptr);
@@ -1943,7 +2132,100 @@ static bool CreateSized() {
     g_depthPending = g_depthFmtOk;
     g_reactPending = g_reactFmtOk;
     g_vmPrevPending = g_depthFmtOk && g_cfg.vmCheck != 0;
+    g_lightPending = g_lightPipeOk && g_cfg.lightFix != 0 && g_cfg.lightMethod != 1;
+    g_light2Pending = g_light2PipeOk && ((g_cfg.lightFix != 0 && g_cfg.lightMethod != 0) || g_cfg.lightMeasure);
+    g_demPending = g_demPipeOk && g_cfg.lightDemod && g_cfg.lightFix != 0;
     return true;
+}
+
+// [dlaa] LightDemod: 2 obrazy RGBA16F po bloku 8 x 8 px velikosti vstupu (mrizka L a mezivysledek rozmazani).
+// GPU v klidu.
+static void EnsureDemImg() {
+    g_demPending = false;
+    const uint32_t gw = (g_inW + 7) / 8, gh = (g_inH + 7) / 8;
+    bool ok = true;
+    // + 1 sloupec: uB(gw, 0) drzi casove vyhlazeny prumer sceny (LightDemodGlobal) mezi snimky
+    for (OwnImg& o : g_demImg) ok = ok && MakeOwnImage(o, kHdrFormat, VK_IMAGE_USAGE_STORAGE_BIT, gw + 1, gh);
+    if (!ok) {
+        for (OwnImg& o : g_demImg) DestroyOwn(o);
+        Log("WARN: obrazy pro LightDemod nejdou vytvorit - volba nepobezi");
+        return;
+    }
+    const VkDescriptorImageInfo di[2] = {{VK_NULL_HANDLE, g_demImg[0].view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, g_demImg[1].view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 21, 0, 1,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di[0]},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 22, 0, 1,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di[1]}};
+    vk.vkUpdateDescriptorSets(g_dev, 2, w, 0, nullptr);
+    g_demOk = true;
+    g_demInit = true;
+    Log("LightDemod: 2 obrazy RGBA16F %ux%u (bloky 8x8 px) vytvoreny, polomer rozmazani %d px", gw, gh,
+        g_cfg.demodRadius * 8);
+}
+
+// [dlaa] LightHistoryMethod=1: 3 obrazy RGBA16F po bloku 8 x 8 px velikosti vstupu (2x stav light2.comp, bloky
+// snimku). GPU v klidu.
+static void EnsureLight2Img() {
+    g_light2Pending = false;
+    const uint32_t gw = (g_inW + 7) / 8, gh = (g_inH + 7) / 8;
+    bool ok = true;
+    for (OwnImg& o : g_light2Img)
+        ok = ok && MakeOwnImage(o, kHdrFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, gw, gh);
+    ok = ok && MakeOwnImage(g_light2BlkImg, kHdrFormat, VK_IMAGE_USAGE_STORAGE_BIT, gw, gh);
+    if (!ok) {
+        for (OwnImg* o : {&g_light2Img[0], &g_light2Img[1], &g_light2BlkImg}) DestroyOwn(*o);
+        Log("WARN: obrazy pro LightHistoryFix (metoda 1) nejdou vytvorit - volba nepobezi");
+        return;
+    }
+    VkDescriptorImageInfo si[2] = {{g_sampler, g_light2Img[0].view, VK_IMAGE_LAYOUT_GENERAL},
+                                   {g_sampler, g_light2Img[1].view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkDescriptorImageInfo wi[2] = {{VK_NULL_HANDLE, g_light2Img[0].view, VK_IMAGE_LAYOUT_GENERAL},
+                                   {VK_NULL_HANDLE, g_light2Img[1].view, VK_IMAGE_LAYOUT_GENERAL}};
+    const VkDescriptorImageInfo bi = {VK_NULL_HANDLE, g_light2BlkImg.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 18, 0, 2,
+                                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, si},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 19, 0, 2,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wi},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 20, 0, 1,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bi}};
+    vk.vkUpdateDescriptorSets(g_dev, 3, w, 0, nullptr);
+    g_light2Ok = true;
+    g_light2Valid = false;
+    g_light2Init = true;
+    Log("LightHistoryFix (metoda 1): 3 obrazy RGBA16F %ux%u (bloky 8x8 px: 2x stav, bloky snimku) vytvoreny", gw, gh);
+}
+
+// [dlaa] LightHistoryFix: 3 obrazy RGBA16F po bloku 8 x 8 px velikosti vstupu (2x stav light.comp, jas bloku
+// snimku). GPU v klidu.
+static void EnsureLightImg() {
+    g_lightPending = false;
+    const uint32_t gw = (g_inW + 7) / 8, gh = (g_inH + 7) / 8;
+    bool ok = true;
+    for (OwnImg& o : g_lightImg)
+        ok = ok && MakeOwnImage(o, kHdrFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, gw, gh);
+    ok = ok && MakeOwnImage(g_lightBlkImg, kHdrFormat, VK_IMAGE_USAGE_STORAGE_BIT, gw, gh);
+    if (!ok) {
+        for (OwnImg* o : {&g_lightImg[0], &g_lightImg[1], &g_lightBlkImg}) DestroyOwn(*o);
+        Log("WARN: obrazy pro LightHistoryFix nejdou vytvorit - volba nepobezi");
+        return;
+    }
+    VkDescriptorImageInfo si[2] = {{g_sampler, g_lightImg[0].view, VK_IMAGE_LAYOUT_GENERAL},
+                                   {g_sampler, g_lightImg[1].view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkDescriptorImageInfo wi[2] = {{VK_NULL_HANDLE, g_lightImg[0].view, VK_IMAGE_LAYOUT_GENERAL},
+                                   {VK_NULL_HANDLE, g_lightImg[1].view, VK_IMAGE_LAYOUT_GENERAL}};
+    const VkDescriptorImageInfo bi = {VK_NULL_HANDLE, g_lightBlkImg.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 15, 0, 2,
+                                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, si},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 16, 0, 2,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wi},
+                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 17, 0, 1,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bi}};
+    vk.vkUpdateDescriptorSets(g_dev, 3, w, 0, nullptr);
+    g_lightOk = true;
+    g_lightValid = false;
+    g_lightInit = true;  // prvni snimek: prechod z UNDEFINED
+    Log("LightHistoryFix: 3 obrazy RGBA16F %ux%u (bloky 8x8 px: 2x stav, jas bloku) vytvoreny", gw, gh);
 }
 
 // Mereni MV zbrane (ViewmodelCheck): 2 obrazy R32F velikosti vstupu (jas minuleho snimku). GPU v klidu.
@@ -2224,6 +2506,96 @@ static void CollectObjStats(int s) {
     ++g_objFrames;
 }
 
+// Pocitadla LightHistoryFix slotu s (fence signalizovana): pixely s MV mimo obraz a bloky v pohybu.
+static void CollectLightStats(int s) {
+    if (!g_lightSlotUsed[s] || !g_objStatPtr) return;
+    g_lightSlotUsed[s] = false;
+    const uint32_t* v = g_objStatPtr + (size_t)s * kObjStatPerSlot;
+    uint32_t px = 0, blk = 0;
+    for (uint32_t i = 0; i < kObjStatBuckets; ++i) {
+        px += v[11 * kObjStatBuckets + i];
+        blk += v[12 * kObjStatBuckets + i];
+    }
+    // stejne pravidlo jako pruchod pixelu v light.comp: pokles nebo narust nad prahem ve vic nez LightHistoryMaxArea %
+    // bloku v pohybu (pocita se i smer, ktery volba neoznacuje)
+    const uint32_t dec = v[13 * kObjStatBuckets], tot = v[13 * kObjStatBuckets + 1], inc = v[13 * kObjStatBuckets + 2];
+    const float lim = g_cfg.lightMaxArea * 0.01f * (float)tot;
+    if (tot && ((float)dec > lim || (float)inc > lim)) ++g_lightOverArea;
+    g_lightPx += px;
+    g_lightBlk += blk;
+    g_lightPxTotal += g_lightSlotPx[s];
+    g_lightBlkTotal += g_lightSlotBlk[s];
+    if (px) ++g_lightFramesMarked;
+    if (px > g_lightPxMax) {
+        g_lightPxMax = px;
+        g_lightPxMaxTotal = g_lightSlotPx[s];
+    }
+    ++g_lightFrames;
+}
+
+// Statistika LightHistoryFix za interval do logu (kazdych ~5 s), pak vynulovat.
+static void LightStatsFlush() {
+    if (g_lightFrames || g_lightNew)
+        Log("svetlo v historii DLSS (LightHistoryFix=%d): snimku %u, bloky v pohybu %.1f %%, MV mimo obraz prumer %.2f %% "
+            "pixelu, max %.2f %%, snimku s oznacenim %.1f %%, plosna zmena (nic) %u snimku, novy stav %ux",
+            g_cfg.lightFix, g_lightFrames,
+            g_lightBlkTotal ? 100.0 * (double)g_lightBlk / (double)g_lightBlkTotal : 0.0,
+            g_lightPxTotal ? 100.0 * (double)g_lightPx / (double)g_lightPxTotal : 0.0,
+            g_lightPxMaxTotal ? 100.0 * (double)g_lightPxMax / (double)g_lightPxMaxTotal : 0.0,
+            g_lightFrames ? 100.0 * (double)g_lightFramesMarked / (double)g_lightFrames : 0.0, g_lightOverArea,
+            g_lightNew);
+    g_lightPx = g_lightBlk = g_lightPxTotal = g_lightBlkTotal = 0;
+    g_lightFrames = g_lightFramesMarked = g_lightPxMax = g_lightPxMaxTotal = g_lightNew = g_lightOverArea = 0;
+}
+
+// Pocitadla light2.comp slotu s (fence signalizovana): mereni vystupu proti vstupu a oznacene pixely.
+static void CollectLight2Stats(int s) {
+    if (!g_light2SlotUsed[s] || !g_objStatPtr) return;
+    g_light2SlotUsed[s] = false;
+    const uint32_t* v = g_objStatPtr + (size_t)s * kObjStatPerSlot + 13 * kObjStatBuckets;
+    const uint32_t nv = v[4], ne = v[5], nd = v[6];
+    g_l2Blk += nv;
+    g_l2Exc += ne;
+    g_l2Dfc += nd;
+    g_l2SumE += v[7];
+    g_l2SumD += v[8];
+    if (nv) {
+        const uint32_t pm = (uint32_t)((uint64_t)ne * 1000 / nv);
+        if (pm > g_l2ExcMaxPm) g_l2ExcMaxPm = pm;
+        const float lim = g_cfg.lightMaxArea * 0.01f * (float)nv;
+        if ((float)ne > lim || (float)nd > lim) ++g_l2OverArea;
+    }
+    ++g_l2Frames;
+    if (g_light2SlotMark[s]) {
+        const uint32_t px = v[9];
+        ++g_l2MarkFrames;
+        g_l2Px += px;
+        g_l2PxTotal += g_light2SlotPx[s];
+        if (px) ++g_l2FramesMarked;
+        if (px > g_l2PxMax) {
+            g_l2PxMax = px;
+            g_l2PxMaxTotal = g_light2SlotPx[s];
+        }
+    }
+}
+
+// Statistika light2.comp za interval (~5 s): zastaralost vystupu DLSS (i bez opravy s LightHistoryMeasure=1).
+static void Light2StatsFlush() {
+    if (g_l2Frames)
+        Log("zastarala historie (LightHistoryFix=%d, metoda %d): snimku %u, vystup jasnejsi nez okoli vstupu %.2f %% bloku "
+            "(max snimku %.1f %%), prumer +%.4f log2, tmavsi %.2f %% bloku, prumer -%.4f log2; oznaceno snimku %u, MV mimo "
+            "obraz prumer %.2f %% pixelu, max %.2f %%, snimku s oznacenim %.1f %%, plosna zmena %u snimku",
+            g_cfg.lightFix, g_cfg.lightMethod, g_l2Frames, g_l2Blk ? 100.0 * (double)g_l2Exc / (double)g_l2Blk : 0.0,
+            g_l2ExcMaxPm * 0.1, g_l2Blk ? (double)g_l2SumE / 1024.0 / (double)g_l2Blk : 0.0,
+            g_l2Blk ? 100.0 * (double)g_l2Dfc / (double)g_l2Blk : 0.0,
+            g_l2Blk ? (double)g_l2SumD / 1024.0 / (double)g_l2Blk : 0.0, g_l2MarkFrames,
+            g_l2PxTotal ? 100.0 * (double)g_l2Px / (double)g_l2PxTotal : 0.0,
+            g_l2PxMaxTotal ? 100.0 * (double)g_l2PxMax / (double)g_l2PxMaxTotal : 0.0,
+            g_l2MarkFrames ? 100.0 * (double)g_l2FramesMarked / (double)g_l2MarkFrames : 0.0, g_l2OverArea);
+    g_l2Blk = g_l2Exc = g_l2Dfc = g_l2SumE = g_l2SumD = g_l2Px = g_l2PxTotal = 0;
+    g_l2Frames = g_l2FramesMarked = g_l2MarkFrames = g_l2PxMax = g_l2PxMaxTotal = g_l2OverArea = g_l2ExcMaxPm = 0;
+}
+
 // Statistika MV objektu za interval do logu a do sdilene pameti (proxy ji pripise do radku "vykon"); pak vynulovat.
 static void ObjStatsFlush() {
     if (g_objFrames) {
@@ -2313,6 +2685,8 @@ static void TimingFlush(bool force) {
     g_cpuWakeSum = g_cpuWakeMax = g_cpuProcSum = g_cpuProcMax = 0.0;
     g_cpuWakeN = g_cpuProcN = 0;
     ObjStatsFlush();
+    LightStatsFlush();
+    Light2StatsFlush();
 }
 
 // Casy jednoho snimku (QPC je spolecny pro vsechny procesy, postQpc zapisuje proxy tesne pred SetEvent).
@@ -2336,6 +2710,8 @@ static void TimingCollectAll() {
         if (g_fenceUsed[i]) {
             CollectTimestamps(i);
             CollectObjStats(i);
+            CollectLightStats(i);
+            CollectLight2Stats(i);
         }
     TimingFlush(true);
 }
@@ -4571,6 +4947,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         g_fenceUsed[s] = false;
         CollectTimestamps(s);
         CollectObjStats(s);
+        CollectLightStats(s);
+        CollectLight2Stats(s);
     }
     TimingFlush(false);
     const uint32_t EXT = VK_QUEUE_FAMILY_EXTERNAL;
@@ -4617,6 +4995,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             if (wantReact) EnsureReactImg();
         }
         if (g_vmPrevPending && dlaa && DrainGpu("obrazy mereni MV zbrane")) EnsureVmPrev();
+        if (g_lightPending && dlaa && !fsrOn && DrainGpu("obrazy LightHistoryFix")) EnsureLightImg();
+        if (g_light2Pending && dlaa && DrainGpu("obrazy LightHistoryFix (metoda 1)")) EnsureLight2Img();
+        if (g_demPending && dlaa && DrainGpu("obrazy LightDemod")) EnsureDemImg();
     }
     const bool depthSubOff = sub && depthReq != BMSD_DEPTH_RAW;
     const uint32_t depthMode = g_depthImgOk && !sub ? depthReq : BMSD_DEPTH_RAW;
@@ -4679,9 +5060,12 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     MvPush pc = {};
     const bool camOk = (dlaa || mvDebug) && g_sh->camValid && BuildReprojection(g_sh->cam, g_sh->prevCam, pc.rows);
     bool cut = false;
+    bool camMoved = true;  // LightHistoryFix: kamera se mezi snimky pohnula (jinak se jeho pruchody vynechaji)
     if (camOk && dlaa) {
         double dist = 0.0, angle = 0.0;
-        if (CameraMotion(g_sh->cam, g_sh->prevCam, &dist, &angle) &&
+        const bool motionOk = CameraMotion(g_sh->cam, g_sh->prevCam, &dist, &angle);
+        if (motionOk) camMoved = dist > 0.05 || angle > 0.005;
+        if (motionOk &&
             ((g_cfg.cutDistance > 0.0f && dist > g_cfg.cutDistance) || (g_cfg.cutAngle > 0.0f && angle > g_cfg.cutAngle))) {
             cut = true;
             if (++g_cuts <= 20 || g_cuts % 100 == 0)
@@ -4814,7 +5198,45 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         const bool fgCopiesMv = dlaa && g_fgPresenter && g_fgSnapWanted && g_fgSnapOk && g_mvCur == &g_mvImg;
         const bool waterMv = !fsrOn && g_cfg.waterDlss && dlaa && g_reactImgOk && g_sh->maskDraws > 0 &&
                              FullInput(BMSD_IMG_MASK_IN) && !fgCopiesMv;
-        const bool waterSplit = waterMv && g_mvCur != &g_mvImg;
+        // [dlaa] LightHistoryFix (light.comp): pixely se zmenou osvetleni dostanou v MV pro DLSS (g_mvImg) MV mimo obraz.
+        // Stejne jako u hladiny generator snimku znacku dostat nesmi: s vlastnim obrazem MV snapshotu se MV pocitaji
+        // dvakrat (waterSplit), se snapshotem, ktery si MV kopiruje z g_mvImg, volba v tom snimku nebezi.
+        // Kamera v klidu: bez pruchodu (zadna cena, zadna zmena). Stav zustava: patri k teze poloze kamery, dalsi snimek
+        // v pohybu ma MV prave k ni (snimky bez pohybu mysi mezi snimky s pohybem stav nenuluji). Az po 100 ms klidu
+        // se zahodi a pri dalsim pohybu se zalozi znovu.
+        // Cas posledniho pohybu kamery (spolecny pro obe metody; LightHistoryHoldMs).
+        const uint64_t l2Now = GetTickCount64();
+        if (camOk && camMoved) g_light2MoveMs = l2Now;
+        const bool lightInHold = g_light2MoveMs && l2Now - g_light2MoveMs <= (uint64_t)g_cfg.lightHoldMs;
+        const bool lightFixNow = LightFixActive();
+        if (dlaa && !fsrOn && g_cfg.lightFix && g_cfg.lightAuto && (int)lightFixNow != g_lightFixLogged) {
+            g_lightFixLogged = (int)lightFixNow;
+            Log("LightHistoryFix auto: preset %s - oprava %s", g_dlssPreset ? PresetName(g_dlssPreset).c_str() : "K (vychozi)",
+                lightFixNow ? "zapnuta" : "vypnuta (jen preset K)");
+        }
+        const bool lightAct = lightFixNow && g_lightOk && dlaa && !fsrOn && camOk && !fgCopiesMv;
+        // [dlaa] LightHistoryOldHold=1: stara metoda bezi i ve snimcich bez pohybu kamery do LightHistoryHoldMs po pohybu
+        // (mys s nizsi frekvenci nez FPS dava snimky bez pohybu i uprostred otaceni a stav by se po 100 ms zahodil)
+        const bool lightOn = lightAct && (camMoved || (g_cfg.lightOldHold && lightInHold));
+        if (lightAct && !lightOn) {
+            const uint64_t nowMs = GetTickCount64();
+            if (!g_lightStillMs) g_lightStillMs = nowMs;
+            else if (nowMs - g_lightStillMs >= 100) g_lightValid = false;
+        } else {
+            g_lightStillMs = 0;
+        }
+        if (g_lightOk && !lightAct) g_lightValid = false;  // stav minuleho snimku pak neplati
+        // [dlaa] LightHistoryMethod=1 (light2.comp): mereni po DLSS (vystup proti okoli vstupu) bezi pri pohybu kamery
+        // a jeste LightHistoryHoldMs po nem (svetlo svitilny se za kamerou zpozduje a stopa v historii dohasina i po
+        // zastaveni; mys s nizsi frekvenci nez FPS dava snimky bez pohybu i uprostred otaceni). Oznaceni (MV mimo obraz)
+        // pred DLSS podle mereni minuleho snimku - jen DLSS, ne pri resetu a ne kdyz si generator snimku MV kopiruje
+        // z g_mvImg. Bez pohybu a po LightHistoryHoldMs nic nebezi (zadna cena).
+        const bool light2Act = g_light2Ok && dlaa && camOk && !mvDebug && (!fsrOn || g_cfg.lightMeasure) && lightInHold &&
+                               (lightFixNow || g_cfg.lightMeasure);
+        const bool light2Mark = light2Act && lightFixNow && g_cfg.lightMethod != 0 && !fsrOn && !fgCopiesMv &&
+                                g_light2Valid && !reset;
+        if (!light2Act) g_light2Valid = false;
+        const bool waterSplit = (waterMv || lightOn || light2Mark) && g_mvCur != &g_mvImg;
         const OwnImg* mvUp = waterSplit ? &g_mvImg : g_mvCur;
         VkImageMemoryBarrier pre[12] = {
             IB(in.img, in.aspect, 0, VK_ACCESS_SHADER_READ_BIT, GEN, SRO),
@@ -4901,27 +5323,242 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         if (waterSplit) {
             // druhy vypocet pro DLSS: se znackou hladiny (bit 4), bez pocitadel, mereni zbrane a ladiciho obrazu (bit 5)
             auto pc2 = pc;
-            pc2.vmCheck = (pc.vmCheck & ~3u) | 16u | 32u;
+            pc2.vmCheck = (pc.vmCheck & ~3u) | (waterMv ? 16u : 0u) | 32u;
             pc2.debugScale = 0.0f;
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc2, &pc2);
             vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
         }
-        if (objOn) {
-            // Pocitadla (atomiky mv.comp) -> cteni na CPU po fence slotu: fence sama zapisy zarizeni pro hosta
+        if (lightOn) {
+            // LightHistoryFix: pruchod 1a (jas bloku), 1b (jas vyhlazeny po plose, stav, rozdil proti stinove historii)
+            // a pruchod pixelu (MV mimo obraz) nad obrazem MV pro DLSS (g_mvImg, set 1 = g_mvSet; bez generovani je to
+            // i g_mvCur). Novy stav (bez minuleho): po resetu historie DLSS, prvnim snimku nebo po klidu kamery - jen
+            // pruchody bloku.
+            const bool fresh = reset || !g_lightValid;
+            if (fresh) ++g_lightNew;
+            const uint32_t gw = (g_rW + 7) / 8, gh = (g_rH + 7) / 8;
+            VkImageMemoryBarrier lb[4] = {
+                IB(g_mvImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   GEN, GEN),
+                IB(g_lightImg[g_lightPar].img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   g_lightInit ? VK_IMAGE_LAYOUT_UNDEFINED : GEN, GEN),
+                IB(g_lightImg[g_lightPar ^ 1u].img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                   g_lightInit ? VK_IMAGE_LAYOUT_UNDEFINED : GEN, GEN),
+                IB(g_lightBlkImg.img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   g_lightInit ? VK_IMAGE_LAYOUT_UNDEFINED : GEN, GEN)};
+            PB(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 4, lb);
+            struct {
+                float rows[16];
+                float size[2], jitter[2], prevJitter[2];
+                float alpha, thresh, minMotion, vmDepth;
+                uint32_t flags, statBase;
+                float maxArea;
+            } lp = {};
+            static_assert(sizeof lp <= 116, "LightPush");
+            memcpy(lp.rows, pc.rows, sizeof lp.rows);
+            lp.size[0] = (float)g_rW;
+            lp.size[1] = (float)g_rH;
+            lp.jitter[0] = g_sh->jitterX;
+            lp.jitter[1] = g_sh->jitterY;
+            lp.prevJitter[0] = g_lightPrevJit[0];
+            lp.prevJitter[1] = g_lightPrevJit[1];
+            lp.alpha = g_cfg.lightAlpha;
+            lp.thresh = g_cfg.lightThresh;
+            lp.minMotion = g_cfg.lightMinMotion;
+            lp.vmDepth = g_cfg.viewmodelDepth;
+            lp.flags = (fresh ? 2u : 0u) | (g_lightPar ? 4u : 0u) | (g_scIn ? 8u : 0u) | 16u |
+                       (g_cfg.lightFix == 2 ? 32u : 0u);
+            lp.statBase = (uint32_t)s * kObjStatPerSlot;
+            lp.maxArea = g_cfg.lightMaxArea * 0.01f;
+            memset(g_objStatPtr + (size_t)s * kObjStatPerSlot + 11 * kObjStatBuckets, 0,
+                   3 * kObjStatBuckets * sizeof(uint32_t));
+            g_lightSlotUsed[s] = !fresh;
+            g_lightSlotPx[s] = g_rW * g_rH;
+            g_lightSlotBlk[s] = gw * gh;
+            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lightPipe);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
+            vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
+            vk.vkCmdDispatch(cmd, gw, gh, 1);  // 1a: pracovni skupina 8 x 8 = jeden blok
+            VkImageMemoryBarrier lb1 =
+                IB(g_lightBlkImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN);
+            PB(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &lb1);
+            lp.flags |= 64u;
+            vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
+            vk.vkCmdDispatch(cmd, (gw + 7) / 8, (gh + 7) / 8, 1);  // 1b: vlakno = blok
+            if (!fresh) {
+                // + pocitadla pruchodu 1b (pole 13) pro pruchod pixelu
+                const VkMemoryBarrier lmb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                                             VK_ACCESS_SHADER_READ_BIT};
+                VkImageMemoryBarrier lb2[2] = {
+                    IB(g_lightImg[g_lightPar].img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN),
+                    IB(g_mvImg.img, COLOR, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, GEN, GEN)};
+                vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                        &lmb, 0, nullptr, 2, lb2);
+                lp.flags = (lp.flags & ~64u) | 1u;
+                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
+                vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+            }
+            g_lightPar ^= 1u;
+            g_lightValid = true;
+            g_lightInit = false;
+            g_lightPrevJit[0] = g_sh->jitterX;
+            g_lightPrevJit[1] = g_sh->jitterY;
+            static int s_loggedLight = -1;
+            if (s_loggedLight != (int)waterSplit) {
+                s_loggedLight = (int)waterSplit;
+                Log("LightHistoryFix: bezi (%s)%s", g_cfg.lightFix == 2 ? "pokles i narust svetla" : "pokles svetla",
+                    waterSplit ? ", generator snimku MV kamery: MV se pocitaji dvakrat" : "");
+            }
+        }
+        Light2Push l2p = {};
+        if (light2Act) {
+            memcpy(l2p.rows, pc.rows, sizeof l2p.rows);
+            l2p.size[0] = (float)g_rW;
+            l2p.size[1] = (float)g_rH;
+            l2p.jitter[0] = g_sh->jitterX;
+            l2p.jitter[1] = g_sh->jitterY;
+            l2p.prevJitter[0] = g_light2PrevJit[0];
+            l2p.prevJitter[1] = g_light2PrevJit[1];
+            l2p.thresh = g_cfg.lightThresh;
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            const float dt = g_light2Qpc.QuadPart && g_light2Valid
+                                 ? (float)((q.QuadPart - g_light2Qpc.QuadPart) * 1000.0 / g_qpf.QuadPart)
+                                 : 0.0f;
+            g_light2Qpc = q;
+            l2p.latchStep = g_cfg.lightLatchMs > 0.0f && dt > 0.0f ? std::min(1.0f, dt / g_cfg.lightLatchMs) : 1.0f;
+            l2p.vmDepth = g_cfg.viewmodelDepth;
+            l2p.flags = (g_light2Par ? 8u : 0u) | 16u | (g_cfg.lightFix == 2 ? 32u : 0u) | (g_scIn ? 64u : 0u) |
+                        (g_light2Valid && !reset ? 128u : 0u) | (g_cfg.lightDilate ? 256u : 0u) | (g_cfg.lightNbr == 0 ? 512u : 0u);
+            l2p.statBase = (uint32_t)s * kObjStatPerSlot;
+            l2p.tailBase = kSlots * kObjStatPerSlot;
+            l2p.maxArea = g_cfg.lightMaxArea * 0.01f;
+            // statistika slotu (pole 13, [4] az [9]); pocitadla mezi snimky (tailBase) CPU nenuluje
+            memset(g_objStatPtr + (size_t)s * kObjStatPerSlot + 13 * kObjStatBuckets + 4, 0, 6 * sizeof(uint32_t));
+            g_light2SlotMark[s] = light2Mark;
+            g_light2SlotPx[s] = g_rW * g_rH;
+        }
+        if (light2Mark) {
+            // LightHistoryFix metoda 1, pruchod M: stav minuleho snimku (g_light2Img[par ^ 1]) reprojektovany podle MV,
+            // nad prahem MV mimo obraz v obrazu MV pro DLSS (g_mvImg, set 1 = g_mvSet)
+            const VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            VkImageMemoryBarrier mbi[2] = {
+                IB(g_mvImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   GEN, GEN),
+                IB(g_light2Img[g_light2Par ^ 1u].img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN,
+                   GEN)};
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                                    0, nullptr, 2, mbi);
+            Light2Push mp = l2p;
+            mp.flags |= 1u;
+            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scIn ? g_light2ScPipe : g_light2Pipe);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
+            vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof mp, &mp);
+            vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+            static int s_loggedL2 = -1;
+            if (s_loggedL2 != (int)waterSplit) {
+                s_loggedL2 = (int)waterSplit;
+                Log("LightHistoryFix (metoda 1): oznacuje (%s)%s",
+                    g_cfg.lightFix == 2 ? "vystup jasnejsi i tmavsi nez okoli vstupu" : "vystup jasnejsi nez okoli vstupu",
+                    waterSplit ? ", generator snimku MV kamery: MV se pocitaji dvakrat" : "");
+            }
+        }
+        if (objOn || lightOn) {
+            // Pocitadla (atomiky mv.comp a light.comp) -> cteni na CPU po fence slotu: fence sama zapisy zarizeni pro hosta
             // nezviditelni, je potreba bariera do HOST (pamet je HOST_COHERENT, vkInvalidate netreba)
             const VkMemoryBarrier hostRead = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                                               VK_ACCESS_HOST_READ_BIT};
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                                     &hostRead, 0, nullptr, 0, nullptr);
         }
+        // [dlaa] LightDemodMotionOnly=1: demodulace jen pri pohybu kamery a LightHistoryHoldMs po nem. Vaha (podil
+        // exponentu) roste za 150 ms a po skonceni drzeni klesa k 0 za 500 ms (DLSS si historii prevede plynule),
+        // pak demodulace nebezi - ve stoji zadna cena (svetlo svitilny se ve stoji v historii ustali i bez ni).
+        static float s_demW = 0.0f;
+        static LARGE_INTEGER s_demWQpc;
+        {
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            float dt = s_demWQpc.QuadPart ? (float)((q.QuadPart - s_demWQpc.QuadPart) * 1000.0 / g_qpf.QuadPart) : 0.0f;
+            s_demWQpc = q;
+            dt = std::min(dt, 100.0f);
+            if (g_cfg.dlssDtMs > 0.0f) dt = g_cfg.dlssDtMs;  // [debug] DlssFrameTimeMs (test se startmovie)
+            const bool want = !g_cfg.demodMotionOnly || lightInHold;
+            s_demW = want ? std::min(1.0f, s_demW + dt / 150.0f) : std::max(0.0f, s_demW - dt / 500.0f);
+        }
+        const float demPw = g_cfg.demodStrength * s_demW;
+        // [dlaa] LightDemod: jen vstup HDR (linearni, IsHDR), DLAA v casti A bez zmenseni a bez FSR
+        const bool demodOn = g_demOk && lightFixNow && demPw > 0.0f && hdr && !up && !sub && !fsrOn && !mvDebug &&
+                             (g_hdrMode == BMSD_INPUT_HDR || g_hdrMode == BMSD_INPUT_HDR_AUTO);
         if (hdr) {
+            const uint32_t dgw = (g_rW + 7) / 8, dgh = (g_rH + 7) / 8;
+            if (demodOn) {
+                // [dlaa] LightDemod: L = 2^rozmazani(log2 jasu bloku) aktualniho snimku z COLOR_IN (demod.comp pred
+                // linearize.comp), linearize.comp DEM pak vstup DLSS rovnou deli L^s a alpha.comp DEM vystup nasobi.
+                const VkImageLayout from = g_demInit ? VK_IMAGE_LAYOUT_UNDEFINED : GEN;
+                // vaha noveho prumeru sceny: 1 - exp(-dt / LightDemodGlobalMs); prvni snimek, mezera nad 0,5 s = 1
+                static LARGE_INTEGER s_demQpc;
+                LARGE_INTEGER demNow;
+                QueryPerformanceCounter(&demNow);
+                float demDt = s_demQpc.QuadPart ? (float)((demNow.QuadPart - s_demQpc.QuadPart) * 1000.0 / g_qpf.QuadPart)
+                                                : 1e9f;
+                s_demQpc = demNow;
+                if (g_cfg.dlssDtMs > 0.0f && demDt < 500.0f) demDt = g_cfg.dlssDtMs;
+                const float demGa = g_demInit || demDt >= 500.0f || g_cfg.demodGlobalMs <= 0.0f
+                                        ? 1.0f
+                                        : 1.0f - expf(-demDt / g_cfg.demodGlobalMs);
+                VkImageMemoryBarrier db0[2] = {
+                    IB(g_demImg[0].img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, from, GEN),
+                    IB(g_demImg[1].img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, from, GEN)};
+                PB(cmd, ALL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 2, db0);
+                g_demInit = false;
+                vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_demPipe);
+                DemPush dmp = {1u, (int32_t)dgw, (int32_t)dgh, g_cfg.demodRadius, (int32_t)g_rW, (int32_t)g_rH,
+                               (int32_t)g_outW, (int32_t)g_outH, demPw, g_cfg.demodWide, demGa,
+                               g_cfg.demodGlobal};
+                const VkMemoryBarrier dmb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                const uint32_t blk = 1u | 32u | (g_scIn ? 64u : 0u) | (g_cfg.demodLinMean ? 128u : 0u);
+                // bloky z COLOR_IN, 2x (vodorovne + svisle), prumer pres cely obraz (LightDemodGlobal)
+                const uint32_t seq[6] = {blk, 2u, 4u, 2u, 4u, 256u};
+                const uint32_t nSeq = g_cfg.demodGlobal > 0.0f ? 6u : 5u;
+                for (uint32_t i = 0; i < nSeq; ++i) {
+                    if (i) vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                                   0, 1, &dmb, 0, nullptr, 0, nullptr);
+                    dmp.flags = seq[i];
+                    vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dmp, &dmp);
+                    if (seq[i] == 256u) vk.vkCmdDispatch(cmd, 1, 1, 1);
+                    else vk.vkCmdDispatch(cmd, (dgw + 7) / 8, (dgh + 7) / 8, 1);
+                }
+                // mrizka -> linearize.comp DEM i alpha.comp DEM po DLSS (druhy rozsah bariery = vsechny dalsi prikazy)
+                vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                        &dmb, 0, nullptr, 0, nullptr);
+                static bool s_loggedDem = false;
+                if (!s_loggedDem) {
+                    s_loggedDem = true;
+                    Log("LightDemod: bezi (mrizka %ux%u, polomer %d px, sila %.2f, jas bloku %s)", dgw, dgh,
+                        g_cfg.demodRadius * 8, g_cfg.demodStrength, g_cfg.demodLinMean ? "log2 prumeru" : "prumer log2");
+                }
+            }
             // COLOR_IN (sRGB) -> linearni RGBA16F pro DLSS. Na MV nezavisi (jiny vystup), bariera mezi nimi neni
             // potreba; descriptor set zustava navazany (stejny layout). Push konstanta k (InputMode 3) prepise
             // zacatek MvPush az po dispatchi mv.comp, ten uz ma hodnoty zaznamenane.
-            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scIn ? g_linScPipe : g_linPipe);
+            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 demodOn ? (g_scIn ? g_linScDemPipe : g_linDemPipe) : g_scIn ? g_linScPipe : g_linPipe);
             // (v casti B jen skupiny pokryvajici sub-rect; DLSS cte jen sub-rect)
-            if (g_scIn) {  // linearize.comp SC_IN: k a kodovani vstupu upscaleru
+            if (demodOn) {  // linearize.comp DEM: k, kodovani (SC_IN) / vypln, mrizka a sila
+                const struct {
+                    float k;
+                    uint32_t enc;
+                    int32_t gw, gh;
+                    float pw;
+                } lp = {itmK, g_scIn ? scEnc : 0u, (int32_t)dgw, (int32_t)dgh, demPw};
+                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
+            } else if (g_scIn) {  // linearize.comp SC_IN: k a kodovani vstupu upscaleru
                 const struct {
                     float k;
                     uint32_t enc;
@@ -5003,6 +5640,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                                                            g_qpf.QuadPart)
                                                  : 0.0f;
             g_lastEvalTime = now;
+            if (g_cfg.dlssDtMs > 0.0f) dtMs = g_cfg.dlssDtMs;  // [debug] DlssFrameTimeMs (test se startmovie)
 
             NVSDK_NGX_VK_DLSS_Eval_Params ep = {};
             ep.Feature.pInColor = &rColor;
@@ -5220,8 +5858,23 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 if (hdr) {
                     // g_outImg je od bariery "pre" v GENERAL pro zapis, NGX na nej v HDR nesaha.
                     // Push konstanta k: inverze rozsireni z linearize.comp (InputMode 3), jinak 0.
-                    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scIn ? g_alphaHdrScPipe : g_alphaHdrPipe);
-                    if (g_scIn) {  // alpha.comp SC_OUT: na miste vyplne kodovani vystupu upscaleru
+                    // [dlaa] LightDemod: varianta DEM nasobi vystup DLSS L^s tehoz snimku (mrizka z pruchodu pred DLSS).
+                    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         demodOn ? (g_scIn ? g_alphaHdrScDemPipe : g_alphaHdrDemPipe)
+                                                 : g_scIn ? g_alphaHdrScPipe : g_alphaHdrPipe);
+                    if (demodOn) {  // alpha.comp DEM: k, kodovani (SC_OUT) / vypln, alphaScale, mrizka a sila
+                        uint32_t encBits = 0u;
+                        if (g_scIn) encBits = scEnc;
+                        const struct {
+                            float k;
+                            uint32_t enc;
+                            float scale[2];
+                            int32_t gw, gh;
+                            float pw;
+                        } hp = {itmK, encBits, {alphaSx, alphaSy}, (int32_t)((g_rW + 7) / 8), (int32_t)((g_rH + 7) / 8),
+                                demPw};
+                        vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof hp, &hp);
+                    } else if (g_scIn) {  // alpha.comp SC_OUT: na miste vyplne kodovani vystupu upscaleru
                         const struct {
                             float k;
                             uint32_t enc;
@@ -5266,6 +5919,59 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                             DepthName(depthMode));
                 }
             }
+        }
+
+        // LightHistoryFix metoda 1, pruchody A a B: vystup DLSS pred RCAS (g_outImg W x H; u S > 1 po zmenseni, v HDR po
+        // prevodu do sRGB) proti vstupu po blocich 8 x 8 px -> stav pro oznaceni v dalsim snimku. Vstupy (barva, hloubka)
+        // jsou jeste v SHADER_READ_ONLY. NGX meni stav cmd bufferu: pipeline a sety znovu.
+        if (light2Act && outReady && !mvDebug) {
+            const uint32_t gw = (g_rW + 7) / 8, gh = (g_rH + 7) / 8;
+            const VkImageLayout from = g_light2Init ? VK_IMAGE_LAYOUT_UNDEFINED : GEN;
+            const VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            VkImageMemoryBarrier ab2[4] = {
+                IB(g_outImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                   GEN, GEN),
+                IB(g_light2BlkImg.img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, from, GEN),
+                IB(g_light2Img[g_light2Par].img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, from, GEN),
+                IB(g_light2Img[g_light2Par ^ 1u].img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, from,
+                   GEN)};
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                                    0, nullptr, 4, ab2);
+            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scIn ? g_light2ScPipe : g_light2Pipe);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
+            Light2Push ap = l2p;
+            ap.flags |= 2u;
+            vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ap, &ap);
+            vk.vkCmdDispatch(cmd, gw, gh, 1);  // A: pracovni skupina = blok
+            VkImageMemoryBarrier bb =
+                IB(g_light2BlkImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN);
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                                    0, nullptr, 1, &bb);
+            ap.flags = (ap.flags & ~2u) | 4u;
+            vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ap, &ap);
+            vk.vkCmdDispatch(cmd, (gw + 7) / 8, (gh + 7) / 8, 1);  // B: vlakno = blok
+            // pocitadla -> cteni na CPU po fence slotu
+            const VkMemoryBarrier hostRead = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                                              VK_ACCESS_HOST_READ_BIT};
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hostRead,
+                                    0, nullptr, 0, nullptr);
+            g_light2SlotUsed[s] = true;
+            g_light2Par ^= 1u;
+            g_light2Valid = true;
+            g_light2Init = false;
+            g_light2PrevJit[0] = g_sh->jitterX;
+            g_light2PrevJit[1] = g_sh->jitterY;
+            static bool s_loggedMeas;
+            if (!s_loggedMeas) {
+                s_loggedMeas = true;
+                Log("LightHistoryFix (metoda 1): mereni vystupu proti vstupu bezi (%s)",
+                    g_cfg.lightFix && g_cfg.lightMethod != 0 ? "s oznacovanim" : "jen mereni, LightHistoryMeasure");
+            }
+        } else if (light2Act) {
+            g_light2Valid = false;
         }
 
         // Vstupy zpet do GENERAL (pro predani DXVK), vystup (DLSS + alfa) ke kopirovani.

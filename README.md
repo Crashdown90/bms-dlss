@@ -1,4 +1,4 @@
-# bms-dlss 1.2.7 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.2.8 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -92,6 +92,13 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - **The menu says DLSS / FSR is not running:** turn off MSAA in the game options. Details are in the logs.
 - **Frame generation turned itself off:** the menu (Status line) and the log show the reason. If it only did not start
   in time (slow first start), turn it off and on again in the menu.
+- **Game image, menus and mouse in the top-left part of the screen at a resolution above the desktop** (DLDSR / DSR
+  chosen in the game video options): fixed since 1.2.8 by the menu item Advanced → Image → "Correct scaling with
+  DLDSR" (`[present] DpiAware=1`, on by default). If the image or menus look wrong with it, turn it off and restart
+  the game.
+- **Bright trail behind the flashlight cone when turning** (DLSS preset K): fixed since 1.2.8, on automatically with
+  preset K (`[dlaa] LightHistoryFix=-1`). It costs some FPS while moving; `LightHistoryFix=0` turns it off. See
+  `bms_dlss.ini`.
 - **Logs:** `bms_dlss.log` (game side) and `bms_dlss_helper.log` (DLSS / FSR / frame generation) in
   `bin\thirdparty\dxvk-windows-x86`, previous run as `.prev`. The menu item "Save a bug report" (Performance section)
   collects them into one folder.
@@ -186,7 +193,16 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Animated water surfaces are much less smeared since 1.2.6, but with FSR still a little softer than without the mod
   (the water animation has no motion vectors). Things seen through the water surface (the bottom, submerged parts of
   plants) are not anti-aliased and can look pixelated, because the surface is drawn without the upscaler's history.
-  Checked on a few places only; other kinds of water (Xen, Blue Shift) were not checked.
+  Checked on a few places only; other kinds of water (Xen, Blue Shift) were not checked. Seen from under water,
+  `[upscale] WaterDlss=2` (since 1.2.8) keeps the surface from looking grainy.
+- Flashlight with DLSS preset K: the fix from 1.2.8 (`[dlaa] LightHistoryFix`, automatic with K) makes the trail
+  behind the cone much weaker, but not always completely gone (at 3413×1920 about as faint as with preset L, at
+  2560×1440 somewhat stronger). It costs about 6–14 % FPS while moving at 2560×1440 and 14–20 % at 3413×1920 (about
+  1–2.5 % standing still), and fences can shimmer a few percent more while turning. With `OutputScale` above 1 only
+  part of the fix runs. Measured on one PC only; `LightHistoryFix=0` turns it off.
+- Correct scaling with DLDSR (`[present] DpiAware=1`, default since 1.2.8) was tested with 3840×2160 and 3413×1920
+  (DLDSR) on a 2560×1440 monitor with Windows display scaling at 100 %; other display scaling settings were not
+  tested. If the image or menus look wrong, turn it off in the menu (Advanced → Image) and restart the game.
 - With ReShade for Direct3D 9 and FSR frame generation, some effects (e.g. Daltonize, DisplayDepth with blending,
   depth of field) can leave a faint coloured fringe next to the crosshair, and UIMask a faint halo around the HUD (see
   "ReShade").
@@ -201,6 +217,18 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.2.8**
+- Fixed: bright, blotchy trail behind the flashlight cone with DLSS preset K when turning or moving (GitHub #5). Where
+  the lighting slides over a surface, DLSS drops its old history there, and with DLAA the large-scale lighting is also
+  divided out before DLSS. On automatically with preset K (`[dlaa] LightHistoryFix=-1`, default; `0` = off as in
+  1.2.7, `1` = every preset). Costs about 6–14 % FPS while moving at 2560×1440, 14–20 % at 3413×1920 (DLDSR), about
+  1–2.5 % standing still.
+- Correct scaling with DLDSR / DSR, on by default: at a game resolution above the desktop Windows scales the game to
+  150 %, so the game image, menus and mouse ended up in the top-left part of the screen. The game now uses the real
+  pixels. Menu item Advanced → Image → "Correct scaling with DLDSR" (after a game restart), `[present] DpiAware`
+  (`0` = as in 1.2.7).
+- `[upscale] WaterDlss=2`: the water surface is handled only from above; seen from under water it no longer looks
+  grainy and pixelated with DLSS. The default stays `1`.
 **1.2.7**
 - Grass and other thin things standing in water no longer shake with DLSS / FSR. The water mask from 1.2.6 now keeps a
   few pixels away from them (`[upscale] WaterEdge=3`, default; `0` = as in 1.2.6).
@@ -315,7 +343,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.2.7 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.2.8 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -407,6 +435,12 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - **Menu hlásí, že DLSS / FSR neběží:** vypni v nastavení hry MSAA. Podrobnosti jsou v lozích.
 - **Frame Generation se sama vypnula:** důvod ukazuje menu (řádek Stav) a log. Když se jen nestihla spustit (pomalý
   první start), vypni a zapni ji v menu znovu.
+- **Obraz hry, menu a myš v levé horní části obrazovky při rozlišení vyšším než plocha** (DLDSR / DSR vybrané
+  v nastavení videa hry): od 1.2.8 to opravuje položka menu Pokročilé → Obraz → „Správné měřítko při DLDSR“
+  (`[present] DpiAware=1`, výchozí zapnuto). Kdyby se s ní obraz nebo menu zobrazovaly špatně, vypni ji a restartuj
+  hru.
+- **Světlá stopa za kuželem svítilny při otáčení** (DLSS preset K): od 1.2.8 opraveno, s presetem K automaticky
+  (`[dlaa] LightHistoryFix=-1`). V pohybu to stojí část FPS; `LightHistoryFix=0` opravu vypne. Viz `bms_dlss.ini`.
 - **Logy:** `bms_dlss.log` (strana hry) a `bms_dlss_helper.log` (DLSS / FSR / Frame Generation)
   v `bin\thirdparty\dxvk-windows-x86`, minulé spuštění jako `.prev`. Položka menu „Uložit hlášení chyby“ (oddíl
   Výkon) je sebere do jedné složky.
@@ -496,7 +530,16 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Animovaná vodní hladina je od 1.2.6 výrazně méně rozmazaná, s FSR ale pořád o něco měkčí než bez modu (animace vody
   nemá pohybové vektory). Co je vidět skrz hladinu (dno, ponořené části rostlin), je bez vyhlazení a může vypadat
   rozpixelovaně, protože hladina se kreslí bez historie upscaleru. Ověřeno jen na několika místech; jiné druhy vody
-  (Xen, Blue Shift) ověřené nejsou.
+  (Xen, Blue Shift) ověřené nejsou. Při pohledu zpod vody pomůže `[upscale] WaterDlss=2` (od 1.2.8), hladina pak
+  není zrnitá.
+- Svítilna s DLSS presetem K: oprava z 1.2.8 (`[dlaa] LightHistoryFix`, s K automaticky) stopu za kuželem výrazně
+  zeslabí, ale ne vždy úplně odstraní (ve 3413×1920 asi jako preset L, ve 2560×1440 o něco výraznější). V pohybu
+  stojí asi 6–14 % FPS ve 2560×1440 a 14–20 % ve 3413×1920 (ve stoji asi 1–2,5 %) a ploty se při otáčení mohou
+  mihotat o pár procent víc. S `OutputScale` nad 1 běží jen část opravy. Měřeno jen na jednom PC;
+  `LightHistoryFix=0` opravu vypne.
+- Správné měřítko při DLDSR (`[present] DpiAware=1`, od 1.2.8 výchozí) je ověřené s 3840×2160 a 3413×1920 (DLDSR)
+  na monitoru 2560×1440 se škálováním zobrazení ve Windows 100 %; jiné škálování testované není. Kdyby se obraz
+  nebo menu zobrazovaly špatně, vypni ho v menu (Pokročilé → Obraz) a restartuj hru.
 - S ReShade pro Direct3D 9 a FSR Frame Generation mohou některé efekty (např. Daltonize, DisplayDepth s prolnutím,
   hloubka ostrosti) nechat vedle zaměřovače slabý barevný lem a UIMask slabou svatozář kolem HUD (viz „ReShade“).
 - **Steam overlay s Frame Generation** (Shift+Tab, od 1.2.6): dokud je overlay otevřený, hra se zobrazuje bez Frame
@@ -510,6 +553,17 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.2.8**
+- Opraveno: světlá skvrnitá stopa za kuželem svítilny s DLSS presetem K při otáčení a pohybu (GitHub #5). Kde se
+  osvětlení posouvá po povrchu, DLSS tam zahodí starou historii a s DLAA se navíc před DLSS odečte osvětlení velkého
+  měřítka. S presetem K automaticky (`[dlaa] LightHistoryFix=-1`, výchozí; `0` = vypnuto jako v 1.2.7, `1` = se všemi
+  presety). V pohybu stojí asi 6–14 % FPS ve 2560×1440, 14–20 % ve 3413×1920 (DLDSR), ve stoji asi 1–2,5 %.
+- Správné měřítko při DLDSR / DSR, výchozí zapnuto: při rozlišení hry vyšším než plocha Windows hru škáluje na
+  150 %, takže obraz hry, menu a myš skončily v levé horní části obrazovky. Hra teď používá skutečné pixely. Položka
+  menu Pokročilé → Obraz → „Správné měřítko při DLDSR“ (platí po restartu hry), `[present] DpiAware` (`0` = jako
+  v 1.2.7).
+- `[upscale] WaterDlss=2`: vodní hladina se upravuje jen shora; při pohledu zpod vody už s DLSS nevypadá zrnitě
+  a rozpixelovaně. Výchozí zůstává `1`.
 **1.2.7**
 - Tráva a jiné tenké věci stojící ve vodě se už s DLSS / FSR netřesou. Maska vody z 1.2.6 od nich teď drží odstup
   několika pixelů (`[upscale] WaterEdge=3`, výchozí; `0` = jako v 1.2.6).

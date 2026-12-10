@@ -133,10 +133,12 @@ static inline void ScrSetPs(IDirect3DDevice9* d, IDirect3DPixelShader9* ps) {
 // Kresli se jen pro upscaler, ktery hladinu pouzije (g_wtrFrame).
 // Aktualni PS hry se sleduje v H_SetPS (g_wtrBound); tabulka shaderu vody se cte bez zamku.
 static std::atomic<void*> g_wtrPs[64];
+static std::atomic<bool> g_wtrPsTop[64];  // shader horni strany hladiny (ma sampler odrazu ReflectSampler)
 static std::atomic<int> g_wtrHi;  // pocet pouzitych mist tabulky (horni mez)
 static std::mutex g_wtrMx;        // zapis do tabulky + mnozina vypsanych shaderu
 static std::unordered_set<std::string> g_wtrLoggedTxt;
 static bool g_wtrBound;           // hra ma nastaveny PS vody
+static bool g_wtrBoundTop;        // ... a je to horni strana hladiny (pohled shora, s odrazem)
 static IDirect3DPixelShader9* g_wtrConstPs;
 static bool g_wtrLogged;
 // Zakryti hladiny: draw vody jde v poradi hry pred modely a predmety, ktere ji pak zakryji (hloubka sceny v te chvili
@@ -164,6 +166,7 @@ static bool g_wtrEdgeBroken;             // do Resetu bez zuzeni (chyba vytvoren
 static bool g_wtrEdgeLogged;
 
 static bool g_wtrFrame;           // tento snimek se hladina do masky kresli (podle beziciho upscaleru, RmOnZClear)
+static bool g_wtrTopOnly;         // tento snimek jen horni strana hladiny (DLSS s WaterDlss=2)
 
 static inline bool WtrOn() { return g_cfg.waterReactive > 0.0f || g_cfg.waterDlss; }
 // Hodnota hladiny v masce: sila pro FSR; s vypnutym WaterReactive (jen DLSS) pevna znacka
@@ -174,8 +177,8 @@ static void WtrNotePs(void* ps, const DWORD* code) {
     const std::string t = ParseShader(code).text + " ";
     // Voda Source / Black Mesa: sampler odrazu, nebo konstanty vodni mlhy / meritka odrazu a lomu. Obecny lom (sklo,
     // horky vzduch) ma jen RefractSampler + g_RefractTint a vodou neni.
-    const bool hit = t.find(" ReflectSampler=") != std::string::npos || t.find(" g_WaterFogColor=") != std::string::npos ||
-                     t.find(" g_ReflectRefractScale=") != std::string::npos;
+    const bool top = t.find(" ReflectSampler=") != std::string::npos;
+    const bool hit = top || t.find(" g_WaterFogColor=") != std::string::npos || t.find(" g_ReflectRefractScale=") != std::string::npos;
     std::lock_guard<std::mutex> lk(g_wtrMx);
     int freeSlot = -1, at = -1;
     const int hi = g_wtrHi.load(std::memory_order_relaxed);
@@ -193,20 +196,31 @@ static void WtrNotePs(void* ps, const DWORD* code) {
             freeSlot = hi;
             g_wtrHi.store(hi + 1, std::memory_order_release);
         }
-        if (freeSlot >= 0) g_wtrPs[freeSlot].store(ps, std::memory_order_release);
+        if (freeSlot >= 0) {
+            g_wtrPsTop[freeSlot].store(top, std::memory_order_relaxed);
+            g_wtrPs[freeSlot].store(ps, std::memory_order_release);
+        }
+    } else {
+        g_wtrPsTop[at].store(top, std::memory_order_relaxed);
     }
     if (g_wtrLoggedTxt.size() < 24 && g_wtrLoggedTxt.insert(t).second)
-        Log("vodni hladina: pixel shader vody %s%s", t.c_str(), at < 0 && freeSlot < 0 ? " (tabulka plna)" : "");
+        Log("vodni hladina: pixel shader vody (%s) %s%s", top ? "horni strana" : "zespodu", t.c_str(),
+            at < 0 && freeSlot < 0 ? " (tabulka plna)" : "");
 }
 
 // H_SetPS (hlavni zarizeni): je nastaveny PS shader vody?
 static inline void WtrOnSetPs(void* ps) {
-    bool b = false;
+    bool b = false, top = false;
     if (ps) {
         const int hi = g_wtrHi.load(std::memory_order_acquire);
-        for (int i = 0; i < hi && !b; ++i) b = g_wtrPs[i].load(std::memory_order_relaxed) == ps;
+        for (int i = 0; i < hi && !b; ++i)
+            if (g_wtrPs[i].load(std::memory_order_relaxed) == ps) {
+                b = true;
+                top = g_wtrPsTop[i].load(std::memory_order_relaxed);
+            }
     }
     g_wtrBound = b;
+    g_wtrBoundTop = top;
 }
 
 // ps_2_0: def c0, w, w, w, w; mov oC0, c0 (w = WaterReactive)
@@ -306,6 +320,7 @@ static inline void RmOnZClear(IDirect3DDevice9* d) {
     {
         const int up = Interop_ActiveUpscaler(nullptr);
         g_wtrFrame = up == BMSD_UPSCALER_FSR ? g_cfg.waterReactive > 0.0f : up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss;
+        g_wtrTopOnly = up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss == 2;
     }
     if (!g_rmLoggedArm) {
         g_rmLoggedArm = true;
@@ -328,7 +343,8 @@ static inline int RmClassify(IDirect3DDevice9* d) {
         return RM_NONE;
     // Otevreny okluzni dotaz hry: replay do masky by mu pricetl vzorky podruhe
     if (g_nOcclOpen > 0) return RM_NONE;
-    if (g_wtrBound && g_wtrFrame) return RM_WATER;  // vodni hladina (nepruhledna i michana)
+    // vodni hladina (nepruhledna i michana); s DLSS a WaterDlss=2 jen horni strana, zespodu jako bez masky (historie)
+    if (g_wtrBound && g_wtrFrame && (g_wtrBoundTop || !g_wtrTopOnly)) return RM_WATER;
     if (!g_rsAlphaBlend) {
         if (g_cfg.liveScreens && ScrIsLiveDraw(d)) return RM_SCREEN;
         // Jen zive obrazovky (bez masky reaktivity): nulovat jen zbrani v ruce (viewport Z 0..0.1). Nulovani kazdym

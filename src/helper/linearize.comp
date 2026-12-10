@@ -14,17 +14,29 @@
 // hodnotami (barva sceny povysena DXVK s upgradem formatu). Vystup podle pc.enc: 0 = linearni (zaporne a NaN -> 0,
 // hodnoty nad 1.0 zustavaji; s k > 0 orez na 1.0 a rozsireni jako vyse), 1 = hodnoty sRGB 0..1 (vstup LDR pro DLSS,
 // stejne hodnoty jako s COLOR_IN v B8G8R8A8, jen bez zaokrouhleni na 8 bitu), 2 = krivka sRGB bez orezu nad 1.0 (FSR).
+//
+// Varianta DEM (linearize_dem / linearize_sc_dem, [dlaa] LightDemod): vystup se rovnou vydeli L^s z mrizky bloku
+// demod.comp (vazba 21, spocitana pred timto pruchodem z COLOR_IN) - bez samostatneho pruchodu pres cely obraz.
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 1) uniform sampler2D uColor;                 // COLOR_IN (hodnoty v sRGB)
 layout(binding = 5, rgba16f) uniform writeonly image2D uLin;  // vstup DLSS (linearni)
+#ifdef DEM
+layout(binding = 21, rgba16f) uniform readonly image2D uA;    // mrizka bloku demod.comp (R = log2 L)
+#endif
 
 layout(push_constant) uniform Push {
     float k;  // sila inverzniho tone mappingu 0..0.99, 0 = vypnuto
 #ifdef SC_IN
     uint enc;  // 0 = linearni vystup, 1 = hodnoty sRGB 0..1, 2 = krivka sRGB i nad 1.0
+#elif defined(DEM)
+    uint pad0;
+#endif
+#ifdef DEM
+    int gw, gh;  // mrizka bloku (offset 8)
+    float pw;    // sila s (exponent L)
 #endif
 } pc;
 
@@ -33,6 +45,23 @@ const vec3 kLumW = vec3(0.2126, 0.7152, 0.0722);  // Rec. 709
 vec3 SrgbToLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
 }
+
+#ifdef DEM
+float GridL(vec2 g) {  // L^s bilinearne z mrizky (stredy bloku na (i + 0.5) * 8 px), jako demod.comp
+    vec2 f = g - 0.5;
+    ivec2 i0 = ivec2(floor(f));
+    vec2 t = f - vec2(i0);
+    ivec2 mx = ivec2(pc.gw - 1, pc.gh - 1);
+    // R = log2 L, G = log2 L sirokeho okoli (LightDemodWide; bez nej G = 0): L / L_siroke drzi uroven jasu sceny
+    vec2 a = imageLoad(uA, clamp(i0, ivec2(0), mx)).rg;
+    vec2 b = imageLoad(uA, clamp(i0 + ivec2(1, 0), ivec2(0), mx)).rg;
+    vec2 c = imageLoad(uA, clamp(i0 + ivec2(0, 1), ivec2(0), mx)).rg;
+    vec2 d = imageLoad(uA, clamp(i0 + ivec2(1, 1), ivec2(0), mx)).rg;
+    const vec2 v = mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+    // B bloku (0, 0) = prumer log2 L pres cely obraz (LightDemodGlobal, pruchod 256; jinak 0): X = I * Lsceny / L
+    return exp2(pc.pw * (v.x - v.y - imageLoad(uA, ivec2(0)).b));
+}
+#endif
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -51,6 +80,9 @@ void main() {
 #else
     vec3 l = SrgbToLinear(c.rgb);
     l *= 1.0 / max(1.0 - dot(l, kLumW) * pc.k, 1e-3);  // k <= 0.99 a lum <= 1 -> jmenovatel >= 0.01
+#endif
+#ifdef DEM
+    l /= GridL((vec2(p) + 0.5) / 8.0);
 #endif
     imageStore(uLin, p, vec4(l, c.a));
 }

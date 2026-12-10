@@ -63,6 +63,8 @@ static struct MenuCfg {
     // [latency] SampleSync (v103k44m2): present.cpp ho cte jen pri startu (g_ssOn / g_ssReg), menu jen meni hodnotu v ini.
     // sampleSyncStart = hodnota pri startu (proti ni poznamka "plati po restartu"), sampleSync = volba z menu.
     int sampleSync = 0, sampleSyncStart = 0;
+    // [present] DpiAware (1.2.8): proxy.cpp ho cte jen pri startu procesu (DpiAwareEarly), menu jen meni hodnotu v ini.
+    int dpiAware = 1, dpiAwareStart = 1;
     int testOpenSec = 0;      // [menu] TestOpenSec: tolik sekund po prvnim Present otevrit menu bez klaves
     bool testShot = false;    // [menu] TestShot: po otevreni ulozit backbuffer do bms_dlss_menu_shot_N.bmp
     std::wstring testKeys;    // [menu] TestKeys: up,down,left,right,enter,esc,tab,del,menu,shot,w<ms>
@@ -154,6 +156,7 @@ static void MenuLoadConfig() {
     c.overlayVersions = wcstol(IniStr(L"menu", L"OverlayVersions", L"0").c_str(), nullptr, 0) != 0;
     c.diag = wcstol(IniStr(L"menu", L"DiagOverlay", L"0").c_str(), nullptr, 0) != 0;
     c.sampleSync = c.sampleSyncStart = (int)wcstol(IniStr(L"latency", L"SampleSync", L"0").c_str(), nullptr, 0);
+    c.dpiAware = c.dpiAwareStart = wcstol(IniStr(L"present", L"DpiAware", L"1").c_str(), nullptr, 0) != 0 ? 1 : 0;
     g_keyBeep = wcstol(IniStr(L"menu", L"Beep", L"1").c_str(), nullptr, 0) != 0;
     c.testOpenSec = std::max(0, (int)wcstol(IniStr(L"menu", L"TestOpenSec", L"0").c_str(), nullptr, 0));
     c.testShot = wcstol(IniStr(L"menu", L"TestShot", L"0").c_str(), nullptr, 0) != 0;
@@ -1772,6 +1775,13 @@ static void SetSampleSync(int id, Src src) {
 static StrId SampleSyncNote() {
     return g_menuCfg.sampleSync != g_menuCfg.sampleSyncStart ? S_NOTE_RESTART_ANY : S_NONE;
 }
+// [present] DpiAware: 1 = per-monitor DPI (vychozi), 0 = jak hra. Plati po restartu hry (nastavuje se pri startu procesu).
+static void SetDpiAware(int id, Src src) {
+    g_menuCfg.dpiAware = id != 0 ? 1 : 0;
+    Log("menu: spravne meritko pri DLDSR ([present] DpiAware) %d%s - plati po restartu hry (pri startu %d)",
+        g_menuCfg.dpiAware, SrcTag(src), g_menuCfg.dpiAwareStart);
+}
+static StrId DpiAwareNote() { return g_menuCfg.dpiAware != g_menuCfg.dpiAwareStart ? S_NOTE_RESTART_ANY : S_NONE; }
 
 // --- Pokrocile: DLSS
 static int ChInput(Choice* o, int max) {
@@ -1879,6 +1889,8 @@ static const MenuItem kItemsImageAdv[] = {
         .Ini("dlaa", "MipBias", "-0.5").Def(50).Vis([]() { return !g_pathB; }).Key("Alt+Del").Osd(OSD_MIPBIAS),
     MI(IK_TOGGLE, S_IT_OBJMV, S_HELP_OBJMV, GetObjMv, SetObjMv)
         .Ini("mv", "ObjectMV", "1").Def(1).Key("Alt+Backspace").Osd(OSD_OBJMV),
+    MI(IK_TOGGLE, S_IT_DPIAWARE, S_HELP_DPIAWARE, []() { return g_menuCfg.dpiAware; }, SetDpiAware)
+        .Ini("present", "DpiAware", "1").Def(1).Note(DpiAwareNote),
 };
 // Pokrocile -> Usporny rezim (cast B, F4)
 static const MenuItem kItemsEco[] = {
