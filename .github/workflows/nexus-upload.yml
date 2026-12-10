@@ -109,9 +109,12 @@ jobs:
           UPID=$(jq -r '.data.id' resp.json)
           URL=$(jq -r '.data.presigned_url' resp.json)
           echo "upload $UPID"
-          # 2. data
+          jq -c '.data | del(.presigned_url)' resp.json
+          # 2. data (content-type is part of the signature: use the one from the response, else application/zip)
+          CTYPE=$(jq -r '.data.content_type // .data.contentType // .data.headers["Content-Type"] // .data.headers["content-type"] // "application/zip"' resp.json)
+          echo "content-type: $CTYPE"
           MD5B64=$(openssl dgst -md5 -binary "dl/$ZIP" | base64)
-          code=$(curl -sS -o put.txt -w '%{http_code}' -X PUT -T "dl/$ZIP" \
+          code=$(curl -sS -o put.txt -w '%{http_code}' -X PUT -T "dl/$ZIP" -H "Content-Type: $CTYPE" \
             -H "Content-Disposition: attachment; filename=\"$ZIP\"" -H "Content-MD5: $MD5B64" "$URL")
           echo "PUT data -> HTTP $code"
           case "$code" in 2*) ;; *) head -c 1500 put.txt; echo; exit 1;; esac
