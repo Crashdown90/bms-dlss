@@ -30,7 +30,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 if (-not $BuildDir) { $BuildDir = Join-Path $root 'build' }
 if (-not $OutDir) { $OutDir = Join-Path $root 'dist' }
-if (-not $Readme) { $Readme = Join-Path $root 'README.md' }
+# Vychozi README balicku je text pro hrace; README.md v koreni projektu je vyvojovy (v 1.2.8 se omylem zabalil on).
+if (-not $Readme) { $Readme = Join-Path $PSScriptRoot 'README-release.md' }
 $script:warnings = 0
 function Warn([string]$m) { if ($Release) { throw "CHYBA (-Release): $m" } ; Write-Host "VAROVANI: $m"; $script:warnings++ }
 
@@ -43,6 +44,9 @@ if (-not $Version) {
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') { throw "Neplatna verze '$Version'." }
 Write-Host "bms-dlss $Version, rozlozeni $Layout"
+# Prvni radek README musi byt nadpis s cislem teto verze (pojistka proti zabaleni jineho nebo stareho README)
+$readmeHead = [string](Get-Content -LiteralPath $Readme -Encoding UTF8 -TotalCount 1)
+if ($readmeHead -notmatch ('^#\s+bms-dlss\s+' + [regex]::Escape($Version) + '(\s|$)')) { Warn "README ($Readme) nezacina nadpisem '# bms-dlss $Version': '$readmeHead'" }
 
 # ---- vstupy ----
 $bins = @('d3d9.dll', 'bms_dlss_helper.exe', 'nvngx_dlss.dll', 'nvngx_dlssg.dll',
@@ -167,6 +171,21 @@ try {
         $_ -match '(?i)\.user-|\.pre-|\.default\.'
     }
     if ($bad) { throw "Zakazane soubory v balicku: $($bad -join ', ')" }
+
+    # ---- presny seznam souboru balicku kit: v zipu smi byt jen soubory modu, nic navic a nic nesmi chybet
+    #      (novy soubor v balicku = vedome ho pridat i sem) ----
+    if ($Layout -eq 'kit') {
+        $expected = @(
+            'bms_dlss.ini', 'bms_dlss_upscale.cfg', 'bms-dlss-setup.ps1', 'install.bat', 'install.ps1', 'INSTALL.txt',
+            'LICENSE', 'README.md', 'reshade.ps1', 'THIRD_PARTY_NOTICES.md', 'uninstall.bat', 'uninstall.ps1',
+            'build/amd_fidelityfx_framegeneration_vk.dll', 'build/amd_fidelityfx_loader_vk.dll',
+            'build/amd_fidelityfx_upscaler_vk.dll', 'build/bms_dlss_helper.exe', 'build/d3d9.dll',
+            'build/nvngx_dlss.dll', 'build/nvngx_dlssg.dll', 'build/vcrt/msvcp140.dll',
+            'build/vcrt/vcruntime140.dll', 'build/vcrt/vcruntime140_1.dll') | ForEach-Object { "bms-dlss/$_" }
+        $diff = @(Compare-Object $expected @($files))
+        if ($diff) { throw "Obsah balicku nesedi se seznamem: $(($diff | ForEach-Object { "$($_.InputObject) $($_.SideIndicator)" }) -join ', ')" }
+        Write-Host "Obsah balicku: $($files.Count) souboru presne podle seznamu."
+    }
 
     # ---- kontrola textu pred vydanim (texty + nase binarky; DLL NVIDIA/AMD se nekontroluji). Volitelny lokalni
     #      seznam (tools\release\local\, neni v repozitari): kazdy radek = regularni vyraz, "?" na zacatku = jen

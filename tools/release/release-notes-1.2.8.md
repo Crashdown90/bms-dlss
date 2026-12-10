@@ -52,6 +52,9 @@ kept. The flashlight fix and the correct scaling with DLDSR also work with an ol
 keys use the defaults); new options are only described in the `bms_dlss.ini` inside the zip. Files are not code-signed,
 checksums are in `SHA256SUMS.txt`. Do not use the mod in multiplayer.
 
-SHA256 of `bms-dlss-1.2.8.zip`: `214012b5b6270adf905d32b9c7e67b2e03d7e888750a12fcb2750d8864cf28a9`
+SHA256 of `bms-dlss-1.2.8.zip`: `4a9319574eb74a6369a169097f3cc584b4f1a0ea17a8da7e97b737858d688031`
+
+The zip was replaced on 2026-12-10: the first upload contained a wrong `README.md`. Only `README.md` and
+`SHA256SUMS.txt` changed, the mod files are the same - no need to reinstall.
 
 VirusTotal: PENDING
