@@ -110,8 +110,8 @@ jobs:
           URL=$(jq -r '.data.presigned_url' resp.json)
           echo "upload $UPID"
           jq -c '.data | del(.presigned_url)' resp.json
-          # 2. data (content-type is part of the signature: use the one from the response, else application/zip)
-          CTYPE=$(jq -r '.data.content_type // .data.contentType // .data.headers["Content-Type"] // .data.headers["content-type"] // "application/zip"' resp.json)
+          # 2. data (content-type is part of the signature: use the one from the response, else application/octet-stream)
+          CTYPE=$(jq -r '.data.content_type // .data.contentType // .data.headers["Content-Type"] // .data.headers["content-type"] // "application/octet-stream"' resp.json)
           echo "content-type: $CTYPE"
           MD5B64=$(openssl dgst -md5 -binary "dl/$ZIP" | base64)
           code=$(curl -sS -o put.txt -w '%{http_code}' -X PUT -T "dl/$ZIP" -H "Content-Type: $CTYPE" \
