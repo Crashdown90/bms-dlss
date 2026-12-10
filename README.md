@@ -200,9 +200,8 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   2560×1440 somewhat stronger). It costs about 6–14 % FPS while moving at 2560×1440 and 14–20 % at 3413×1920 (about
   1–2.5 % standing still), and fences can shimmer a few percent more while turning. With `OutputScale` above 1 only
   part of the fix runs. Measured on one PC only; `LightHistoryFix=0` turns it off.
-- Correct scaling with DLDSR (`[present] DpiAware=1`, default since 1.2.8) was tested with 3840×2160 and 3413×1920
-  (DLDSR) on a 2560×1440 monitor with Windows display scaling at 100 %; other display scaling settings were not
-  tested. If the image or menus look wrong, turn it off in the menu (Advanced → Image) and restart the game.
+- Correct scaling with DLDSR (`[present] DpiAware=1`, default since 1.2.8): if the image or menus look wrong,
+  turn it off in the menu (Advanced → Image) and restart the game.
 - With ReShade for Direct3D 9 and FSR frame generation, some effects (e.g. Daltonize, DisplayDepth with blending,
   depth of field) can leave a faint coloured fringe next to the crosshair, and UIMask a faint halo around the HUD (see
   "ReShade").
@@ -537,9 +536,8 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   stojí asi 6–14 % FPS ve 2560×1440 a 14–20 % ve 3413×1920 (ve stoji asi 1–2,5 %) a ploty se při otáčení mohou
   mihotat o pár procent víc. S `OutputScale` nad 1 běží jen část opravy. Měřeno jen na jednom PC;
   `LightHistoryFix=0` opravu vypne.
-- Správné měřítko při DLDSR (`[present] DpiAware=1`, od 1.2.8 výchozí) je ověřené s 3840×2160 a 3413×1920 (DLDSR)
-  na monitoru 2560×1440 se škálováním zobrazení ve Windows 100 %; jiné škálování testované není. Kdyby se obraz
-  nebo menu zobrazovaly špatně, vypni ho v menu (Pokročilé → Obraz) a restartuj hru.
+- Správné měřítko při DLDSR (`[present] DpiAware=1`, od 1.2.8 výchozí): kdyby se obraz nebo menu zobrazovaly špatně,
+  vypni ho v menu (Pokročilé → Obraz) a restartuj hru.
 - S ReShade pro Direct3D 9 a FSR Frame Generation mohou některé efekty (např. Daltonize, DisplayDepth s prolnutím,
   hloubka ostrosti) nechat vedle zaměřovače slabý barevný lem a UIMask slabou svatozář kolem HUD (viz „ReShade“).
 - **Steam overlay s Frame Generation** (Shift+Tab, od 1.2.6): dokud je overlay otevřený, hra se zobrazuje bez Frame
