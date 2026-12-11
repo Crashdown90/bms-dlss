@@ -33,9 +33,14 @@ static struct FgCfg {
     int dlssgUiAlpha = 0;     // [fg] DlssgUiAlpha: maska UI z rozdilu snimek - HUD-less + UIR (pokus v25u)
     float uiAlphaThr = 3.0f;  // [fg] UiAlphaThreshold: prah rozdilu v 1/255
     int uiAlphaWeapon = 1;    // [fg] UiAlphaWeapon: zbran v ruce (hloubka <= ViewmodelDepth) take do masky UI (v25w)         // [fg] DlssgUir: UserInterfaceRecompositionEnabled pri vytvoreni DLSS-G (pokus v25t: preset B?)
+    int dlssgVmEdge = 2;      // [fg] DlssgWeaponEdge: 0 = vyp; 1..4 = pixelum pozadi do tolika px od zbrane v ruce dat pro
+                              // DLSS-G MV nejblizsiho pixelu zbrane (vyhlazeny okraj zbrane jinak odjede s pozadim)
+    int dlssgVmEdgeDepth = 1; // [fg] DlssgWeaponEdgeDepth: 1 = stejne rozsirit i hloubku (R32F misto snapshotu hloubky)
     int dlssgLite = -1;       // [fg] DlssgLiteBlending: -1 = nenastavovat (vychozi NGX), 0/1 = LiteCandidateBlendingEnabled (v25p)
     int dumpEvery = 0;        // [fg] DumpEvery=N: mezi dumpy vynechat N vyhodnocenych snimku (zapis BMP hru zdrzi; 0 = po sobe)
     int dumpTrigger = 0;      // [fg] DumpTrigger=1: dump zacne az po vytvoreni souboru fgdump_go vedle helperu
+    int dumpDepth = 0;        // [fg] DumpDepth (ladeni): 1 = k dumpu i hloubka snapshotu (fgdump_NN_depth.bin),
+                              // 2 = i MV (fgdump_NN_mv.bin); obrazy snapshotu pak maji navic TRANSFER_SRC
     int dynRes = 1;           // DynamicResolutionScaling pri vytvoreni feature (cast B: sub-rect MV a hloubky)
     int separateQueue = 1;    // vlastni fronta pro present (kdyz ji GPU ma)
     int menuDetect = 0;       // menuDetectionEnabled (spike K0 overil 0; snimky menu hry se stejne negeneruji)
@@ -2039,7 +2044,123 @@ static void FgReleaseFeature(const char* why, bool keepDlssg = false) {
     g_fgSnapWanted = false;
 }
 
+// Okraj zbrane pro DLSS-G ([fg] DlssgWeaponEdge, fgvmdil.comp): MV (a hloubka) snapshotu s okrajem zbrane rozsirenym
+// o par px -> g_vmdMv / g_vmdDepth (velikost snapshotu), jen jako vstup DLSS-G. Set na kazdy snapshot; vse vznika
+// a zanika se snapshoty (GPU v klidu).
+static VkDescriptorSetLayout g_vmdDsl;
+static VkPipelineLayout g_vmdPl;
+static VkPipeline g_vmdPipe;
+static VkDescriptorPool g_vmdPool;
+static VkDescriptorSet g_vmdSet[kFgSnap];
+static OwnImg g_vmdMv, g_vmdDepth;
+static bool g_vmdOk;
+static const FgSnap* g_vmdFor;  // snapshot, pro ktery jsou obrazy v tomto command bufferu zapsane (jinak nullptr)
+static void FgVmdDestroy() {
+    g_vmdOk = false;
+    g_vmdFor = nullptr;
+    DestroyOwn(g_vmdMv);
+    DestroyOwn(g_vmdDepth);
+    if (g_vmdPipe) vk.vkDestroyPipeline(g_dev, g_vmdPipe, nullptr);
+    if (g_vmdPool) vk.vkDestroyDescriptorPool(g_dev, g_vmdPool, nullptr);
+    if (g_vmdPl) vk.vkDestroyPipelineLayout(g_dev, g_vmdPl, nullptr);
+    if (g_vmdDsl) vk.vkDestroyDescriptorSetLayout(g_dev, g_vmdDsl, nullptr);
+    g_vmdPipe = VK_NULL_HANDLE;
+    g_vmdPool = VK_NULL_HANDLE;
+    g_vmdPl = VK_NULL_HANDLE;
+    g_vmdDsl = VK_NULL_HANDLE;
+    for (VkDescriptorSet& s : g_vmdSet) s = VK_NULL_HANDLE;
+}
+static void FgVmdCreate() {  // po vytvoreni snapshotu (g_fgSnap ma obrazy)
+    FgVmdDestroy();
+    if (g_fgCfg.dlssgVmEdge <= 0 || g_cfg.viewmodelDepth <= 0.0f) return;
+    const VkImageUsageFlags use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const char* why = nullptr;
+    if (!FormatHas(VK_FORMAT_R32_SFLOAT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        why = "R32F neumi storage";
+    else if (!MakeOwnImage(g_vmdMv, kMvFormat, use, g_w, g_h) || !MakeOwnImage(g_vmdDepth, VK_FORMAT_R32_SFLOAT, use, g_w, g_h))
+        why = "obrazy nejdou vytvorit";
+    if (!why) {
+        const VkDescriptorSetLayoutBinding b[4] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        const VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b};
+        const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl.setLayoutCount = 1;
+        pl.pSetLayouts = &g_vmdDsl;
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges = &pr;
+        const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kFgSnap},
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kFgSnap}};
+        const VkDescriptorPoolCreateInfo dp = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kFgSnap, 2, ps};
+        const VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof kFgVmDilCompSpv,
+                                             kFgVmDilCompSpv};
+        VkShaderModule mod = VK_NULL_HANDLE;
+        bool ok = vk.vkCreateDescriptorSetLayout(g_dev, &dl, nullptr, &g_vmdDsl) == VK_SUCCESS &&
+                  vk.vkCreatePipelineLayout(g_dev, &pl, nullptr, &g_vmdPl) == VK_SUCCESS &&
+                  vk.vkCreateDescriptorPool(g_dev, &dp, nullptr, &g_vmdPool) == VK_SUCCESS &&
+                  vk.vkCreateShaderModule(g_dev, &sm, nullptr, &mod) == VK_SUCCESS;
+        if (ok) {
+            VkComputePipelineCreateInfo cp = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"};
+            cp.layout = g_vmdPl;
+            ok = vk.vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cp, nullptr, &g_vmdPipe) == VK_SUCCESS;
+        }
+        if (mod) vk.vkDestroyShaderModule(g_dev, mod, nullptr);
+        for (int s = 0; s < kFgSnap && ok; ++s) {
+            const VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_vmdPool, 1, &g_vmdDsl};
+            ok = vk.vkAllocateDescriptorSets(g_dev, &ai, &g_vmdSet[s]) == VK_SUCCESS;
+            if (!ok) break;
+            const VkDescriptorImageInfo ii[4] = {{g_sampler, g_fgSnap[s].depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                                 {g_sampler, g_fgSnap[s].mv.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                                 {VK_NULL_HANDLE, g_vmdMv.view, VK_IMAGE_LAYOUT_GENERAL},
+                                                 {VK_NULL_HANDLE, g_vmdDepth.view, VK_IMAGE_LAYOUT_GENERAL}};
+            const VkWriteDescriptorSet w[4] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_vmdSet[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[0]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_vmdSet[s], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[1]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_vmdSet[s], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[2]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_vmdSet[s], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[3]}};
+            vk.vkUpdateDescriptorSets(g_dev, 4, w, 0, nullptr);
+        }
+        if (!ok) why = "pipeline fgvmdil.comp nejde vytvorit";
+    }
+    if (why) {
+        FgVmdDestroy();
+        Log("WARN: okraj zbrane pro DLSS-G (DlssgWeaponEdge) nepobezi: %s", why);
+        return;
+    }
+    g_vmdOk = true;
+    Log("FG: okraj zbrane pro DLSS-G zapnut (DlssgWeaponEdge=%d px, hloubka %s, %ux%u)", g_fgCfg.dlssgVmEdge,
+        g_fgCfg.dlssgVmEdgeDepth ? "ano" : "ne", g_w, g_h);
+}
+// Do cmd pred vyhodnocenim DLSS-G (snapshot MV a hloubky v SHADER_READ_ONLY); vystupy konci v SHADER_READ_ONLY.
+static void FgVmdRecord(VkCommandBuffer cmd, const FgSnap& sn) {
+    g_vmdFor = nullptr;
+    const int s = (int)(&sn - g_fgSnap);
+    if (!g_vmdOk || s < 0 || s >= kFgSnap || !g_vmdSet[s]) return;
+    const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL, SRO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkImageMemoryBarrier b1[2] = {
+        IB(g_vmdMv.img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN),
+        IB(g_vmdDepth.img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
+    PB(cmd, ALL, CS, 2, b1);
+    struct { float vm; int32_t radius; int32_t size[2]; } pc = {g_cfg.viewmodelDepth, g_fgCfg.dlssgVmEdge,
+                                                                 {(int32_t)sn.rW, (int32_t)sn.rH}};
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vmdPipe);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vmdPl, 0, 1, &g_vmdSet[s], 0, nullptr);
+    vk.vkCmdPushConstants(cmd, g_vmdPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+    vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
+    VkImageMemoryBarrier b2[2] = {IB(g_vmdMv.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, SRO),
+                                  IB(g_vmdDepth.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, SRO)};
+    PB(cmd, CS, ALL, 2, b2);
+    g_vmdFor = &sn;
+}
+
 static void FgDestroySnaps() {
+    FgVmdDestroy();
     for (FgSnap& s : g_fgSnap) {
         DestroyOwn(s.mv);
         DestroyOwn(s.depth);
@@ -2074,6 +2195,7 @@ static bool FgMakeDepthImage(OwnImg& o, uint32_t w, uint32_t h) {
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (g_fgCfg.dumpDepth) ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;  // ladeni: cteni hloubky do souboru
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vk.vkCreateImage(g_dev, &ci, nullptr, &o.img) != VK_SUCCESS) return false;
@@ -2094,8 +2216,9 @@ static bool FgCreateSnaps() {
     if (!g_ownOk || !g_w || !g_h) return false;
     for (FgSnap& s : g_fgSnap) {
         if (!MakeOwnImage(s.mv, kMvFormat,
-                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, g_w,
-                          g_h) ||
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                              (g_fgCfg.dumpDepth >= 2 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
+                          g_w, g_h) ||
             !FgMakeDepthImage(s.depth, g_w, g_h)) {
             FgDestroySnaps();
             return false;
@@ -2115,6 +2238,7 @@ static bool FgCreateSnaps() {
         s.valid = false;
     }
     g_fgSnapOk = true;
+    FgVmdCreate();
     return true;
 }
 
@@ -3435,6 +3559,12 @@ static NVSDK_NGX_Result FgRecordDlssg(VkCommandBuffer cmd, int k, int j, const F
         sn.depth.view, sn.depth.img, depthRange, g_depthFmt, g_w, g_h, false);
     NVSDK_NGX_Resource_VK rMv =
         NVSDK_NGX_Create_ImageView_Resource_VK(sn.mv.view, sn.mv.img, colorRange, kMvFormat, g_w, g_h, false);
+    if (g_vmdOk && g_vmdFor == &sn) {  // okraj zbrane rozsireny (DlssgWeaponEdge): MV vzdy, hloubka podle volby
+        rMv = NVSDK_NGX_Create_ImageView_Resource_VK(g_vmdMv.view, g_vmdMv.img, colorRange, kMvFormat, g_w, g_h, false);
+        if (g_fgCfg.dlssgVmEdgeDepth)
+            rDep = NVSDK_NGX_Create_ImageView_Resource_VK(g_vmdDepth.view, g_vmdDepth.img, colorRange, VK_FORMAT_R32_SFLOAT,
+                                                          g_w, g_h, false);
+    }
     FgOut& o = g_fgOut[j];
     const OwnImg& oi = o.interp[out >= 0 ? out : idx - 1];
     NVSDK_NGX_Resource_VK rInt =
@@ -3726,6 +3856,57 @@ static bool FgDumpImage(VkImage img, uint32_t w, uint32_t h, const wchar_t* path
                     fwrite(row.data(), 1, row.size(), fp);
                 }
             }
+            fclose(fp);
+        }
+        fvk.vkUnmapMemory(g_dev, mem);
+    }
+    if (buf) fvk.vkDestroyBuffer(g_dev, buf, nullptr);
+    if (mem) vk.vkFreeMemory(g_dev, mem, nullptr);
+    return ok;
+}
+
+// Ladeni ([fg] DumpDepth): surovy obsah obrazu snapshotu (hloubka nebo MV, v SHADER_READ_ONLY, s TRANSFER_SRC) do
+// souboru: hlavicka 16 B ("BMSR", sirka, vyska, VkFormat), pak data po radcich shora (bpp bajtu na pixel; hloubka
+// D24 jako 32 bitu s hloubkou v dolnich 24).
+static bool FgDumpRaw(VkImage img, VkImageAspectFlags copyAspect, VkImageAspectFlags allAspects, VkFormat fmt,
+                      uint32_t bpp, uint32_t w, uint32_t h, const wchar_t* path) {
+    const VkDeviceSize size = (VkDeviceSize)w * h * bpp;
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vk.vkCreateBuffer(g_dev, &bci, nullptr, &buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements req = {};
+    vk.vkGetBufferMemoryRequirements(g_dev, buf, &req);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size,
+                               HostVisibleType(req.memoryTypeBits)};
+    bool ok = ai.memoryTypeIndex != UINT32_MAX && vk.vkAllocateMemory(g_dev, &ai, nullptr, &mem) == VK_SUCCESS &&
+              vk.vkBindBufferMemory(g_dev, buf, mem, 0) == VK_SUCCESS;
+    if (ok) {
+        const VkImageLayout SRO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SRC = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        BeginInitCmd();
+        VkImageMemoryBarrier b0 = IB(img, allAspects, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT, SRO, SRC);
+        PB(g_initCmd, ALL, XFER, 1, &b0);
+        VkBufferImageCopy r = {};
+        r.imageSubresource = {copyAspect, 0, 0, 1};
+        r.imageExtent = {w, h, 1};
+        fvk.vkCmdCopyImageToBuffer(g_initCmd, img, SRC, buf, 1, &r);
+        VkImageMemoryBarrier b1 = IB(img, allAspects, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, SRC, SRO);
+        PB(g_initCmd, XFER, ALL, 1, &b1);
+        vk.vkEndCommandBuffer(g_initCmd);
+        ok = SubmitInitCmd() == VK_SUCCESS;
+    }
+    void* p = nullptr;
+    if (ok) ok = vk.vkMapMemory(g_dev, mem, 0, size, 0, &p) == VK_SUCCESS && p;
+    if (ok) {
+        FILE* fp = _wfopen(path, L"wb");
+        ok = fp != nullptr;
+        if (fp) {
+            const uint32_t hdr[4] = {0x52534D42u, w, h, (uint32_t)fmt};
+            ok = fwrite(hdr, sizeof hdr, 1, fp) == 1 && fwrite(p, 1, (size_t)size, fp) == (size_t)size;
             fclose(fp);
         }
         fvk.vkUnmapMemory(g_dev, mem);
@@ -4264,6 +4445,7 @@ static void FgInit(DWORD pid) {
     g_fgCfg.dumpAfter = std::max(0, num(L"DumpAfter", 300));
     g_fgCfg.dumpEvery = std::max(0, std::min(100000, num(L"DumpEvery", 0)));
     g_fgCfg.dumpTrigger = num(L"DumpTrigger", 0);
+    g_fgCfg.dumpDepth = std::max(0, std::min(2, num(L"DumpDepth", 0)));
     {
         const std::wstring t = IniStr(L"debug", L"SelfCheckTest", L"");
         g_fgCfg.scTest = t.empty() ? 0 : (int)wcstol(t.c_str(), nullptr, 0);
@@ -4273,6 +4455,10 @@ static void FgInit(DWORD pid) {
     }
     g_fgCfg.sharpenGen = std::max(0.0f, std::min(1.0f, IniFloat(L"SharpenGen", 0.0f, L"fg")));
     g_fgCfg.dlssgLite = std::max(-1, std::min(1, num(L"DlssgLiteBlending", -1)));
+    g_fgCfg.dlssgVmEdge = std::max(0, std::min(4, num(L"DlssgWeaponEdge", 2)));
+    g_fgCfg.dlssgVmEdgeDepth = num(L"DlssgWeaponEdgeDepth", 1) ? 1 : 0;
+    Log("config [fg]: DlssgWeaponEdge=%d DlssgWeaponEdgeDepth=%d%s", g_fgCfg.dlssgVmEdge, g_fgCfg.dlssgVmEdgeDepth,
+        g_fgCfg.dlssgVmEdge ? "" : " (vypnuto)");
     g_fgCfg.dlssgUir = num(L"DlssgUir", 0) ? 1 : 0;
     g_fgCfg.dlssgUiAlpha = num(L"DlssgUiAlpha", 0) ? 1 : 0;
     g_fgCfg.uiAlphaThr = std::max(0.5f, std::min(64.0f, IniFloat(L"UiAlphaThreshold", 3.0f, L"fg")));
@@ -5364,6 +5550,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                 // nasobek > 2: nGen vyhodnoceni za sebou (idx 1..nGen) do jednoho command bufferu
                 NVSDK_NGX_Result er = NVSDK_NGX_Result_Success;
                 if (g_uaOk && FgHlGenD()) FgUiaRecord(cmd, k, hl, *sn);  // maska UI (DlssgUiAlpha) + zbran (v25w)
+                FgVmdRecord(cmd, *sn);  // okraj zbrane (DlssgWeaponEdge); bez volby nic
                 if (dgAdapt) {  // volani podle planu (posledni je uzaviraci); reset jen u jedineho volani (1,1)
                     for (int q = 0; q < apl.nCalls && NVSDK_NGX_SUCCEED(er); ++q)
                         er = FgRecordDlssg(cmd, k, j, *sn, reset, hl && FgHlGenD(), apl.call[q].idx, apl.call[q].cnt,
@@ -5596,6 +5783,27 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                 wchar_t p3[MAX_PATH + 64];
                 swprintf(p3, MAX_PATH + 64, L"%ls\\fgdump_%02d_hudless.bmp", g_dir.c_str(), g_fgDumpIdx);
                 hlDump = FgDumpImage(g_fgHl[k].img, g_fgBbW, g_fgBbH, p3);
+            }
+            // hloubka (a MV) snapshotu snimku N: vstup generatoru (maska zbrane, rozsah hloubky)
+            if (ok && g_fgCfg.dumpDepth && sn) {
+                const bool st = g_depthFmt == VK_FORMAT_D24_UNORM_S8_UINT || g_depthFmt == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                                g_depthFmt == VK_FORMAT_D16_UNORM_S8_UINT;
+                const uint32_t dbpp = g_depthFmt == VK_FORMAT_D16_UNORM || g_depthFmt == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u;
+                wchar_t p4[MAX_PATH + 64];
+                swprintf(p4, MAX_PATH + 64, L"%ls\\fgdump_%02d_depth.bin", g_dir.c_str(), g_fgDumpIdx);
+                bool dOk = FgDumpRaw(sn->depth.img, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                     VK_IMAGE_ASPECT_DEPTH_BIT | (st ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), g_depthFmt, dbpp,
+                                     g_w, g_h, p4);
+                if (dOk && g_fgCfg.dumpDepth >= 2) {
+                    swprintf(p4, MAX_PATH + 64, L"%ls\\fgdump_%02d_mv.bin", g_dir.c_str(), g_fgDumpIdx);
+                    dOk = FgDumpRaw(sn->mv.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_COLOR_BIT, kMvFormat, 8, g_w,
+                                    g_h, p4);
+                }
+                float cn = 0.0f, cf = 0.0f, cfov = 0.0f;
+                if (sn->camOk) CameraNearFarFov(sn->cam, &cn, &cf, &cfov);
+                Log("FG: dump %d hloubka %s (VkFormat %d, %ux%u, platne %ux%u), kamera %s near %.3f far %.1f fov %.4f rad",
+                    g_fgDumpIdx, dOk ? "ulozena" : "SELHALA", (int)g_depthFmt, g_w, g_h, sn->rW, sn->rH,
+                    sn->camOk ? "ok" : "neplatna", cn, cf, cfov);
             }
             Log("FG: dump %d (N %llu, B %llu, nasobek %dx) %s%s%s", g_fgDumpIdx, (unsigned long long)N,
                 (unsigned long long)B, mult, ok ? "ulozen (fgdump_NN_interp*.bmp / _real.bmp vedle helperu)" : "SELHAL",

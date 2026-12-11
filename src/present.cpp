@@ -102,6 +102,7 @@ struct PCfg {
     int prefMinGain = -1;
     bool prefBp = true;            // [debug] PrefBackpressure (v103f3, vychozi 1 od f4): zpetny tlak ve stavu jen skutecne
     bool prefCap = true;           // [debug] PrefCap (v103f, testy S1): 0 = stav jen skutecne s preferenci nikdy bez stropu
+    bool noGenCap = true;          // [debug] NoGenCap: strop a zpetny tlak, kdyz je FG zapnuta, ale negeneruje (FgNoGen)
     bool prefBpReg = false;        // [debug] PrefBpReg (v103g): regulator latence pocita cekani zpetneho tlaku jako cekani na GPU
     double prefCapK = 1.0;         // [debug] PrefCapK (v103g): zakladni k stropu jen skutecne (0,85 .. 1; 1 = bez stropu,
                                    // dokud presenter nepreskakuje): hra tesne pod moznosti GPU = prazdna fronta, nizsi latence
@@ -170,6 +171,8 @@ static void LcSetPost(LONGLONG pq);
 // az presenter v procesu hry prevezme posledni zverejneny obraz (misto zahazovani v presenteru); g_bpMaxMs = nejdel
 static volatile bool g_bpWant;
 static volatile double g_bpMaxMs = 20.0;
+static bool g_bpSolo;      // totez pro FG zapnutou, ktera negeneruje (FgNoGen, jen vlakno renderu)
+static double g_bpSoloMs = 20.0;
 static double g_bpLastMs;  // v103g: cekani zpetneho tlaku v poslednim Present (Present_BpWaitMs)
 bool g_feCsvInit;    // [debug] FgEstCsv: snimky kolem prepnuti do bms_dlss_fgest.csv (src/fgest.inl)
 bool g_scOn = true;  // [debug] SelfCheck: samokontroly (radky "KONTROLA" v logu), viz SelfCheck
@@ -180,6 +183,7 @@ int g_scTest;        // [debug] SelfCheckTest (ladeni, overeni samokontrol): bit
                      // bit 2 (4) = zamek adaptivniho rezimu drzet na nejnizsim stupni, bit 3 (8) = SampleSync: pumpa
                      // spi aspon 1,25 periody limiteru (overeni SC_UNDERLIM a vypnuti SampleSync, v103k41)
 bool g_menuOpenNow;  // menu modu otevrene (Present_FgSetPause, proxy kazdy snimek)
+bool g_noteScene;  // v tomto snimku hra kreslila svet (Present_NoteScene; cte a nuluje FgNoGen)
 int g_sceneSeen;  // snimky s koncem sceny od startu (Present_NoteScene; jen do startSkip + 1)
 
 // ---- okna (vlastni vlakno se smyckou zprav) ----
@@ -1735,9 +1739,14 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
     g_hlFrame = false;
     {  // v103f3: zpetny tlak (jen skutecne s preferenci) - predchozi snimek musi byt zverejnen helperem a prevzat presenterem
         static uint64_t s_pubAtPost;
-        if (g_bpWant && g_gpActive) {
+        // FG zapnuta, ale negeneruje (FgNoGen): totez. Kdyz presenter obrazy neprebira (5x po sobe vyprselo), 1 s bez cekani.
+        static LONGLONG s_soloOffQ;
+        static unsigned s_soloTo;
+        const bool solo = !g_bpWant && g_bpSolo && g_sh->helperState == BMSD_PST_PRESENTING && Qpc() >= s_soloOffQ;
+        const bool bp = (g_bpWant || solo) && g_gpActive;
+        if (bp) {
             const LONGLONG t0 = Qpc();
-            const double lim = g_bpMaxMs;
+            const double lim = solo ? g_bpSoloMs : g_bpMaxMs;
             for (;;) {
                 MemoryBarrier();
                 const uint64_t pub = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&g_sh->gpPub, 0, 0) & 0xFFFFFFFFFFFFull;
@@ -1748,8 +1757,14 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
             g_bpLastMs = w;
             g_stBp.add(w);
             if (w > lim) ++g_stBpTo;
+            if (!solo || w <= lim) {
+                s_soloTo = 0;
+            } else if (++s_soloTo >= 5) {
+                s_soloTo = 0;
+                s_soloOffQ = Qpc() + g_qpf.QuadPart;
+            }
         }
-        if (!(g_bpWant && g_gpActive)) g_bpLastMs = 0.0;
+        if (!bp) g_bpLastMs = 0.0;
         s_pubAtPost = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&g_sh->gpPub, 0, 0) & 0xFFFFFFFFFFFFull;
     }
     const LONGLONG q0 = Qpc();
@@ -2036,6 +2051,8 @@ enum ScId {
     SC_UNDERLIM,  // hra pod stropem limiteru bez nestihu / limiter spi dele nez perioda (v103k41, D1)
     SC_SSOFF,     // SampleSync vypnut do konce behu po SC_UNDERLIM / SC_OVERLIM se spici pumpou (v103k41, D8)
     SC_FSCOVER,   // hra chce celou obrazovku, okno hry nepokryva monitor, zobrazeni pres kompozici (v103k44m6, modeswitch.inl)
+    SC_NOGENCAP,  // FG zapnuta, ale negeneruje (upscaler vypnuty, selhani), hra kresli svet a bezi nad stropem vystupu
+    SC_NOGENRHY,  // totez: mnoho dlouhych intervalu zobrazeni (presenter ceka na GPU)
     SC_COUNT
 };
 struct ScSt {
@@ -2054,6 +2071,7 @@ double g_scLimOutMax;      // nejvyssi strop limiteru x nasobek v intervalu (FPS
 // v pumpe (SampleSync)
 LONGLONG g_scLimPerSumQ, g_scLimSleepSumQ, g_scLimPerMinQ, g_scLimPerMaxQ;
 unsigned g_scLimSsN;
+LONGLONG g_scNoGenQ;       // od kdy (QPC) FG zapnuta negeneruje, ackoli hra plynule kresli svet (FgNoGen; 0 = ne)
 // Zamek na nizkem stupni (zapisuje FgAdaptLock): od kdy (QPC, 0 = ne) a posledni hodnoty pro hlaseni
 LONGLONG g_scLockLowQ, g_scLockRoomQ;  // stupen <= 1/3; a navic hra i GPU hotove do 60 % intervalu stupne
 int g_scLockQ, g_scLockP;
@@ -2242,6 +2260,13 @@ void ScHealComposed() {
 }
 
 static void FgPrefSelfCheck();  // src/fgpref.inl
+// Strop skutecnych snimku, kdyz FG zapnuta negeneruje: cil vystupu jako pro snimky s FG (TargetFps presne, auto bez
+// LimiterMargin), nejvys strop VRR monitoru (0 = cil neznamy)
+static double FgNoGenRate() {
+    double r = FgTgtEff();
+    if (g_fgHz > 1) r = std::min(r, (double)g_fgHz - (double)g_fgHz * g_fgHz / 3600.0);
+    return r >= 20.0 ? r : 0.0;
+}
 static bool SsIsOn();           // src/latchain.inl: SampleSync prave bezi
 static void SsAutoOff();        // src/latchain.inl: SampleSync do konce behu vypnout (D8)
 void SelfCheck(double el, bool statFresh) {
@@ -2378,6 +2403,29 @@ void SelfCheck(double el, bool statFresh) {
                      "zprav | hra %.1f FPS, spanek v pumpe %u z %u snimku limiteru; limiter dal spi po Present "
                      "(jako [latency] SampleSync=0)",
                      underLim ? "pod" : "nad", fps, g_scLimSsN, g_scLimN);
+        }
+        // FG zapnuta, ale negeneruje, a hra pritom kresli svet (vypnuty upscaler, selhani generatoru; ne menu hry, nacitani ani
+        // pauza v menu modu). Kontroly helperu nize cekaji na klid ~15 s, chybu z 2026-12-10 (12 s s vypnutym upscalerem)
+        // proto nehlasily: tady staci jeden cely interval v tomto stavu.
+        if (g_scNoGenQ && fore && s_fore) {
+            const double capD = FgNoGenRate();
+            const char* ups = Interop_GetMode() == BMSD_MODE_OFF ? "upscaler vypnuty" : "upscaler zapnuty";
+            if (Ms(g_scNoGenQ, Qpc()) >= el && capD > 0.0 && fps > capD * 1.03 + 0.5)
+                ScReport(SC_NOGENCAP, "FG je zapnuta, ale negeneruje, a hra bezi nad stropem vystupu | hra %.1f FPS, strop %.1f FPS "
+                         "(monitor %d Hz); rezim %s, stav FG %s, %s",
+                         fps, capD, hz, FgModeName((int)g_fgMode), FgStateName(fgState), ups);
+            static LONG s_rySeq;
+            const LONG ry = g_gpRySeq;
+            if (ry != s_rySeq) {
+                s_rySeq = ry;
+                // interval s nacitanim / zaseknutim (dlouhy snimek hry) ne: mezery jsou z hry, ne z prezentace
+                if (g_scMaxFrameMs < 300.0 && g_gpRyN >= 100 && g_gpRyFrom >= g_scNoGenQ && g_gpRyLong >= 3.0f && g_gpRyP99 >= 2.0f * g_gpRyMed)
+                    ScReport(SC_NOGENRHY, "FG je zapnuta, ale negeneruje, a obraz se trha (dlouhe intervaly zobrazeni) | median %.2f ms, "
+                             "p99 %.2f ms, dlouhych %.1f %% z %d intervalu; hra %.1f FPS, nejdelsi snimek hry %.1f ms; rezim %s, stav "
+                             "FG %s, %s",
+                             g_gpRyMed, g_gpRyP99, g_gpRyLong, (int)g_gpRyN, fps, g_scMaxFrameMs, FgModeName((int)g_fgMode),
+                             FgStateName(fgState), ups);
+            }
         }
         // proxy -> helper: kazdy snimek hry ma byt predan
         const unsigned notPosted = g_stPresents > g_stPosted ? g_stPresents - g_stPosted : 0u;
@@ -3657,17 +3705,24 @@ static double FgGpuUtil(LONGLONG now) {
 // ze FgLimiter (bit uz posunul), on = FG vypnuta a strop zapnuty.
 // ovl = Steam overlay otevreny se zapnutou FG ([fg] OverlayFallback): strop = strop vystupu FG (g_fgTargetD, nejvys strop
 // VRR monitoru), nezavisle na NoFgCap - hra pod overlayem nebezi rychleji nez s FG.
+// solo = FG zapnuta, ale negeneruje (FgNoGen, hlavne vypnuty upscaler): strop FgNoGenRate, taky nezavisle na NoFgCap.
 static LONGLONG g_nfNext;
-static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false) {
+static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false, bool solo = false) {
     static LONGLONG s_logQ;
     static unsigned s_n, s_pump, s_after, s_late, s_resync, s_ahead, s_noHz;
     static double s_sleepMs;
-    if (!on || (!cfg.noFgCap && !ovl)) {
+    if (!on || (!cfg.noFgCap && !ovl && !solo)) {
         g_nfNext = 0;
         return;
     }
     double rate;
-    if (ovl) {
+    if (solo) {
+        rate = FgNoGenRate();
+        if (!(rate >= 20.0)) {
+            g_nfNext = 0;
+            return;
+        }
+    } else if (ovl) {
         rate = g_fgTargetD;
         if (g_fgHz > 1) {
             const double hz = (double)g_fgHz, vrr = hz - hz * hz / 3600.0;
@@ -3695,7 +3750,7 @@ static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false) {
         const double el = Ms(s_logQ, now);
         Log("prezentace: strop %s %.1f FPS (perioda %.2f ms): hra %.1f FPS | spanek v pumpe zprav %u x, po Present %u x "
             "(prum %.2f ms), nestih %u, novy slot %u, z pojistky naskoku %u",
-            ovl ? "pod Steam overlayem (= strop vystupu FG)" : "bez FG", rate, Ms(0, per), (double)s_n * 1000.0 / el,
+            solo ? "FG, ktera negeneruje (= strop vystupu FG)" : ovl ? "pod Steam overlayem (= strop vystupu FG)" : "bez FG", rate, Ms(0, per), (double)s_n * 1000.0 / el,
             s_pump, s_after, s_after ? s_sleepMs / s_after : 0.0, s_late, s_resync, s_ahead);
         s_logQ = now;
         s_n = s_pump = s_after = s_late = s_resync = s_ahead = 0;
@@ -3722,12 +3777,60 @@ static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false) {
     }
     if (now >= g_nfNext) {
         ++s_late;
+        if (solo) ++g_stLimLate;
         return;
     }
     LimiterSleepUntil(g_nfNext, 3 * per);
     s_sleepMs += Ms(now, Qpc());
+    if (solo) {  // radek "prezentace FG" (limiter: spal ...) a cas snimku bez spanku pro odhad FG
+        g_limSleptQ = Qpc() - now;
+        g_stLimSleep.add(Ms(0, g_limSleptQ));
+    }
     ++s_after;
     g_limBits |= 1;
+}
+
+// FG zapnuta, hra kresli svet, ale helper negeneruje a jen predava skutecne snimky: upscaler vypnuty v menu / Alt+F8
+// (PAUSED "snimek bez mostu"), vstup, ktery DLSS nebere, kamera nenalezena, selhani generatoru. Do 1.2.8 tu pevne nasobky po
+// 0,3 s nemely zadny strop: hra bez brzdy vytizila GPU na 95-100 %, prace helperu se opozdovala az o ~10 ms, helper
+// zahazoval polozky a obraz mel ~10 mezer po ~14 ms za sekundu (uzivatel 2026-12-10: trhany pohyb s vypnutym upscalerem,
+// docs/trhani-upscaler-vyp.md). true = drzet strop vystupu (NoFgLimiter; adaptivni rezimy v PAUSED drzi dal FgLimiter) a zpetny
+// tlak jako ve stavu jen skutecne (PrefBackpressure). Menu hry a nacitani (hra svet nekresli) a pauza v menu modu ([fg]
+// PauseInMenu) beze zmeny. Vola FgLimiter kazdy snimek; hlida i stav pro KONTROLA (g_scNoGenQ).
+static bool FgNoGen(LONGLONG now) {
+    static LONGLONG s_worldQ, s_prevQ, s_since, s_calmQ;
+    static bool s_on;
+    static unsigned s_logs;
+    const LONGLONG q1s = g_qpf.QuadPart;
+    if (g_noteScene) s_worldQ = now;
+    g_noteScene = false;
+    const double dt = s_prevQ ? Ms(s_prevQ, now) : 0.0;
+    s_prevQ = now;
+    const bool world = s_worldQ && now - s_worldQ < q1s / 4;
+    const bool fg = world && cfg.inMain && g_state == PS_HELPER && g_sh && g_fgTargetD > 0.0 && g_fgMode != BMSD_FG_OFF;
+    if (!fg || g_sh->fgState == BMSD_FGS_ACTIVE) s_since = 0;
+    else if (!s_since) s_since = now;
+    // Vypnuty upscaler hned (helper stav PAUSED ohlasi az s dalsim snimkem); jinak po 0,3 s jako "brief" v FgLimiter (strih
+    // kamery, zaseknuti: helper generuje hned dal)
+    const bool upsOff = Interop_GetMode() == BMSD_MODE_OFF;
+    const bool on = cfg.noGenCap && fg && !g_fgPause && (upsOff || (s_since && now - s_since > q1s * 3 / 10));
+    if (on != s_on) {
+        s_on = on;
+        if (++s_logs <= 40 || s_logs % 20 == 0) {
+            if (on)
+                Log("prezentace: FG zapnuta, ale negeneruje (%s) - skutecne snimky se stropem vystupu %.1f FPS",
+                    upsOff ? "upscaler vypnuty" : "upscaler zapnuty", FgNoGenRate());
+            else
+                Log("prezentace: FG negeneruje - konec (%s)", !fg ? "hra svet nekresli, nebo FG vypnuta" : "zase generuje, nebo pauza v menu");
+        }
+    }
+    g_bpSolo = on && cfg.prefBp;
+    if (dt > 0.0 && dt < 200.0) g_bpSoloMs = std::min(100.0, std::max(10.0, 2.0 * dt));
+    // KONTROLA az 5 s po nacteni / zaseknuti: hra pak jeste dotahuje data a ma vlastni dlouhe snimky (trhani r2, t_load)
+    if (dt > 300.0 || !world) s_calmQ = now + 5 * q1s;
+    if (!s_since || g_fgPause || now < s_calmQ) g_scNoGenQ = 0;
+    else if (!g_scNoGenQ) g_scNoGenQ = now;
+    return on;
 }
 
 void FgLimiter() {
@@ -3759,9 +3862,12 @@ void FgLimiter() {
     const bool want = cfg.inMain && g_state == PS_HELPER && g_sh && g_fgTargetD > 0.0 && !g_fgPause &&
                       g_fgMode != BMSD_FG_OFF;
     const LONGLONG nowA = Qpc();
+    // adaptivni rezimy drzi strop v limiteru nize i v PAUSED
+    const bool noGen = FgNoGen(nowA),
+               solo = noGen && !(adapt && want && (g_sh->fgState == BMSD_FGS_ACTIVE || g_sh->fgState == BMSD_FGS_PAUSED));
     const bool brief = !adapt && want && g_sh->fgState == BMSD_FGS_PAUSED && g_limNext && s_lastActive &&
                        nowA - s_lastActive < (LONGLONG)(0.3 * (double)g_qpf.QuadPart);
-    const bool active = want && (g_sh->fgState == BMSD_FGS_ACTIVE || (adapt && g_sh->fgState == BMSD_FGS_PAUSED) || brief);
+    const bool active = want && !solo && (g_sh->fgState == BMSD_FGS_ACTIVE || (adapt && g_sh->fgState == BMSD_FGS_PAUSED) || brief);
     if (want && g_sh->fgState == BMSD_FGS_ACTIVE) s_lastActive = nowA;
     g_limBits <<= 1;
     if (ssSlp) g_limBits |= 1;
@@ -3777,7 +3883,7 @@ void FgLimiter() {
         if (g_adLockWord) FgAdaptLock(nowA, 0.0, false, 0);  // zamek pustit (helper zpet na volny rozvrh)
         // Steam overlay otevreny ([fg] OverlayFallback): strop vystupu FG, ne nastaveni bez FG
         const bool ovl = g_ovlHold && g_fgMode != BMSD_FG_OFF;
-        NoFgLimiter(nowA, g_fgMode == BMSD_FG_OFF || ovl, ovl);
+        NoFgLimiter(nowA, g_fgMode == BMSD_FG_OFF || ovl || solo, ovl, solo && !ovl);
         return;
     }
     NoFgLimiter(nowA, false);
@@ -3798,6 +3904,8 @@ void FgLimiter() {
         // v103e: stav "jen skutecne" s preferenci a GPU na hrane - strop pod moznostmi GPU (fgpref.inl, PfRealCap)
         if (g_pf.capFps > 0.0 && g_pf.capFps < rate && g_sh->fgState == BMSD_FGS_ACTIVE && !g_sh->adaptEngaged)
             rate = g_pf.capFps;
+        // bez generovani nejvys strop zobrazeni (rucni cil nad nim by tu hru nebrzdil vubec)
+        if (noGen && cfg.fgTargetFps > 0 && FgNoGenRate() > 0.0) rate = std::min(rate, FgNoGenRate());
     } else {
         const uint32_t am = amEff;
         rate = g_fgTargetD / (am >= 2 && am <= 6 ? (double)am : 2.0);
@@ -4461,6 +4569,8 @@ void Present_LoadConfig(const wchar_t* ini) {
     if (cfg.gpPrio) g_gpDebug |= cfg.gpPrio == 2 ? 8192 : 4096;  // gamepresent.inl: VK_*_global_priority pri vytvoreni zarizeni
     cfg.prefCap = GetPrivateProfileIntW(L"debug", L"PrefCap", 1, ini) != 0;
     cfg.prefBp = GetPrivateProfileIntW(L"debug", L"PrefBackpressure", 1, ini) != 0;
+    cfg.noGenCap = GetPrivateProfileIntW(L"debug", L"NoGenCap", 1, ini) != 0;
+    if (!cfg.noGenCap) Log("config [debug]: NoGenCap=0 - FG, ktera negeneruje (vypnuty upscaler), bez stropu (chovani do 1.2.8)");
     cfg.prefBpReg = GetPrivateProfileIntW(L"debug", L"PrefBpReg", 0, ini) != 0;
     if (cfg.prefBpReg) Log("config [debug]: PrefBpReg=1 - regulator latence pocita cekani zpetneho tlaku (spi pred dalsim snimkem)");
     if (!cfg.prefBp) Log("config [debug]: PrefBackpressure=0 - stav jen skutecne bez zpetneho tlaku (presenter muze preskakovat)");
@@ -4562,6 +4672,7 @@ void Present_LoadConfig(const wchar_t* ini) {
 
 bool Present_Enabled() { return cfg.on; }
 void Present_NoteScene() {
+    g_noteScene = true;
     if (g_sceneSeen <= cfg.startSkip) ++g_sceneSeen;
 }
 

@@ -1,0 +1,72 @@
+#version 450
+// Stabilizator za pohybu ([dlaa] StabilizeMove), pruchod A v mrizce bunek 8 x 8 px: nizkofrekvencni slozka
+// vystupu (stanovy prumer 16 x 16 px kolem stredu bunky) se casove ustaluje (EMA) s reprojekci podle MV; velky rozdil
+// proti historii (odkryti, zbran, efekt, svetlo) historii zahodi. Vystup: nova historie a oprava (ustalena - aktualni).
+// Detail jemnejsi nez bunka se nemeni, zustava z aktualniho snimku.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D uIn;
+layout(set = 0, binding = 1) uniform sampler2D uMV;     // MV snimku: minula - aktualni poloha v px renderu
+layout(set = 0, binding = 2) uniform sampler2D uPrev;   // historie (bunky)
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uS;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uC;
+layout(set = 0, binding = 5) uniform sampler2D uDepth;  // hloubka snimku (z/w, near = 0): zbran v ruce ma hloubku <= vmDepth
+layout(push_constant) uniform Push {
+    vec2 mvToOut;   // px renderu -> px vystupu
+    vec2 outToMv;
+    float alpha, lo, hi, maxc;
+    int reset;
+    float vmDepth;  // 0 = zbran nerozlisovat
+} pc;
+
+void main() {
+    const ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 cs = imageSize(uS);
+    if (any(greaterThanEqual(c, cs))) return;
+    const ivec2 isz = imageSize(uIn);
+    const ivec2 base = c * 8 - 4;
+    vec3 sum = vec3(0.0);
+    float ws = 0.0;
+    for (int j = 0; j < 16; ++j) {
+        const float wy = 8.0 - abs(float(j) + 0.5 - 8.0);
+        for (int i = 0; i < 16; ++i) {
+            const float w = wy * (8.0 - abs(float(i) + 0.5 - 8.0));
+            sum += imageLoad(uIn, clamp(base + ivec2(i, j), ivec2(0), isz - 1)).rgb * w;
+            ws += w;
+        }
+    }
+    const vec3 lf = sum / ws;
+    // MV bunky: ze 4 mist to nejvetsi (blizsi povrch - pletivo pred vzdalenym pozadim)
+    vec2 mv = vec2(0.0);
+    float best = -1.0;
+    const ivec2 msz = textureSize(uMV, 0);
+    for (int k = 0; k < 4; ++k) {
+        const vec2 op = vec2(c * 8) + vec2((k & 1) != 0 ? 6.5 : 2.5, (k & 2) != 0 ? 6.5 : 2.5);
+        const vec2 m = texelFetch(uMV, clamp(ivec2(op * pc.outToMv), ivec2(0), msz - 1), 0).xy;
+        const float l = dot(m, m);
+        if (l > best) { best = l; mv = m; }
+    }
+    // Zbran v ruce (a 4 px kolem bunky): hybe se bez MV, historie by za ni nechala stopu -> bez opravy
+    bool weapon = false;
+    if (pc.vmDepth > 0.0) {
+        const ivec2 dsz = textureSize(uDepth, 0);
+        for (int k = 0; k < 9 && !weapon; ++k) {
+            const vec2 op = vec2(c * 8) + vec2(float(k % 3) * 8.0 - 4.0, float(k / 3) * 8.0 - 4.0) + 0.5;
+            weapon = texelFetch(uDepth, clamp(ivec2(op * pc.outToMv), ivec2(0), dsz - 1), 0).r <= pc.vmDepth;
+        }
+    }
+    const vec2 prevCell = vec2(c) + 0.5 + mv * pc.mvToOut / 8.0;
+    vec3 S = lf;
+    // Klid po velke zmene (alfa historie = odpocet 1 -> 0 za 8 snimku): po zahozeni historie (odkryti, zablesk, zbran)
+    // se 8 snimku neustaluje nic, aby se dozvuk zmeny ve vystupu DLSS nezpozdil (jinak dosvit o par urovni jasu).
+    float cool = 1.0;
+    if (pc.reset == 0 && !weapon && all(greaterThan(prevCell, vec2(0.5))) && all(lessThan(prevCell, vec2(cs) - 0.5))) {
+        const vec4 h4 = texture(uPrev, prevCell / vec2(cs));
+        const vec3 h = h4.rgb;
+        const vec3 d = abs(h - lf);
+        const float k = smoothstep(pc.lo, pc.hi, max(d.r, max(d.g, d.b)));
+        cool = k > 0.5 ? 1.0 : max(h4.a - 0.125, 0.0);
+        if (cool <= 0.0) S = mix(h, lf, mix(pc.alpha, 1.0, k));
+    }
+    imageStore(uS, c, vec4(S, cool));
+    imageStore(uC, c, vec4(clamp(S - lf, vec3(-pc.maxc), vec3(pc.maxc)), 1.0));
+}

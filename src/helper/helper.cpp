@@ -71,13 +71,16 @@
 #include "alpha_comp.h"  // SPIR-V z src/helper/alpha.comp
 #include "sharpen_comp.h"  // SPIR-V z src/helper/sharpen.comp (RCAS)
 #include "fgsharp_comp.h"  // SPIR-V z src/helper/fgsharp.comp (RCAS generovanych snimku FG)
+#include "fgvmdil_comp.h"  // SPIR-V z src/helper/fgvmdil.comp (okraj zbrane pro DLSS-G)
 #include "uialpha_comp.h"  // SPIR-V z src/helper/uialpha.comp (maska UI pro DLSS-G, v25u)
 #include "alpha_hdr_comp.h"  // SPIR-V z src/helper/alpha.comp s -DHDR_IN (linearni HDR -> sRGB + alfa)
 #include "linearize_comp.h"  // SPIR-V z src/helper/linearize.comp (sRGB -> linearni RGBA16F)
+#include "depthmin_weapon_comp.h"  // depthmin.comp WEAPON: min 3x3 bez pixelu zbrane v ruce ([dlaa] WeaponTrailFix)
 #include "depthmin_comp.h"   // SPIR-V z src/helper/depthmin.comp (hloubka pro DLSS: min 3x3 / konstanta)
 #include "reactive_comp.h"   // SPIR-V z src/helper/reactive.comp (maska reaktivity pro FSR / DLSS)
 #include "light_comp.h"      // SPIR-V z src/helper/light.comp (zmena osvetleni -> bez historie DLSS)
 #include "light2_comp.h"     // SPIR-V z src/helper/light2.comp (vystup DLSS zaostava za vstupem -> bez historie)
+#include "weapontrail_comp.h"  // kWeaponTrailCompSpv (src\helper\weapontrail.comp)
 #include "light2_sc_comp.h"
 #include "demod_comp.h"     // SPIR-V z src/helper/demod.comp ([dlaa] LightDemod)
 #include "demod_out_comp.h" // ... varianta DEM_OUT (vystup DLSS * L)
@@ -424,7 +427,16 @@ static struct {
     float demodGlobal = 1.0f;                      // [dlaa] LightDemodGlobal: X = I * Lsceny^g / L (g 0..1, 0 = vypnuto)
     float demodGlobalMs = 1000.0f;                 // [dlaa] LightDemodGlobalMs: casova konstanta vyhlazeni Lsceny (0 = zadne)
     bool demodMotionOnly = false;                  // [dlaa] LightDemodMotionOnly: jen pri pohybu kamery (+ HoldMs), ve stoji ne
+    int demodWeapon = 2;                           // [dlaa] LightDemodWeapon: 0 = jako 1.2.8, 1 = zbran v ruce nemeni L sceny
+                                                   // kolem sebe (jinak lem kolem zbrane pri otaceni), 2 = a uvnitr zbrane L = uroven sceny
                                                    // (vychozi 0: prechod meni jas i ostrost DLSS na ~1-2 s, test sg7h)
+    // [dlaa] WeaponTrailFix: pozadi, ktere se odkrylo zpod zbrane v ruce, dostane s DLSS MV mimo obraz (weapontrail.comp;
+    // otisky zbrane na zdi pri otaceni s presetem K). 0 = vypnuto, 1..4 = o kolik px masku zbrane rozsirit. Se zapnutou
+    // opravou se zbran nerozsiruje do pozadi ani v hloubce pro DLSS (DepthMode=1, depthmin.comp WEAPON).
+    int weaponTrail = 4;
+    bool weaponTrailAuto = true;                   // WeaponTrailFix=-1 (vychozi): 4 px, jen s presetem K
+    int weaponTrailEdge = 3;                       // [dlaa] WeaponTrailEdge: pas 0..4 px kolem zbrane bez oznaceni (obrys)
+    bool weaponTrailEdgeVm = true;                 // [dlaa] WeaponTrailEdgeMode: 1 = pas dostane MV zbrane, 0 = MV pozadi
     float dlssDtMs = 0.0f;                         // [debug] DlssFrameTimeMs (test): cas snimku pro DLSS / FSR, 0 = skutecny
     int reactiveDump = 0;                        // [upscale] ReactiveDump (ladeni): ulozit tolik trojic vstup / vystup / maska
     int reactiveDumpAfter = 300;                   // ... az po tolika snimcich s maskou od proxy (-1 = po souboru rmdump.go)
@@ -563,6 +575,8 @@ static void LoadConfig() {
     g_cfg.demodGlobal = std::min(1.0f, std::max(0.0f, IniFloat(L"LightDemodGlobal", 1.0f)));
     g_cfg.demodGlobalMs = std::min(10000.0f, std::max(0.0f, IniFloat(L"LightDemodGlobalMs", 1000.0f)));
     g_cfg.demodMotionOnly = wcstol(IniStr(L"dlaa", L"LightDemodMotionOnly", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.demodWeapon = wcstol(IniStr(L"dlaa", L"LightDemodWeapon", L"2").c_str(), nullptr, 0);
+    g_cfg.demodWeapon = std::min(2, std::max(0, g_cfg.demodWeapon));
     {
         const float wpx = IniFloat(L"LightDemodWide", 0.0f);
         g_cfg.demodWide = wpx <= 0.0f ? 0 : std::min(80, std::max(g_cfg.demodRadius + 1, (int)(wpx / 8.0f + 0.5f)));
@@ -578,9 +592,31 @@ static void LoadConfig() {
         g_cfg.lightMethod == 2 ? "oboji: stinova historie + vystup DLSS proti vstupu" : g_cfg.lightMethod ? "vystup DLSS proti okoli vstupu" : "stinova historie (EMA po snimcich)",
         (int)g_cfg.lightMeasure, g_cfg.lightHoldMs, g_cfg.lightLatchMs, (int)g_cfg.lightDilate, g_cfg.lightNbr, (int)g_cfg.lightOldHold);
     if (g_cfg.lightDemod && g_cfg.lightFix)
-        Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodWide=%d px LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodMotionOnly=%d (demodulace osvetleni pro DLSS s LightHistoryFix, jen vstup HDR - InputMode 1 / 2)",
+        Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodWide=%d px LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodMotionOnly=%d LightDemodWeapon=%d (demodulace osvetleni pro DLSS s LightHistoryFix, jen vstup HDR - InputMode 1 / 2)",
             g_cfg.demodRadius * 8, g_cfg.demodStrength, (int)g_cfg.demodLinMean, g_cfg.demodWide * 8, g_cfg.demodGlobal, g_cfg.demodGlobalMs,
-            (int)g_cfg.demodMotionOnly);
+            (int)g_cfg.demodMotionOnly, g_cfg.demodWeapon);
+    {
+        const int v = (int)wcstol(IniStr(L"dlaa", L"WeaponTrailFix", L"-1").c_str(), nullptr, 0);
+        g_cfg.weaponTrailAuto = v < 0;
+        g_cfg.weaponTrail = v < 0 ? 4 : std::min(4, v);
+    }
+    if (g_cfg.weaponTrail && g_cfg.viewmodelDepth <= 0.0f) {
+        Log("%s[dlaa] WeaponTrailFix potrebuje ViewmodelDepth > 0 - nepobezi", g_cfg.weaponTrailAuto ? "" : "WARN: ");
+        g_cfg.weaponTrail = 0;
+    }
+    g_cfg.weaponTrailEdge = std::min(4, std::max(0, (int)wcstol(IniStr(L"dlaa", L"WeaponTrailEdge", L"3").c_str(), nullptr, 0)));
+    // co zustane v pasu spatne, musi oznacit dalsi snimek: rozsireni aspon o 1 px vetsi nez pas
+    if (g_cfg.weaponTrail) g_cfg.weaponTrail = std::max(g_cfg.weaponTrail, std::min(4, g_cfg.weaponTrailEdge + 1));
+    g_cfg.weaponTrailEdgeVm = wcstol(IniStr(L"dlaa", L"WeaponTrailEdgeMode", L"1").c_str(), nullptr, 0) != 0;
+    if (g_cfg.weaponTrail)
+        Log("config [dlaa] WeaponTrailFix=%d px%s (s DLSS pozadi odkryte zpod zbrane v ruce bez historie) WeaponTrailEdge=%d px "
+            "WeaponTrailEdgeMode=%d (%s)",
+            g_cfg.weaponTrail, g_cfg.weaponTrailAuto ? " auto - jen s presetem K" : "", g_cfg.weaponTrailEdge, (int)g_cfg.weaponTrailEdgeVm,
+            !g_cfg.weaponTrailEdge    ? "bez pasu u obrysu"
+            : g_cfg.weaponTrailEdgeVm ? "pas u obrysu s MV zbrane"
+                                      : "pas u obrysu beze zmeny");
+    else
+        Log("config [dlaa] WeaponTrailFix=0 (vypnuto)");
     if (g_cfg.dlssDtMs > 0.0f)
         Log("config [debug] DlssFrameTimeMs=%.3f: DLSS / FSR dostava pevny cas snimku (test)", g_cfg.dlssDtMs);
     g_cfg.reactiveDump = std::max(0, std::min(200, (int)wcstol(IniStr(L"upscale", L"ReactiveDump", L"0").c_str(), nullptr, 0)));
@@ -895,10 +931,13 @@ static uint32_t g_dlssPreset;            // preset, se kterym byla vytvorena (ne
 static uint32_t g_dlssInputMode;         // inputMode od proxy, naposledy zpracovany (potvrzeni pro proxy)
 // [dlaa] LightHistoryFix (vcetne LightDemod) v tomto snimku: -1 (auto) jen s presetem K (i Preset=0 s AutoPresetK),
 // ostatni hodnoty bez ohledu na preset. Preset se meni za behu z menu, proto po snimcich.
+static bool DlssPresetIsK() {
+    return g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K || (g_dlssPreset == 0 && g_cfg.autoPresetK);
+}
 static bool LightFixActive() {
     if (!g_cfg.lightFix) return false;
     if (!g_cfg.lightAuto) return true;
-    return g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K || (g_dlssPreset == 0 && g_cfg.autoPresetK);
+    return DlssPresetIsK();
 }
 static int g_lightFixLogged = -1;        // posledni zalogovany stav LightFixActive (auto: zmena presetu)
 static uint32_t g_hdrMode;               // vstup, se kterym feature skutecne bezi (BMSD_INPUT_*; LDR pri fallbacku)
@@ -993,6 +1032,21 @@ struct Light2Push {  // push konstanty light2.comp
 };
 static_assert(sizeof(Light2Push) <= 116, "Light2Push");
 static VkPipeline g_light2Pipe, g_light2ScPipe;
+// [dlaa] WeaponTrailFix (weapontrail.comp): vzdalenost pixelu od zbrane v ruce, R8 velikosti vstupu, stridave 0 / 1
+// (vazba 23). Bez volby se nevytvari nic (ani vazba a pipeline). Statistika slotu: pole 13, [10] = oznacene pixely,
+// [11] = pixely pasu u zbrane s MV zbrane.
+static VkPipeline g_wtPipe;
+static VkPipeline g_depthWtPipe;  // depthmin.comp WEAPON: min 3x3 bez pixelu zbrane v ruce (DepthMode=1 se zapnutou opravou)
+// WeaponTrailFix v tomto snimku: -1 (auto) jen s presetem K, stejne jako LightFixActive
+static bool WeaponTrailActive() { return g_cfg.weaponTrail && (!g_cfg.weaponTrailAuto || DlssPresetIsK()); }
+static int g_wtLogged = -1;       // posledni zalogovany stav WeaponTrailActive (auto: zmena presetu)
+static bool g_wtPipeOk, g_wtPending, g_wtOk, g_wtValid, g_wtInit;
+static OwnImg g_wtImg[2];
+static uint32_t g_wtPar;  // do ktereho obrazu se zapisuje tento snimek
+static float g_wtPrevJit[2];
+static bool g_wtSlotUsed[kSlots];
+static uint64_t g_wtPx, g_wtEdge;
+static uint32_t g_wtFrames, g_wtFramesMarked, g_wtPxMax;
 // [dlaa] LightDemod (demod.comp): mrizka bloku 8 x 8 px velikosti vstupu, RGBA16F (vazby 21 a 22)
 static VkPipeline g_demPipe, g_demOutPipe;
 static VkPipeline g_linDemPipe, g_linScDemPipe, g_alphaHdrDemPipe, g_alphaHdrScDemPipe;  // varianty DEM
@@ -1007,6 +1061,7 @@ struct DemPush {  // demod.comp
     int32_t radiusWide;  // polomer sirokeho okoli v blocich (LightDemodWide), 0 = vypnuto
     float ga;            // pruchod 256: vaha noveho prumeru sceny (1 = bez vyhlazeni)
     float gb;            // pruchod 256: podil urovne sceny v log2 (LightDemodGlobal)
+    float vmDepth;       // pruchod 1 s bitem 512: hloubka <= vmDepth = zbran v ruce (LightDemodWeapon)
 };
 static_assert(sizeof(DemPush) <= 116, "DemPush");
 static bool g_light2Ok, g_light2Pending, g_light2Valid, g_light2Init;
@@ -1588,7 +1643,8 @@ static bool InitCompute() {
     // Vazby 13 a 14 (pole 2, jas minuleho snimku pro ViewmodelCheck) zapisuje EnsureVmPrev, pouziva jen mv.comp.
     // Vazby 15 a 16 (pole 2, stav bloku pro LightHistoryFix) a 17 (jas bloku) zapisuje EnsureLightImg, pouziva jen
     // light.comp.
-    VkDescriptorSetLayoutBinding b[23] = {
+    // Vazba 23 (pole 2, WeaponTrailFix) jen se zapnutou volbou: zapisuje EnsureWeaponTrailImg, pouziva weapontrail.comp.
+    VkDescriptorSetLayoutBinding b[24] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1611,8 +1667,10 @@ static bool InitCompute() {
         {19, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {21, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-    VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 23, b};
+        {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                            g_cfg.weaponTrail ? 24u : 23u, b};
     if (vk.vkCreateDescriptorSetLayout(g_dev, &dlci, nullptr, &g_dsl) != VK_SUCCESS) return false;
     const VkDescriptorSetLayoutBinding bMv = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     const VkDescriptorSetLayoutCreateInfo dlciMv = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1,
@@ -1700,9 +1758,20 @@ static bool InitCompute() {
                   makePipe(kAlphaHdrScDemCompSpv, sizeof kAlphaHdrScDemCompSpv, &g_alphaHdrScDemPipe);
     if (!g_demPipeOk && g_cfg.lightDemod && g_cfg.lightFix) Log("WARN: shader demod.comp nebo obraz RGBA16F nejde - LightDemod nepobezi");
 
+    // [dlaa] WeaponTrailFix: jen se zapnutou volbou
+    if (g_cfg.weaponTrail) {
+        g_wtPipeOk = FormatHas(kReactFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+                     makePipe(kWeaponTrailCompSpv, sizeof kWeaponTrailCompSpv, &g_wtPipe);
+        if (!g_wtPipeOk) Log("WARN: shader weapontrail.comp nebo obraz R8 nejde - WeaponTrailFix nepobezi");
+        else if (g_depthFmtOk && !makePipe(kDepthMinWeaponCompSpv, sizeof kDepthMinWeaponCompSpv, &g_depthWtPipe)) {
+            g_depthWtPipe = VK_NULL_HANDLE;
+            Log("WARN: shader depthmin.comp (bez zbrane) nejde vytvorit - DepthMode=1 rozsiri do pozadi i zbran");
+        }
+    }
+
     // (+ 2 a 2 + 1: vazby 15, 16 a 17, LightHistoryFix; + 2 a 2 + 1: vazby 18, 19 a 20, metoda 1)
     VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + 2 + 2 + 2},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 + 4 + 2 + 2 + 1 + 2 + 1 + 2},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 + 4 + 2 + 2 + 1 + 2 + 1 + 2 + (g_cfg.weaponTrail ? 2u : 0u)},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     // 1 hlavni set + set 1 (MV) pro g_mvImg a 3 snapshoty FG
     VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 5, 3, ps};
@@ -1996,13 +2065,14 @@ static void DestroySized() {
     DestroyBig();
     for (OwnImg* o : {&g_mvImg, &g_outImg, &g_sharpImg, &g_depthImg, &g_reactImg, &g_vmPrev[0], &g_vmPrev[1],
                       &g_lightImg[0], &g_lightImg[1], &g_lightBlkImg, &g_light2Img[0], &g_light2Img[1], &g_light2BlkImg,
-                      &g_demImg[0], &g_demImg[1]})
+                      &g_demImg[0], &g_demImg[1], &g_wtImg[0], &g_wtImg[1]})
         DestroyOwn(*o);
     if (g_demOk) g_demPending = true;  // vazby 21 a 22: obrazy znovu pri dalsim pouziti (nova velikost)
     g_demOk = false;
     g_vmPrevOk = g_vmPrevValid = false;  // vazby 13 a 14 ted ukazuji na zrusene pohledy
     g_lightOk = g_lightValid = false;    // vazby 15 az 17 taky
     g_light2Ok = g_light2Valid = false;  // vazby 18 az 20 taky
+    g_wtOk = g_wtValid = false;          // vazba 23 taky
     g_depthImgOk = false;  // vazba 7 ted ukazuje na zruseny pohled; depthmin.comp bez g_depthImgOk nebezi
     g_reactImgOk = false;  // vazby 11 a 12 taky
     if (g_maskInView) vk.vkDestroyImageView(g_dev, g_maskInView, nullptr);
@@ -2135,7 +2205,28 @@ static bool CreateSized() {
     g_lightPending = g_lightPipeOk && g_cfg.lightFix != 0 && g_cfg.lightMethod != 1;
     g_light2Pending = g_light2PipeOk && ((g_cfg.lightFix != 0 && g_cfg.lightMethod != 0) || g_cfg.lightMeasure);
     g_demPending = g_demPipeOk && g_cfg.lightDemod && g_cfg.lightFix != 0;
+    g_wtPending = g_wtPipeOk && g_cfg.weaponTrail != 0;
     return true;
+}
+
+// [dlaa] WeaponTrailFix: 2 obrazy R8 velikosti vstupu (vzdalenost od zbrane v ruce, tento / minuly snimek). GPU v klidu.
+static void EnsureWeaponTrailImg() {
+    g_wtPending = false;
+    if (!MakeOwnImage(g_wtImg[0], kReactFormat, VK_IMAGE_USAGE_STORAGE_BIT, g_inW, g_inH) ||
+        !MakeOwnImage(g_wtImg[1], kReactFormat, VK_IMAGE_USAGE_STORAGE_BIT, g_inW, g_inH)) {
+        for (OwnImg& o : g_wtImg) DestroyOwn(o);
+        Log("WARN: obrazy pro WeaponTrailFix nejdou vytvorit - volba nepobezi");
+        return;
+    }
+    const VkDescriptorImageInfo wi[2] = {{VK_NULL_HANDLE, g_wtImg[0].view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, g_wtImg[1].view, VK_IMAGE_LAYOUT_GENERAL}};
+    const VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 23, 0, 2,
+                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wi};
+    vk.vkUpdateDescriptorSets(g_dev, 1, &w, 0, nullptr);
+    g_wtOk = true;
+    g_wtValid = false;
+    g_wtInit = true;
+    Log("WeaponTrailFix: 2 obrazy R8 %ux%u vytvoreny", g_inW, g_inH);
 }
 
 // [dlaa] LightDemod: 2 obrazy RGBA16F po bloku 8 x 8 px velikosti vstupu (mrizka L a mezivysledek rozmazani).
@@ -2596,6 +2687,29 @@ static void Light2StatsFlush() {
     g_l2Frames = g_l2FramesMarked = g_l2MarkFrames = g_l2PxMax = g_l2PxMaxTotal = g_l2OverArea = g_l2ExcMaxPm = 0;
 }
 
+// Pocitadlo WeaponTrailFix slotu s (fence signalizovana)
+static void CollectWeaponTrailStats(int s) {
+    if (!g_wtSlotUsed[s] || !g_objStatPtr) return;
+    g_wtSlotUsed[s] = false;
+    const uint32_t px = g_objStatPtr[(size_t)s * kObjStatPerSlot + 13 * kObjStatBuckets + 10];
+    ++g_wtFrames;
+    g_wtPx += px;
+    g_wtEdge += g_objStatPtr[(size_t)s * kObjStatPerSlot + 13 * kObjStatBuckets + 11];
+    if (px) ++g_wtFramesMarked;
+    g_wtPxMax = std::max(g_wtPxMax, px);
+}
+
+static void WeaponTrailStatsFlush() {
+    if (g_wtFrames)
+        Log("odkryto zpod zbrane (WeaponTrailFix=%d): snimku %u, bez historie DLSS prumer %.0f px, max %u px, snimku "
+            "s oznacenim %.1f %%, okraj %d px s MV zbrane prumer %.0f px",
+            g_cfg.weaponTrail, g_wtFrames, (double)g_wtPx / (double)g_wtFrames, g_wtPxMax,
+            100.0 * (double)g_wtFramesMarked / (double)g_wtFrames, g_cfg.weaponTrailEdge,
+            (double)g_wtEdge / (double)g_wtFrames);
+    g_wtPx = g_wtEdge = 0;
+    g_wtFrames = g_wtFramesMarked = g_wtPxMax = 0;
+}
+
 // Statistika MV objektu za interval do logu a do sdilene pameti (proxy ji pripise do radku "vykon"); pak vynulovat.
 static void ObjStatsFlush() {
     if (g_objFrames) {
@@ -2687,6 +2801,7 @@ static void TimingFlush(bool force) {
     ObjStatsFlush();
     LightStatsFlush();
     Light2StatsFlush();
+    WeaponTrailStatsFlush();
 }
 
 // Casy jednoho snimku (QPC je spolecny pro vsechny procesy, postQpc zapisuje proxy tesne pred SetEvent).
@@ -2712,6 +2827,7 @@ static void TimingCollectAll() {
             CollectObjStats(i);
             CollectLightStats(i);
             CollectLight2Stats(i);
+            CollectWeaponTrailStats(i);
         }
     TimingFlush(true);
 }
@@ -4930,6 +5046,389 @@ static void RmDumpWrite(VkFence fence, uint64_t N, bool fsr, bool maskUsed) {
 }
 
 // ---------------------------------------------------------------------------
+// Stabilizator po DLSS ([dlaa] Stabilize, vychozi -1 = auto): src\helper\stab.comp. Vlastni layout, sada a obrazy
+// (kruh P vystupu jako pole vrstev, pocitadlo shody, vystup) - s vypnutou volbou se nic z toho nevytvori ani nevola.
+// Jen pro finalni obraz RGBA8 (ne [bridge] HighPrecision) a 2..16 fazi jitteru.
+// ---------------------------------------------------------------------------
+#include "stab_comp.h"  // kStabCompSpv
+static DWORD g_gamePid;  // PID hry (nastavi wWinMain; jen pro vypinac stabilizatoru klavesou)
+static struct {
+    int on = -2, stillOnly = 1;      // on: -2 = nastaveni jeste nenacteno, -1 auto, 0 vypnuto, 1 vzdy
+    int moveOn = 0;                  // [dlaa] StabilizeMove (stabm_*.comp), stejne hodnoty
+    float moveAlpha = 0.2f, moveLo = 8.0f / 255.0f, moveHi = 20.0f / 255.0f, moveMax = 16.0f / 255.0f, moveStrength = 1.0f;
+    bool actStill = false, actMove = false, moveFailed = false;
+    int key = 0;                     // [dlaa] StabilizeKey: Alt + klavesa prepina za behu (0 = zadna)
+    bool live = true, keyDown = false;
+    float lo = 8.0f / 255.0f, hi = 20.0f / 255.0f, strength = 1.0f;
+    bool failed = false;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set[2] = {};
+    VkImageView inView[2] = {};
+    VkImage ring = VK_NULL_HANDLE;
+    VkDeviceMemory ringMem = VK_NULL_HANDLE;
+    VkImageView ringView = VK_NULL_HANDLE;
+    OwnImg cnt, out;
+    uint32_t w = 0, h = 0, layers = 0;
+    bool fresh = true;
+    uint32_t frame = 0, sinceReset = 0;
+    uint64_t lastN = 0;
+} g_stab;
+struct StabPush {
+    int32_t slot, phases, reset, pad;
+    float lo, hi, strength;
+};
+
+// Jednou za snimek: nacte nastaveni, vypinac za behu (Alt + StabilizeKey, jen kdyz je nastavena) a urci, co v tomto
+// snimku bezi. -1 = auto: jen DLSS s presetem L nebo M (K a FSR v rytmu fazi jitteru nekmitaji tolik, aby to stalo za pamet).
+static void StabUpdate(bool dlssLM, bool fsr) {
+    if (g_stab.on < -1) {
+        auto mode = [](const wchar_t* key, const wchar_t* def) {
+            const int v = (int)wcstol(IniStr(L"dlaa", key, def).c_str(), nullptr, 0);
+            return v < 0 ? -1 : v ? 1 : 0;
+        };
+        g_stab.on = mode(L"Stabilize", L"-1");
+        g_stab.lo = std::min(254.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeLow", L"8").c_str()))) / 255.0f;
+        g_stab.hi = std::max(g_stab.lo + 1.0f / 255.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeHigh", L"20").c_str()) / 255.0f);
+        g_stab.strength = std::min(1.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeStrength", L"1").c_str())));
+        g_stab.stillOnly = wcstol(IniStr(L"dlaa", L"StabilizeStill", L"1").c_str(), nullptr, 0) != 0 ? 1 : 0;
+        g_stab.key = (int)wcstol(IniStr(L"dlaa", L"StabilizeKey", L"0").c_str(), nullptr, 0) & 0xFF;
+        g_stab.moveOn = mode(L"StabilizeMove", L"-1");
+        g_stab.moveAlpha = std::min(1.0f, std::max(0.05f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveAlpha", L"0.2").c_str())));
+        g_stab.moveLo = std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveLow", L"8").c_str())) / 255.0f;
+        g_stab.moveHi = std::max(g_stab.moveLo + 1.0f / 255.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveHigh", L"20").c_str()) / 255.0f);
+        g_stab.moveMax = std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveMax", L"16").c_str())) / 255.0f;
+        g_stab.moveStrength = std::min(1.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveStrength", L"1").c_str())));
+        Log("config [dlaa] Stabilize=%d (-1 = auto: DLSS s presetem L / M) StabilizeLow=%.0f StabilizeHigh=%.0f StabilizeStrength=%.2f "
+            "StabilizeStill=%d StabilizeKey=0x%02X StabilizeMove=%d StabilizeMoveAlpha=%.2f StabilizeMoveLow=%.0f StabilizeMoveHigh=%.0f StabilizeMoveMax=%.0f",
+            g_stab.on, g_stab.lo * 255.0f, g_stab.hi * 255.0f, g_stab.strength, g_stab.stillOnly, g_stab.key, g_stab.moveOn, g_stab.moveAlpha, g_stab.moveLo * 255.0f, g_stab.moveHi * 255.0f, g_stab.moveMax * 255.0f);
+    }
+    if (g_stab.key && (g_stab.on || g_stab.moveOn)) {
+        const bool down = (GetAsyncKeyState(g_stab.key) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000);
+        if (down && !g_stab.keyDown) {
+            DWORD fp = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &fp);
+            if (fp == g_gamePid) {
+                g_stab.live = !g_stab.live;
+                Log("stabilizator: %s klavesou (Alt + 0x%02X)", g_stab.live ? "zapnut" : "vypnut", g_stab.key);
+            }
+        }
+        g_stab.keyDown = down;
+    }
+    const bool allow = g_stab.live && !fsr && !g_scIn;
+    const bool still = allow && !g_stab.failed && (g_stab.on == 1 || (g_stab.on < 0 && dlssLM));
+    const bool move = allow && !g_stab.moveFailed && (g_stab.moveOn == 1 || (g_stab.moveOn < 0 && dlssLM));
+    if (still != g_stab.actStill || move != g_stab.actMove)
+        Log("stabilizator: ve stoje %s, za pohybu %s (%s, preset %s)", still ? "zapnut" : "vypnut", move ? "zapnut" : "vypnut",
+            fsr ? "FSR" : "DLSS", dlssLM ? "L / M" : "jiny");
+    if (!still) g_stab.lastN = 0;   // po zapnuti: N != lastN + 1 -> kruh od zacatku
+    g_stab.actStill = still;
+    g_stab.actMove = move;
+}
+
+static void StabDestroyImages() {
+    if (g_stab.ringView) vk.vkDestroyImageView(g_dev, g_stab.ringView, nullptr);
+    if (g_stab.ring) vk.vkDestroyImage(g_dev, g_stab.ring, nullptr);
+    if (g_stab.ringMem) vk.vkFreeMemory(g_dev, g_stab.ringMem, nullptr);
+    g_stab.ringView = VK_NULL_HANDLE;
+    g_stab.ring = VK_NULL_HANDLE;
+    g_stab.ringMem = VK_NULL_HANDLE;
+    DestroyOwn(g_stab.cnt);
+    DestroyOwn(g_stab.out);
+    g_stab.w = g_stab.h = g_stab.layers = 0;
+}
+
+// Pripravi pipeline, obrazy velikosti W x H s P vrstvami a sadu pro dany vstupni pohled. false = nejde (trvale).
+static bool StabEnsure(uint32_t P, VkImageView inView, int which) {
+    const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    if (!g_stab.pipe) {
+        const VkDescriptorSetLayoutBinding b[4] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        const VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b};
+        const VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(StabPush)};
+        if (!FormatHas(fmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !FormatHas(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ||
+            vk.vkCreateDescriptorSetLayout(g_dev, &dlci, nullptr, &g_stab.dsl) != VK_SUCCESS)
+            return false;
+        const VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_stab.dsl, 1, &pcr};
+        if (vk.vkCreatePipelineLayout(g_dev, &plci, nullptr, &g_stab.layout) != VK_SUCCESS) return false;
+        VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof kStabCompSpv, kStabCompSpv};
+        VkShaderModule sm = VK_NULL_HANDLE;
+        if (vk.vkCreateShaderModule(g_dev, &smci, nullptr, &sm) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main"};
+        cpci.layout = g_stab.layout;
+        const VkResult r = vk.vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &g_stab.pipe);
+        vk.vkDestroyShaderModule(g_dev, sm, nullptr);
+        if (r != VK_SUCCESS) return false;
+        const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8};
+        const VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 1, &ps};
+        if (vk.vkCreateDescriptorPool(g_dev, &dpci, nullptr, &g_stab.pool) != VK_SUCCESS) return false;
+        const VkDescriptorSetLayout l2[2] = {g_stab.dsl, g_stab.dsl};
+        const VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_stab.pool, 2, l2};
+        if (vk.vkAllocateDescriptorSets(g_dev, &dsai, g_stab.set) != VK_SUCCESS) return false;
+    }
+    bool rewrite = g_stab.inView[which] != inView;
+    if (g_stab.w != g_w || g_stab.h != g_h || g_stab.layers != P) {
+        DeviceWaitIdleLocked();
+        StabDestroyImages();
+        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = fmt;
+        ci.extent = {g_w, g_h, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = P;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vk.vkCreateImage(g_dev, &ci, nullptr, &g_stab.ring) != VK_SUCCESS) return false;
+        VkMemoryRequirements req = {};
+        vk.vkGetImageMemoryRequirements(g_dev, g_stab.ring, &req);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, DeviceLocalType(req.memoryTypeBits)};
+        if (ai.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g_dev, &ai, nullptr, &g_stab.ringMem) != VK_SUCCESS ||
+            vk.vkBindImageMemory(g_dev, g_stab.ring, g_stab.ringMem, 0) != VK_SUCCESS)
+            return false;
+        VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = g_stab.ring;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        vci.format = fmt;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, P};
+        if (vk.vkCreateImageView(g_dev, &vci, nullptr, &g_stab.ringView) != VK_SUCCESS) return false;
+        if (!MakeOwnImage(g_stab.cnt, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, g_w, g_h) ||
+            !MakeOwnImage(g_stab.out, fmt, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, g_w, g_h))
+            return false;
+        g_stab.w = g_w;
+        g_stab.h = g_h;
+        g_stab.layers = P;
+        g_stab.fresh = true;
+        g_stab.sinceReset = 0;
+        g_stab.inView[0] = g_stab.inView[1] = VK_NULL_HANDLE;
+        rewrite = true;
+        Log("stabilizator: obrazy %ux%u, kruh %u vrstev (%.0f MB), prah %.0f..%.0f / 255", g_w, g_h, P,
+            (double)req.size / 1048576.0, g_stab.lo * 255.0f, g_stab.hi * 255.0f);
+    }
+    if (rewrite) {
+        if (g_stab.inView[which]) DeviceWaitIdleLocked();   // sada muze byt v rozpracovanem snimku
+        const VkDescriptorImageInfo ii[4] = {{VK_NULL_HANDLE, inView, VK_IMAGE_LAYOUT_GENERAL},
+                                             {VK_NULL_HANDLE, g_stab.ringView, VK_IMAGE_LAYOUT_GENERAL},
+                                             {VK_NULL_HANDLE, g_stab.cnt.view, VK_IMAGE_LAYOUT_GENERAL},
+                                             {VK_NULL_HANDLE, g_stab.out.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet wr[4];
+        for (uint32_t i = 0; i < 4; ++i)
+            wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_stab.set[which], i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], nullptr, nullptr};
+        vk.vkUpdateDescriptorSets(g_dev, 4, wr, 0, nullptr);
+        g_stab.inView[which] = inView;
+    }
+    return true;
+}
+
+// Prida pruchod za finalni obraz (GENERAL, naposledy zapsany compute shaderem). Vraci novy finalni obraz, nebo puvodni.
+static VkImage StabPass(VkCommandBuffer cmd, VkImage finalImg, uint64_t N, bool reset) {
+    const uint32_t P = g_sh->jitterPhases;
+    if (g_scIn || P < 2 || P > 16 || (finalImg != g_outImg.img && finalImg != g_sharpImg.img)) {
+        static bool s_said;
+        if (!s_said) Log("stabilizator: vynechan (finalni obraz RGBA16F, nebo %u fazi jitteru mimo 2..16)", P);
+        s_said = true;
+        return finalImg;
+    }
+    const int which = finalImg == g_sharpImg.img ? 1 : 0;
+    if (!StabEnsure(P, which ? g_sharpImg.view : g_outImg.view, which)) {
+        g_stab.failed = true;
+        StabDestroyImages();
+        Log("WARN: stabilizator: priprava selhala (pamet GPU?), bezi se bez nej");
+        return finalImg;
+    }
+    if (reset || N != g_stab.lastN + 1) g_stab.sinceReset = 0;   // strih / vynechany snimek mostu: historie neplati
+    g_stab.lastN = N;
+    const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL, from = g_stab.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : GEN;
+    VkImageMemoryBarrier b[4] = {
+        IB(finalImg, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN),
+        IB(g_stab.ring, COLOR, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, from, GEN),
+        IB(g_stab.cnt.img, COLOR, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, from, GEN),
+        IB(g_stab.out.img, COLOR, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
+    b[1].subresourceRange.layerCount = P;
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 4, b);
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.pipe);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.layout, 0, 1, &g_stab.set[which], 0, nullptr);
+    const StabPush sp = {(int32_t)(g_stab.frame % P), (int32_t)P, g_stab.sinceReset < P ? 1 : 0, 0, g_stab.lo, g_stab.hi, g_stab.strength};
+    vk.vkCmdPushConstants(cmd, g_stab.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
+    vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
+    ++g_stab.frame;
+    if (g_stab.sinceReset < 0x7fffffffu) ++g_stab.sinceReset;
+    g_stab.fresh = false;
+    return g_stab.out.img;
+}
+
+// ---------------------------------------------------------------------------
+// Stabilizator za pohybu ([dlaa] StabilizeMove, vychozi -1 = auto: presety L a M): stabm_a.comp (bunky 8 px: nizke frekvence, EMA
+// s reprojekci podle MV snimku, odmitnuti pri velkem rozdilu) + stabm_b.comp (oprava do obrazu). Vlastni layouty,
+// obrazy a sady po slotech snimku (sada slotu se prepisuje az po dobehnuti jeho fence). Bez volby se nic nevytvori.
+// ---------------------------------------------------------------------------
+#include "stabm_a_comp.h"  // kStabmACompSpv
+#include "stabm_b_comp.h"  // kStabmBCompSpv
+static struct {
+    VkDescriptorSetLayout dslA = VK_NULL_HANDLE, dslB = VK_NULL_HANDLE;
+    VkPipelineLayout layA = VK_NULL_HANDLE, layB = VK_NULL_HANDLE;
+    VkPipeline pipeA = VK_NULL_HANDLE, pipeB = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet setA[kSlots] = {}, setB[kSlots] = {};
+    VkSampler smp = VK_NULL_HANDLE;
+    OwnImg S[2], C, out;
+    uint32_t w = 0, h = 0, par = 0;
+    bool fresh = true;
+    uint64_t lastN = 0;
+} g_stm;
+struct StabmPushA {
+    float mvToOut[2], outToMv[2], alpha, lo, hi, maxc;
+    int32_t reset;
+    float vmDepth;
+};
+struct StabmPushB {
+    float strength;
+    int32_t pad;
+};
+
+static bool StabMoveEnsure() {
+    const VkFormat lf = VK_FORMAT_R16G16B16A16_SFLOAT, fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    if (!g_stm.pipeB) {
+        if (!FormatHas(lf, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) return false;
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (vk.vkCreateSampler(g_dev, &sci, nullptr, &g_stm.smp) != VK_SUCCESS) return false;
+        const VkShaderStageFlags CS = VK_SHADER_STAGE_COMPUTE_BIT;
+        const VkDescriptorSetLayoutBinding ba[6] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, CS, nullptr},
+                                                    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, CS, nullptr},
+                                                    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, CS, nullptr},
+                                                    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, CS, nullptr},
+                                                    {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, CS, nullptr},
+                                                    {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, CS, nullptr}};
+        const VkDescriptorSetLayoutBinding bb[3] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, CS, nullptr},
+                                                    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, CS, nullptr},
+                                                    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, CS, nullptr}};
+        const VkDescriptorSetLayoutCreateInfo la = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, ba};
+        const VkDescriptorSetLayoutCreateInfo lb = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bb};
+        if (vk.vkCreateDescriptorSetLayout(g_dev, &la, nullptr, &g_stm.dslA) != VK_SUCCESS ||
+            vk.vkCreateDescriptorSetLayout(g_dev, &lb, nullptr, &g_stm.dslB) != VK_SUCCESS)
+            return false;
+        const VkPushConstantRange pa = {CS, 0, sizeof(StabmPushA)}, pb = {CS, 0, sizeof(StabmPushB)};
+        const VkPipelineLayoutCreateInfo pla = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_stm.dslA, 1, &pa};
+        const VkPipelineLayoutCreateInfo plb = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_stm.dslB, 1, &pb};
+        if (vk.vkCreatePipelineLayout(g_dev, &pla, nullptr, &g_stm.layA) != VK_SUCCESS ||
+            vk.vkCreatePipelineLayout(g_dev, &plb, nullptr, &g_stm.layB) != VK_SUCCESS)
+            return false;
+        auto mk = [](const uint32_t* code, size_t size, VkPipelineLayout lay, VkPipeline* out) {
+            VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, size, code};
+            VkShaderModule sm = VK_NULL_HANDLE;
+            if (vk.vkCreateShaderModule(g_dev, &smci, nullptr, &sm) != VK_SUCCESS) return false;
+            VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main"};
+            cpci.layout = lay;
+            const VkResult r = vk.vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, out);
+            vk.vkDestroyShaderModule(g_dev, sm, nullptr);
+            return r == VK_SUCCESS;
+        };
+        const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * kSlots}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kSlots}};
+        const VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2 * kSlots, 2, ps};
+        if (vk.vkCreateDescriptorPool(g_dev, &dpci, nullptr, &g_stm.pool) != VK_SUCCESS) return false;
+        for (int i = 0; i < kSlots; ++i) {
+            const VkDescriptorSetAllocateInfo aa = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_stm.pool, 1, &g_stm.dslA};
+            const VkDescriptorSetAllocateInfo ab = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_stm.pool, 1, &g_stm.dslB};
+            if (vk.vkAllocateDescriptorSets(g_dev, &aa, &g_stm.setA[i]) != VK_SUCCESS ||
+                vk.vkAllocateDescriptorSets(g_dev, &ab, &g_stm.setB[i]) != VK_SUCCESS)
+                return false;
+        }
+        if (!mk(kStabmACompSpv, sizeof kStabmACompSpv, g_stm.layA, &g_stm.pipeA) ||
+            !mk(kStabmBCompSpv, sizeof kStabmBCompSpv, g_stm.layB, &g_stm.pipeB))
+            return false;
+    }
+    if (g_stm.w != g_w || g_stm.h != g_h) {
+        DeviceWaitIdleLocked();
+        for (OwnImg* o : {&g_stm.S[0], &g_stm.S[1], &g_stm.C, &g_stm.out}) DestroyOwn(*o);
+        const uint32_t cw = (g_w + 7) / 8, ch = (g_h + 7) / 8;
+        const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (!MakeOwnImage(g_stm.S[0], lf, u, cw, ch) || !MakeOwnImage(g_stm.S[1], lf, u, cw, ch) || !MakeOwnImage(g_stm.C, lf, u, cw, ch) ||
+            !MakeOwnImage(g_stm.out, fmt, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, g_w, g_h))
+            return false;
+        g_stm.w = g_w;
+        g_stm.h = g_h;
+        g_stm.fresh = true;
+        Log("stabilizator pohybu: bunky %ux%u (obraz %ux%u), alfa %.2f, prah %.0f..%.0f, oprava nejvys %.0f / 255", cw, ch, g_w, g_h,
+            g_stab.moveAlpha, g_stab.moveLo * 255.0f, g_stab.moveHi * 255.0f, g_stab.moveMax * 255.0f);
+    }
+    return true;
+}
+
+// finalImg / finalView: obraz v GENERAL naposledy zapsany compute shaderem; MV snimku (g_mvCur) je v SHADER_READ_ONLY.
+static VkImage StabMovePass(VkCommandBuffer cmd, VkImage finalImg, VkImageView finalView, uint64_t N, bool reset, int slot) {
+    if (g_scIn || !g_mvCur || !g_mvCur->view || !finalView || !g_depthInView) return finalImg;
+    if (!StabMoveEnsure()) {
+        g_stab.moveFailed = true;
+        for (OwnImg* o : {&g_stm.S[0], &g_stm.S[1], &g_stm.C, &g_stm.out}) DestroyOwn(*o);
+        g_stm.w = g_stm.h = 0;
+        Log("WARN: stabilizator pohybu: priprava selhala (pamet GPU?), bezi se bez nej");
+        return finalImg;
+    }
+    const bool rst = reset || g_stm.fresh || N != g_stm.lastN + 1;
+    g_stm.lastN = N;
+    const uint32_t rd = g_stm.par, wr = g_stm.par ^ 1u;
+    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL, SRO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkDescriptorImageInfo ia[6] = {{VK_NULL_HANDLE, finalView, GEN}, {g_stm.smp, g_mvCur->view, SRO}, {g_stm.smp, g_stm.S[rd].view, GEN},
+                                         {VK_NULL_HANDLE, g_stm.S[wr].view, GEN}, {VK_NULL_HANDLE, g_stm.C.view, GEN},
+                                         {g_stm.smp, g_depthInView, SRO}};   // hloubka je do bariery "post" v SHADER_READ_ONLY
+    const VkDescriptorImageInfo ib[3] = {{VK_NULL_HANDLE, finalView, GEN}, {g_stm.smp, g_stm.C.view, GEN}, {VK_NULL_HANDLE, g_stm.out.view, GEN}};
+    const VkDescriptorType ta[6] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+    const VkDescriptorType tb[3] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    VkWriteDescriptorSet w[9];
+    for (uint32_t i = 0; i < 6; ++i) w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_stm.setA[slot], i, 0, 1, ta[i], &ia[i], nullptr, nullptr};
+    for (uint32_t i = 0; i < 3; ++i) w[6 + i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_stm.setB[slot], i, 0, 1, tb[i], &ib[i], nullptr, nullptr};
+    vk.vkUpdateDescriptorSets(g_dev, 9, w, 0, nullptr);
+    const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkAccessFlags RW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    const VkImageLayout from = g_stm.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : GEN;
+    VkImageMemoryBarrier b[5] = {IB(finalImg, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN),
+                                 IB(g_stm.S[rd].img, COLOR, RW, VK_ACCESS_SHADER_READ_BIT, from, GEN),
+                                 IB(g_stm.S[wr].img, COLOR, RW, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN),
+                                 IB(g_stm.C.img, COLOR, RW, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN),
+                                 IB(g_stm.out.img, COLOR, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 5, b);
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.pipeA);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.layA, 0, 1, &g_stm.setA[slot], 0, nullptr);
+    const float sx = (float)g_w / (float)std::max(1u, g_rW), sy = (float)g_h / (float)std::max(1u, g_rH);
+    const StabmPushA pa = {{sx, sy}, {1.0f / sx, 1.0f / sy}, g_stab.moveAlpha, g_stab.moveLo, g_stab.moveHi, g_stab.moveMax, rst ? 1 : 0, g_cfg.viewmodelDepth};
+    vk.vkCmdPushConstants(cmd, g_stm.layA, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pa, &pa);
+    const uint32_t cw = (g_w + 7) / 8, ch = (g_h + 7) / 8;
+    vk.vkCmdDispatch(cmd, (cw + 7) / 8, (ch + 7) / 8, 1);
+    VkImageMemoryBarrier cb = IB(g_stm.C.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN);
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cb);
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.pipeB);
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.layB, 0, 1, &g_stm.setB[slot], 0, nullptr);
+    const StabmPushB pb = {g_stab.moveStrength, 0};
+    vk.vkCmdPushConstants(cmd, g_stm.layB, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pb, &pb);
+    vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
+    g_stm.par = wr;
+    g_stm.fresh = false;
+    return g_stm.out.img;
+}
+
+// Uvolni obrazy stabilizatoru, ktery v tomto snimku nebezi (preset K, FSR, vypnuto): bez nej zadna pamet navic.
+static void StabmRelease() {
+    if (!g_stm.w) return;
+    DeviceWaitIdleLocked();
+    for (OwnImg* o : {&g_stm.S[0], &g_stm.S[1], &g_stm.C, &g_stm.out}) DestroyOwn(*o);
+    g_stm.w = g_stm.h = 0;
+    g_stm.fresh = true;
+}
+
+// ---------------------------------------------------------------------------
 // Snimek
 // ---------------------------------------------------------------------------
 static bool ProcessFrame(uint64_t N, uint32_t mode) {
@@ -4949,6 +5448,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         CollectObjStats(s);
         CollectLightStats(s);
         CollectLight2Stats(s);
+        CollectWeaponTrailStats(s);
     }
     TimingFlush(false);
     const uint32_t EXT = VK_QUEUE_FAMILY_EXTERNAL;
@@ -4997,11 +5497,22 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         if (g_vmPrevPending && dlaa && DrainGpu("obrazy mereni MV zbrane")) EnsureVmPrev();
         if (g_lightPending && dlaa && !fsrOn && DrainGpu("obrazy LightHistoryFix")) EnsureLightImg();
         if (g_light2Pending && dlaa && DrainGpu("obrazy LightHistoryFix (metoda 1)")) EnsureLight2Img();
-        if (g_demPending && dlaa && DrainGpu("obrazy LightDemod")) EnsureDemImg();
+        if (g_demPending && dlaa && !fsrOn && DrainGpu("obrazy LightDemod")) EnsureDemImg();
+        if (g_wtPending && dlaa && !fsrOn && WeaponTrailActive() && DrainGpu("obrazy WeaponTrailFix")) EnsureWeaponTrailImg();
     }
     const bool depthSubOff = sub && depthReq != BMSD_DEPTH_RAW;
     const uint32_t depthMode = g_depthImgOk && !sub ? depthReq : BMSD_DEPTH_RAW;
     const bool depthPass = dlaa && depthMode != BMSD_DEPTH_RAW;
+    // [dlaa] WeaponTrailFix: min 3x3 bez pixelu zbrane (zbran si necha svou hloubku a do pozadi se nerozsiri). Podle
+    // volby a presetu, ne podle toho, zda oprava bezi prave v tomto snimku - zdroj hloubky se nesmi stridat.
+    const bool depthNoWeapon = depthPass && depthMode == BMSD_DEPTH_MIN3 && !fsrOn && g_depthWtPipe && g_wtPipeOk &&
+                               WeaponTrailActive();
+    if (dlaa && !fsrOn && g_cfg.weaponTrail && (int)WeaponTrailActive() != g_wtLogged) {
+        g_wtLogged = (int)WeaponTrailActive();
+        Log("WeaponTrailFix%s: preset %s - oprava %s", g_cfg.weaponTrailAuto ? " auto" : "",
+            g_dlssPreset ? PresetName(g_dlssPreset).c_str() : "K (vychozi)",
+            g_wtLogged ? "zapnuta" : "vypnuta (jen preset K)");
+    }
     const uint32_t depthLogKey = depthReq | (depthSubOff ? 0x100u : 0u);
     if (depthLogKey != g_loggedDepthMode) {
         g_loggedDepthMode = depthLogKey;
@@ -5030,8 +5541,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             g_loggedMask = key;
         }
     }
-    const bool depthChanged = dlaa && depthMode != g_lastDepthMode;
-    if (dlaa) g_lastDepthMode = depthMode;
+    const uint32_t depthKey = depthMode | (depthNoWeapon ? 0x100u : 0u);
+    const bool depthChanged = dlaa && depthKey != g_lastDepthMode;
+    if (dlaa) g_lastDepthMode = depthKey;
     // Filtr zmenseni (Alt+F1) jen jina push konstanta; pocet fazi jitteru (Alt+F2 nebo auto podle S): jina sekvence
     // jitteru -> reset historie DLSS. 0 = proxy pocet neposila.
     const uint32_t downFilter = g_sh->downsampleFilter < BMSD_DOWN_COUNT ? g_sh->downsampleFilter : g_cfg.downsampleFilter;
@@ -5236,7 +5748,12 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         const bool light2Mark = light2Act && lightFixNow && g_cfg.lightMethod != 0 && !fsrOn && !fgCopiesMv &&
                                 g_light2Valid && !reset;
         if (!light2Act) g_light2Valid = false;
-        const bool waterSplit = (waterMv || lightOn || light2Mark) && g_mvCur != &g_mvImg;
+        // [dlaa] WeaponTrailFix (weapontrail.comp): pozadi odkryte zpod zbrane v ruce dostane v MV pro DLSS MV mimo obraz.
+        // Generator snimku znacku dostat nesmi (stejne jako u hladiny a svetla): MV se pocitaji dvakrat (waterSplit), se
+        // snapshotem, ktery si MV kopiruje z g_mvImg, volba v tom snimku nebezi.
+        const bool wtOn = g_wtOk && WeaponTrailActive() && dlaa && !fsrOn && camOk && !fgCopiesMv;
+        if (!wtOn) g_wtValid = false;  // vzdalenosti minuleho snimku pak neplati
+        const bool waterSplit = (waterMv || lightOn || light2Mark || wtOn) && g_mvCur != &g_mvImg;
         const OwnImg* mvUp = waterSplit ? &g_mvImg : g_mvCur;
         VkImageMemoryBarrier pre[12] = {
             IB(in.img, in.aspect, 0, VK_ACCESS_SHADER_READ_BIT, GEN, SRO),
@@ -5467,8 +5984,63 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                     waterSplit ? ", generator snimku MV kamery: MV se pocitaji dvakrat" : "");
             }
         }
-        if (objOn || lightOn) {
-            // Pocitadla (atomiky mv.comp a light.comp) -> cteni na CPU po fence slotu: fence sama zapisy zarizeni pro hosta
+        if (wtOn) {
+            // WeaponTrailFix: vzdalenosti tohoto snimku do g_wtImg[par], podle minulych (g_wtImg[par ^ 1]) oznaceni v obrazu
+            // MV pro DLSS (g_mvImg, set 1 = g_mvSet). Po resetu historie nebo bez minuleho snimku jen zapis vzdalenosti.
+            const bool mark = g_wtValid && !reset;
+            const VkImageLayout from = g_wtInit ? VK_IMAGE_LAYOUT_UNDEFINED : GEN;
+            VkImageMemoryBarrier wb[3] = {
+                IB(g_mvImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   GEN, GEN),
+                IB(g_wtImg[g_wtPar].img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, from, GEN),
+                IB(g_wtImg[g_wtPar ^ 1u].img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, from, GEN)};
+            PB(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 3, wb);
+            struct {  // weapontrail.comp
+                float size[2], jitter[2], prevJitter[2];
+                float vmDepth;
+                int32_t radius;
+                uint32_t flags, statIdx;
+                float edge;
+            } wp = {};
+            static_assert(sizeof wp == 44, "weapontrail push");
+            wp.size[0] = (float)g_rW;
+            wp.size[1] = (float)g_rH;
+            wp.jitter[0] = g_sh->jitterX;
+            wp.jitter[1] = g_sh->jitterY;
+            wp.prevJitter[0] = g_wtPrevJit[0];
+            wp.prevJitter[1] = g_wtPrevJit[1];
+            wp.vmDepth = g_cfg.viewmodelDepth;
+            wp.radius = g_cfg.weaponTrail;
+            wp.flags = (g_wtPar ? 1u : 0u) | (mark ? 2u : 0u) | (g_cfg.weaponTrailEdgeVm ? 4u : 0u);
+            wp.edge = (float)g_cfg.weaponTrailEdge;
+            wp.statIdx = (uint32_t)s * kObjStatPerSlot + 13 * kObjStatBuckets + 10;
+            g_objStatPtr[wp.statIdx] = g_objStatPtr[wp.statIdx + 1] = 0;
+            g_wtSlotUsed[s] = mark;
+            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_wtPipe);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
+            vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof wp, &wp);
+            vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+            g_wtPar ^= 1u;
+            g_wtValid = true;
+            g_wtInit = false;
+            g_wtPrevJit[0] = g_sh->jitterX;
+            g_wtPrevJit[1] = g_sh->jitterY;
+            static int s_loggedWt = -1;
+            if (mark && s_loggedWt != (int)waterSplit) {
+                s_loggedWt = (int)waterSplit;
+                Log("WeaponTrailFix: bezi (%d px)%s", g_cfg.weaponTrail,
+                    waterSplit ? ", generator snimku MV kamery: MV se pocitaji dvakrat" : "");
+            }
+        } else if (g_wtOk && WeaponTrailActive() && dlaa && !fsrOn && fgCopiesMv) {
+            static bool s_loggedWtOff;
+            if (!s_loggedWtOff) {
+                s_loggedWtOff = true;
+                Log("WARN: WeaponTrailFix nebezi - generator snimku nema vlastni obraz MV");
+            }
+        }
+        if (objOn || lightOn || wtOn) {
+            // Pocitadla (atomiky mv.comp, light.comp a weapontrail.comp) -> cteni na CPU po fence slotu: fence sama zapisy zarizeni pro hosta
             // nezviditelni, je potreba bariera do HOST (pamet je HOST_COHERENT, vkInvalidate netreba)
             const VkMemoryBarrier hostRead = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                                               VK_ACCESS_HOST_READ_BIT};
@@ -5519,12 +6091,15 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_demPipe);
                 DemPush dmp = {1u, (int32_t)dgw, (int32_t)dgh, g_cfg.demodRadius, (int32_t)g_rW, (int32_t)g_rH,
                                (int32_t)g_outW, (int32_t)g_outH, demPw, g_cfg.demodWide, demGa,
-                               g_cfg.demodGlobal};
+                               g_cfg.demodGlobal, g_cfg.viewmodelDepth};
                 const VkMemoryBarrier dmb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-                const uint32_t blk = 1u | 32u | (g_scIn ? 64u : 0u) | (g_cfg.demodLinMean ? 128u : 0u);
+                // bit 512: pixely zbrane v ruce (DEPTH_IN, v SHADER_READ_ONLY od bariery "pre") mimo jas bloku
+                const uint32_t blk = 1u | 32u | (g_scIn ? 64u : 0u) | (g_cfg.demodLinMean ? 128u : 0u) |
+                                     (g_cfg.demodWeapon ? 512u : 0u);
                 // bloky z COLOR_IN, 2x (vodorovne + svisle), prumer pres cely obraz (LightDemodGlobal)
-                const uint32_t seq[6] = {blk, 2u, 4u, 2u, 4u, 256u};
+                const uint32_t last = 4u | (g_cfg.demodWeapon == 2 ? 1024u : 0u);  // bit 1024: vnitrek zbrane temer X = I
+                const uint32_t seq[6] = {blk, 2u, 4u, 2u, last, 256u};
                 const uint32_t nSeq = g_cfg.demodGlobal > 0.0f ? 6u : 5u;
                 for (uint32_t i = 0; i < nSeq; ++i) {
                     if (i) vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -5540,8 +6115,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 static bool s_loggedDem = false;
                 if (!s_loggedDem) {
                     s_loggedDem = true;
-                    Log("LightDemod: bezi (mrizka %ux%u, polomer %d px, sila %.2f, jas bloku %s)", dgw, dgh,
-                        g_cfg.demodRadius * 8, g_cfg.demodStrength, g_cfg.demodLinMean ? "log2 prumeru" : "prumer log2");
+                    Log("LightDemod: bezi (mrizka %ux%u, polomer %d px, sila %.2f, jas bloku %s%s)", dgw, dgh,
+                        g_cfg.demodRadius * 8, g_cfg.demodStrength, g_cfg.demodLinMean ? "log2 prumeru" : "prumer log2",
+                        g_cfg.demodWeapon == 2 ? ", zbran mimo L (2)" : g_cfg.demodWeapon ? ", zbran mimo L (1)" : "");
                 }
             }
             // COLOR_IN (sRGB) -> linearni RGBA16F pro DLSS. Na MV nezavisi (jiny vystup), bariera mezi nimi neni
@@ -5573,8 +6149,21 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             // DEPTH_IN (uz v SHADER_READ_ONLY z bariery "pre") -> R32F min 3x3 / konstanta 1.0 pro DLSS.
             // Jen cteni sdilene hloubky a zapis do vlastniho obrazu, bez zavislosti na predchozich dispatchich.
             // Push konstanta mode prepise zacatek MvPush az po jejich dispatchich (hodnoty uz zaznamenane).
-            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_depthPipe);
-            vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof depthMode, &depthMode);
+            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, depthNoWeapon ? g_depthWtPipe : g_depthPipe);
+            if (depthNoWeapon) {  // depthmin.comp WEAPON
+                const struct {
+                    uint32_t mode;
+                    float vm;
+                } dp = {depthMode, g_cfg.viewmodelDepth};
+                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dp, &dp);
+                static bool s_loggedNoWeapon;
+                if (!s_loggedNoWeapon) {
+                    s_loggedNoWeapon = true;
+                    Log("hloubka DLSS: min 3x3 bez zbrane v ruce (WeaponTrailFix)");
+                }
+            } else {
+                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof depthMode, &depthMode);
+            }
             vk.vkCmdDispatch(cmd, (g_inW + 7) / 8, (g_inH + 7) / 8, 1);
         }
         if (maskPass) {
@@ -5974,6 +6563,29 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             g_light2Valid = false;
         }
 
+        // Stabilizator po DLSS ([dlaa] Stabilize / StabilizeMove): jen DLSS, vychozi auto = presety L a M
+        if (dlaa && outReady && !mvDebug) {
+            StabUpdate(!fsrOn && (g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_L ||
+                                  g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_M), fsrOn);
+            if (g_stab.actStill) {
+                // jen se stojici kamerou: pri pohybu by se opakujici vzor (pletivo) posunuty o nasobek roztece shodl se
+                // snimkem stejne faze a zprumeroval by se
+                bool still = camOk;
+                for (int ci = 0; ci < 16 && still; ++ci)   // jakakoli zmena matice kamery nad 1e-5 (pomerne) = pohyb
+                    still = fabsf(g_sh->cam[ci] - g_sh->prevCam[ci]) <= 1e-5f * std::max(1.0f, fabsf(g_sh->cam[ci]));
+                finalImg = StabPass(cmd, finalImg, N, reset || (g_stab.stillOnly && !still));
+            } else if (g_stab.w) {
+                DeviceWaitIdleLocked();
+                StabDestroyImages();
+            }
+            if (g_stab.actMove) {
+                const VkImageView fv = finalImg == g_outImg.img ? g_outImg.view : finalImg == g_sharpImg.img ? g_sharpImg.view :
+                                       finalImg == g_stab.out.img ? g_stab.out.view : VK_NULL_HANDLE;
+                finalImg = StabMovePass(cmd, finalImg, fv, N, reset, s);
+            } else {
+                StabmRelease();
+            }
+        }
         // Vstupy zpet do GENERAL (pro predani DXVK), vystup (DLSS + alfa) ke kopirovani.
         // NGX po vyhodnoceni vraci obrazy do puvodnich stavu (Programming Guide 3.4).
         VkImageMemoryBarrier post[3];
@@ -6363,6 +6975,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {
         return 1;
     }
     g_sh = sh;
+    g_gamePid = (DWORD)pid;
     g_fgPresenter = sh->fgPresenter != 0;  // prezentace v tomto helperu (Frame Generation); pred InitVulkan
     if (g_fgPresenter) Log("proxy chce prezentaci v helperu (Frame Generation): swapchain, druha fronta, kanal presentu");
     swprintf(name, 128, L"Local\\bms_dlss_%lu_frame", pid);

@@ -70,11 +70,14 @@ foreach ($sh in @(@('mv', 'kMvCompSpv', 'mv', ''), @('alpha', 'kAlphaCompSpv', '
                   @('sharpen', 'kSharpenCompSpv', 'sharpen', ''),
                   @('fgsharp', 'kFgSharpCompSpv', 'fgsharp', ''),
                   @('uialpha', 'kUiAlphaCompSpv', 'uialpha', ''),
+                  @('fgvmdil', 'kFgVmDilCompSpv', 'fgvmdil', ''),
                   @('depthmin', 'kDepthMinCompSpv', 'depthmin', ''),
+                  @('depthmin', 'kDepthMinWeaponCompSpv', 'depthmin_weapon', '-DWEAPON'),
                   @('reactive', 'kReactiveCompSpv', 'reactive', ''),
                   @('light', 'kLightCompSpv', 'light', ''),
                   @('light2', 'kLight2CompSpv', 'light2', ''),
                   @('light2', 'kLight2ScCompSpv', 'light2_sc', '-DSC_OUT'),
+                  @('weapontrail', 'kWeaponTrailCompSpv', 'weapontrail', ''),
                   @('demod', 'kDemodCompSpv', 'demod', ''),
                   @('demod', 'kDemodOutCompSpv', 'demod_out', '-DDEM_OUT'),
                   @('linearize', 'kLinearizeDemCompSpv', 'linearize_dem', '-DDEM'),
@@ -90,7 +93,10 @@ foreach ($sh in @(@('mv', 'kMvCompSpv', 'mv', ''), @('alpha', 'kAlphaCompSpv', '
                   @('alpha', 'kAlphaHdrScCompSpv', 'alpha_hdr_sc', '-DHDR_IN -DSC_OUT'),
                   @('sharpen', 'kSharpenScCompSpv', 'sharpen_sc', '-DSC_OUT'),
                   @('downsample', 'kDownsampleHdrScCompSpv', 'downsample_hdr_sc', '-DHDR_IN -DSC_OUT'),
-                  @('downsample', 'kDownsampleSmallHdrScCompSpv', 'downsample_hdr_s_sc', '-DHDR_IN -DSC_OUT -DMAX_SRC=26'))) {
+                  @('downsample', 'kDownsampleSmallHdrScCompSpv', 'downsample_hdr_s_sc', '-DHDR_IN -DSC_OUT -DMAX_SRC=26'),
+                  # [dlaa] Stabilize / StabilizeMove
+                  @('stab', 'kStabCompSpv', 'stab', ''),
+                  @('stabm_a', 'kStabmACompSpv', 'stabm_a', ''), @('stabm_b', 'kStabmBCompSpv', 'stabm_b', ''))) {
     $src = "$root\src\helper\$($sh[0]).comp"
     $hdr = "$gen\$($sh[2])_comp.h"
     # (glslang pise jmeno souboru na stderr; pres cmd 2>&1, at to PowerShell nebere jako chybu)

@@ -1,0 +1,129 @@
+// bms-dlss: pozadi, ktere se odkrylo zpod zbrane v ruce, bez historie DLSS ([dlaa] WeaponTrailFix).
+//
+// Pri otaceni se zed posouva pod zbrani, ktera na obrazovce stoji. Pixel zdi, ktery byl v minulem snimku za zbrani,
+// ma podle MV v historii DLSS barvu zbrane. Preset K ji nekdy prijme (zed s podobnym jasem, jen jine barvy) a otisk
+// zbrane pak jede se zdi dal, v kazdem snimku jeden pruh. Takove pixely dostanou MV mimo obraz: DLSS pouzije jen
+// aktualni snimek (stejne jako u vodni hladiny a svitilny).
+//
+// Vystup DLSS ma okraj zbrane vyhlazeny, barva zbrane presahuje masku hloubky o 1 - 2 px. Proto se neuklada jen maska,
+// ale vzdalenost pixelu k nejblizsimu pixelu zbrane (do R = radius + 2 px), stridave do dvou obrazu R8. Zbran se
+// na obrazovce i sama hybe (houpani, strelba, vymena), minula poloha se proto bere z minuleho snimku.
+//
+// Pixel pozadi se oznaci, kdyz v minulem snimku (reprojekce podle MV, s jitterem obou snimku) lezel do radius px od
+// zbrane a ted je od ni aspon o 1.5 px dal nez tehdy. Diky druhe podmince se ve stoji a na hranach rovnobeznych
+// s pohybem neoznacuje nic (jinak by mel obrys zbrane trvale okraj bez vyhlazeni; jitter posouva masku do 1 px).
+//
+// Pas do edge px od soucasne zbrane (WeaponTrailEdge) se neoznacuje nikdy: patri vyhlazenemu obrysu. Bez toho zustavala
+// 2 - 3 px od obrysu prerusovana linka v barve zbrane. Co v pasu zustane spatne, oznaci dalsi snimek (radius >= edge + 1).
+//   bit 2 = 0: pixely pasu si nechaji MV pozadi,
+//   bit 2 = 1: pixel pasu, ktery byl v minulem snimku bliz ke zbrani nez ted, dostane MV nejblizsiho pixelu zbrane
+//     (WeaponTrailEdgeMode=1): historii bere z tehoz mista u obrysu, ne zpod zbrane.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uDepth;                // DEPTH_IN
+layout(set = 1, binding = 0, rg32f) uniform image2D uMV;     // MV pro DLSS (g_mvImg), cteni i zapis
+layout(std430, binding = 10) buffer Stats { uint v[]; } st;  // pocitadla
+layout(binding = 23, r8) uniform image2D uDist[2];           // vzdalenost od zbrane: n * 32 / 255, 1.0 = dal nez R
+
+layout(push_constant) uniform Push {
+    vec2 size;        // render v pixelech
+    vec2 jitter;      // jitter tohoto snimku (+x doprava, +y dolu)
+    vec2 prevJitter;  // jitter minuleho snimku
+    float vmDepth;    // hloubka <= vmDepth = zbran v ruce
+    int radius;       // 1..4 px
+    uint flags;       // bit 0 = zapis do uDist[1] a cteni uDist[0] (jinak naopak), bit 1 = minuly obraz plati, oznacovat,
+                      // bit 2 = pas u zbrane dostane MV zbrane
+    uint statIdx;     // pocitadla tohoto snimku: + 0 oznacene pixely, + 1 pixely pasu s MV zbrane
+    float edge;       // 0..4 px: pas kolem soucasne zbrane, ktery se neoznacuje
+} pc;
+
+const int HALO = 6;               // nejvetsi R (radius 4)
+const int SIDE = 8 + 2 * HALO;    // oblast skupiny s okrajem
+const int GATH = SIDE / 2;        // ctverice 2 x 2 na stranu
+const float FAR = 99.0;
+
+shared uint sRow[SIDE];  // bit x radku y = pixel zbrane
+shared uint sMarked, sEdge;
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    const ivec2 size = ivec2(pc.size);
+    const ivec2 org = ivec2(gl_WorkGroupID.xy) * 8 - HALO;
+    if (li < uint(SIDE)) sRow[li] = 0u;
+    if (li == 0u) sMarked = sEdge = 0u;
+    barrier();
+
+    // Zbran v oblasti skupiny: 10 x 10 ctveric pres textureGather, kazde vlakno 1 - 2
+    const vec2 ts = vec2(textureSize(uDepth, 0));
+    for (int k = int(li); k < GATH * GATH; k += 64) {
+        const ivec2 l = ivec2(k % GATH, k / GATH) * 2;
+        const ivec2 t = org + l;
+        if (t.x + 1 < 0 || t.y + 1 < 0 || t.x >= size.x || t.y >= size.y) continue;
+        const vec4 z = textureGather(uDepth, vec2(t + 1) / ts, 0);
+        // poradi textureGather: w = (0, 0), z = (1, 0), x = (0, 1), y = (1, 1)
+        const bvec4 w = lessThanEqual(z.wzxy, vec4(pc.vmDepth));
+        const bvec4 nz = greaterThan(z.wzxy, vec4(0.0));
+        const bool x0 = t.x >= 0, x1 = t.x + 1 < size.x, y0 = t.y >= 0, y1 = t.y + 1 < size.y;
+        const uint r0 = (w.x && nz.x && x0 && y0 ? 1u : 0u) | (w.y && nz.y && x1 && y0 ? 2u : 0u);
+        const uint r1 = (w.z && nz.z && x0 && y1 ? 1u : 0u) | (w.w && nz.w && x1 && y1 ? 2u : 0u);
+        if (r0 != 0u) atomicOr(sRow[l.y], r0 << uint(l.x));
+        if (r1 != 0u) atomicOr(sRow[l.y + 1], r1 << uint(l.x));
+    }
+    barrier();
+
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x < size.x && p.y < size.y) {
+        // vzdalenost k nejblizsimu pixelu zbrane do R px: v kazdem radku nejblizsi bit vlevo (vcetne) a vpravo
+        const int R = pc.radius + 2;
+        const ivec2 c = ivec2(gl_LocalInvocationID.xy) + HALO;
+        int best = R * R + 1;
+        ivec2 off = ivec2(0);  // k nejblizsimu pixelu zbrane
+        for (int dy = -R; dy <= R; ++dy) {
+            const uint row = sRow[c.y + dy];
+            if (row == 0u) continue;
+            const uint left = row & ((2u << uint(c.x)) - 1u);
+            const uint right = row >> uint(c.x);
+            int dx = 64;
+            if (left != 0u) dx = findMSB(left) - c.x;
+            if (right != 0u && findLSB(right) < abs(dx)) dx = findLSB(right);
+            if (dx * dx + dy * dy < best) {
+                best = dx * dx + dy * dy;
+                off = ivec2(dx, dy);
+            }
+        }
+        const float dc = best <= R * R ? sqrt(float(best)) : FAR;
+        const vec4 enc = vec4(dc >= FAR ? 1.0 : dc * (32.0 / 255.0), 0.0, 0.0, 0.0);
+        const bool par = (pc.flags & 1u) != 0u;
+        if (par) imageStore(uDist[1], p, enc);
+        else imageStore(uDist[0], p, enc);
+
+        if ((pc.flags & 2u) != 0u && dc > 0.5) {
+            const vec2 mv = imageLoad(uMV, p).xy;
+            // (voda, obrazovky a svetlo uz MV mimo obraz maji)
+            if (abs(mv.x) < pc.size.x && abs(mv.y) < pc.size.y) {
+                const ivec2 q = ivec2(floor(vec2(p) - pc.jitter + mv + pc.prevJitter + 0.5));
+                if (q.x >= 0 && q.y >= 0 && q.x < size.x && q.y < size.y) {
+                    const float dp = (par ? imageLoad(uDist[0], q).r : imageLoad(uDist[1], q).r) * (255.0 / 32.0);
+                    if (dc <= pc.edge) {
+                        if ((pc.flags & 4u) != 0u && dp < dc - 0.05) {
+                            // (pixely zbrane tento pruchod neprepisuje)
+                            const vec2 vm = imageLoad(uMV, p + off).xy;
+                            if (abs(vm.x) < pc.size.x && abs(vm.y) < pc.size.y) {
+                                imageStore(uMV, p, vec4(vm, 0.0, 0.0));
+                                atomicAdd(sEdge, 1u);
+                            }
+                        }
+                    } else if (dp <= sqrt(float(pc.radius * pc.radius + 1)) + 0.02 && dc >= dp + 1.5) {
+                        imageStore(uMV, p, vec4(-2.0 * pc.size, 0.0, 0.0));
+                        atomicAdd(sMarked, 1u);
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+    if (li == 0u && sMarked > 0u) atomicAdd(st.v[pc.statIdx], sMarked);
+    if (li == 0u && sEdge > 0u) atomicAdd(st.v[pc.statIdx + 1u], sEdge);
+}

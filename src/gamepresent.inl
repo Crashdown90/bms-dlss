@@ -151,6 +151,10 @@ static volatile LONG g_gpQualSeq;  // roste s kazdym oknem
 static volatile float g_gpQualPct; // % intervalu mimo 0,75-1,33 x median
 static volatile float g_gpQualMax; // nejdelsi interval (ms)
 static volatile float g_gpQualMed; // median intervalu (ms)
+// Rytmus za interval statistiky (~5 s) pro samokontrolu SC_NOGENRHY
+static volatile LONG g_gpRySeq, g_gpRyN;
+static volatile float g_gpRyMed, g_gpRyP99, g_gpRyLong;  // median, p99 (ms), % intervalu nad 1,33 x median
+static volatile LONGLONG g_gpRyFrom;                     // zacatek intervalu (QPC)
 // v103k: rytmus podle skutecneho casu, kdy obraz muze na displej: pozdejsi z volani present a konce kopie na GPU (casova
 // znacka). Interval volani present na CPU (g_gpIvBuf) pri plnem GPU neukaze, ze kopie jeste ceka.
 static volatile double g_abOutCap;  // [debug] AbPlan oN: strop vystupu (napodobeni RTSS / V-Sync v ovladaci)
@@ -1579,6 +1583,13 @@ void GpStats() {
             if (v < 0.75 * ivMed) ++ivShort;
             else if (v > 1.33 * ivMed) ++ivLong;
         }
+        g_gpRyMed = (float)ivMed;
+        g_gpRyP99 = (float)ivP99;
+        g_gpRyLong = 100.0f * (float)ivLong / (float)n;
+        g_gpRyN = (LONG)n;
+        g_gpRyFrom = g_gpStatQpc;
+        MemoryBarrier();
+        ++g_gpRySeq;
     }
     g_gpIvBuf.clear();
     if (g_gpStShown || g_gpStSkip || g_gpStNoWnd)

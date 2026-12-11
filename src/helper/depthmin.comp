@@ -5,6 +5,8 @@
 //   mode 1: minimum hardwarove hloubky v okoli 3x3 (nejblizsi povrch; D3D9 neinvertovana, 0 = near,
 //           1 = far), na okrajich obrazu se souradnice orezavaji (clamp),
 //   mode 2: diagnostika - vsude 1.0 (far).
+// Varianta WEAPON ([dlaa] WeaponTrailFix, jen mode 1): pixely zbrane v ruce (0 < hloubka <= vm) se do minima nepocitaji
+// a samy si nechaji svou hloubku. Zbran se tak nerozsiri do pozadi, ktere ma jiny pohyb; jinde stejny vysledek.
 // Motion vektory (mv.comp) dal ctou puvodni hloubku.
 #version 450
 
@@ -15,6 +17,9 @@ layout(binding = 7, r32f) uniform writeonly image2D uOut;  // hloubka pro DLSS
 
 layout(push_constant) uniform Push {
     uint mode;  // 1 = min 3x3, 2 = konstanta 1.0
+#ifdef WEAPON
+    float vm;   // hloubka <= vm = zbran v ruce
+#endif
 } pc;
 
 void main() {
@@ -22,10 +27,24 @@ void main() {
     ivec2 size = imageSize(uOut);
     if (p.x >= size.x || p.y >= size.y) return;
     float d = 1.0;
+#ifdef WEAPON
+    const float c = texelFetch(uDepth, p, 0).r;
+    if (c > 0.0 && c <= pc.vm) {
+        d = c;
+    } else {
+        ivec2 hi = size - 1;
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x) {
+                const float z = texelFetch(uDepth, clamp(p + ivec2(x, y), ivec2(0), hi), 0).r;
+                if (!(z > 0.0 && z <= pc.vm)) d = min(d, z);
+            }
+    }
+#else
     if (pc.mode == 1u) {
         ivec2 hi = size - 1;
         for (int y = -1; y <= 1; ++y)
             for (int x = -1; x <= 1; ++x) d = min(d, texelFetch(uDepth, clamp(p + ivec2(x, y), ivec2(0), hi), 0).r);
     }
+#endif
     imageStore(uOut, p, vec4(d, 0.0, 0.0, 0.0));
 }

@@ -1,0 +1,44 @@
+// bms-dlss: okraj zbrane v ruce pro DLSS-G ([fg] DlssgWeaponEdge). Vyhlazeny okraj zbrane (castecne kryti) lezi
+// 1 - 2 px vne pixelu s hloubkou zbrane: ma barvu zbrane, ale hloubku a MV pozadi, a generator ho odveze s pozadim
+// (tenka cara rovnobezna s obrysem). Pixelum pozadi do vzdalenosti r px od zbrane se proto da MV (a volitelne
+// hloubka) nejblizsiho pixelu zbrane. Jen pro vstupy DLSS-G, upscaler dostava puvodni MV a hloubku.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uDepth;   // snapshot hloubky
+layout(binding = 1) uniform sampler2D uMv;      // snapshot MV (RG32F)
+layout(binding = 2, rg32f) uniform writeonly image2D uMvOut;
+layout(binding = 3, r32f) uniform writeonly image2D uDepthOut;
+
+layout(push_constant) uniform Push {
+    float vm;    // hloubka <= vm = zbran v ruce
+    int radius;  // 1..4 px
+    ivec2 size;  // platna oblast (sub-rect renderu)
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 full = imageSize(uMvOut);
+    if (p.x >= full.x || p.y >= full.y) return;
+    float d = texelFetch(uDepth, p, 0).r;
+    vec2 mv = texelFetch(uMv, p, 0).rg;
+    if (d > pc.vm && p.x < pc.size.x && p.y < pc.size.y) {
+        int best = 1000;
+        for (int y = -pc.radius; y <= pc.radius; ++y)
+            for (int x = -pc.radius; x <= pc.radius; ++x) {
+                int r2 = x * x + y * y;
+                if (r2 >= best || r2 > pc.radius * pc.radius + 1) continue;
+                ivec2 q = p + ivec2(x, y);
+                if (q.x < 0 || q.y < 0 || q.x >= pc.size.x || q.y >= pc.size.y) continue;
+                float z = texelFetch(uDepth, q, 0).r;
+                if (z > 0.0 && z <= pc.vm) {
+                    best = r2;
+                    d = z;
+                    mv = texelFetch(uMv, q, 0).rg;
+                }
+            }
+    }
+    imageStore(uMvOut, p, vec4(mv, 0.0, 0.0));
+    imageStore(uDepthOut, p, vec4(d, 0.0, 0.0, 0.0));
+}

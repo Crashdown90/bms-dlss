@@ -19,6 +19,15 @@
 // 256 = prumer log2 L pres celou mrizku (jedna pracovni skupina, po rozmazani) -> uA(0, 0).b (LightDemodGlobal):
 //       DLSS pak dostane X = I * Lsceny / L - uroven jasu sceny zustava (stejna tonova odezva DLSS jako bez demodulace),
 //       hodnota je pro cely snimek stejna a svitilna se s kamerou nehybe po obrazovce, takze stopu nevytvori.
+//
+// Zbran v ruce (bit 512, LightDemodWeapon): pixely s hloubkou <= vmDepth se do jasu bloku nepocitaji. Zbran stoji na
+// obrazovce a scena se pod ni posouva: kdyby zbran menila L na stene kolem sebe, historie steny (delena jinym L) by
+// v tom pasmu mela jiny jas a kolem zbrane by pri otaceni vznikl tmavy / svetly lem. Vaha bloku (A = podil pixelu mimo
+// zbran) prochazi rozmazanim, pod zbran se tak L dopocita z okolni sceny. Blok cely ve zbrani ma svuj jas s malou
+// vahou W_MIN: kde v dosahu rozmazani zadna scena neni (stred velke zbrane), prejde L plynule na jas zbrane.
+// Bit 1024 u posledniho pruchodu 4 (LightDemodWeapon=2): uvnitr zbrane L -> uroven sceny (prumer minuleho snimku), zbran
+// uvnitr tak DLSS dostane temer beze zmeny (X ~ I) a jeji jas nesleduje pozadi. K okraji prechazi na L okoli podle podilu
+// zbrane ve 3 x 3 blocich; podil bloku nese mezi pruchody slozka B.
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -28,10 +37,11 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #ifdef DEM_OUT
 layout(binding = 6, rgba16f) uniform image2D uOut;   // vystup DLSS (linearni RGBA16F), velikost vystupu
 #else
+layout(binding = 0) uniform sampler2D uDepth;        // DEPTH_IN (stejna velikost a jitter jako COLOR_IN)
 layout(binding = 1) uniform sampler2D uColor;        // COLOR_IN (sRGB, s HighPrecision linearni)
 layout(binding = 5, rgba16f) uniform image2D uLin;   // vstup DLSS (linearni RGBA16F), velikost vstupu
 #endif
-layout(binding = 21, rgba16f) uniform image2D uA;    // mrizka bloku (R = log2 jasu)
+layout(binding = 21, rgba16f) uniform image2D uA;    // mrizka bloku (R = log2 jasu, A = vaha bloku)
 layout(binding = 22, rgba16f) uniform image2D uB;    // mezivysledek rozmazani
 
 layout(push_constant) uniform Push {
@@ -44,10 +54,12 @@ layout(push_constant) uniform Push {
     int radiusWide; // polomer sirokeho okoli v blocich (LightDemodWide), 0 = bez nej (G = 0)
     float ga;       // pruchod 256: vaha noveho prumeru (casove vyhlazeni, 1 = bez nej / prvni snimek)
     float gb;       // pruchod 256: podil urovne sceny v log2 (LightDemodGlobal 0..1; 1 = cela uroven sceny)
+    float vmDepth;  // pruchod 1 s bitem 512: hloubka <= vmDepth = zbran v ruce
 } pc;
 
 const vec3 kLumW = vec3(0.2126, 0.7152, 0.0722);
 const float EPS = 0.005;
+const float W_MIN = 0.001;  // vaha bloku, ktery je cely ve zbrani
 
 float GridL(vec2 g) {  // L^s bilinearne z mrizky (stredy bloku na (i + 0.5) * 8 px)
     vec2 f = g - 0.5;
@@ -71,7 +83,7 @@ vec3 SrgbToLinear(vec3 c) {
 #endif
 
 #ifndef DEM_OUT
-shared float sSum[64];
+shared float sSum[64], sWgt[64];
 #endif
 
 void main() {
@@ -83,14 +95,22 @@ void main() {
         const uint li = gl_LocalInvocationIndex;
         const int sw = (pc.gw + 3) / 4, sh = (pc.gh + 3) / 4;
         const int total = sw * sh;
-        float s = 0.0;
-        for (int i = int(li); i < total; i += 64) s += imageLoad(uA, min(ivec2((i % sw) * 4 + 1, (i / sw) * 4 + 1), ivec2(pc.gw - 1, pc.gh - 1))).r;
+        float s = 0.0, n = 0.0;
+        for (int i = int(li); i < total; i += 64) {
+            const vec4 x = imageLoad(uA, min(ivec2((i % sw) * 4 + 1, (i / sw) * 4 + 1), ivec2(pc.gw - 1, pc.gh - 1)));
+            s += x.r * x.a;
+            n += x.a;
+        }
         sSum[li] = s;
+        sWgt[li] = n;
         barrier();
         if (li == 0u) {
-            float t = 0.0;
-            for (int i = 0; i < 64; ++i) t += sSum[i];
-            const float g = t / float(max(total, 1));
+            float t = 0.0, tw = 0.0;
+            for (int i = 0; i < 64; ++i) {
+                t += sSum[i];
+                tw += sWgt[i];
+            }
+            const float g = t / max(tw, W_MIN);
             // vyhlazeny prumer drzi sloupec gw obrazu uB (mimo mrizku, rozmazani ho neprepisuje): uroven sceny se
             // meni pomalu (casova konstanta LightDemodGlobalMs), DLSS ji tak sleduje bez zpozdeni historie
             const vec4 st = imageLoad(uB, ivec2(pc.gw, 0));
@@ -114,7 +134,14 @@ void main() {
         const bool fromColor = (pc.flags & 32u) != 0u;
         const bool colorLin = (pc.flags & 64u) != 0u;
         const bool linMean = (pc.flags & 128u) != 0u;
-        float s = 0.0, n = 0.0;
+        const bool skipVm = (pc.flags & 512u) != 0u;
+        float s = 0.0, n = 0.0;    // scena (bez zbrane; bez bitu 512 vsechny pixely)
+        float sv = 0.0, nv = 0.0;  // zbran v ruce
+        vec4 dq[16];               // hloubka po ctvericich 2 x 2 (16 cteni misto 64)
+        if (skipVm) {
+            const vec2 ts = vec2(textureSize(uDepth, 0));
+            for (int q = 0; q < 16; ++q) dq[q] = textureGather(uDepth, vec2(id * 8 + ivec2((q & 3) * 2 + 1, (q >> 2) * 2 + 1)) / ts, 0);
+        }
         for (int y = 0; y < 8; ++y) {
             for (int x = 0; x < 8; ++x) {
                 const ivec2 p = id * 8 + ivec2(x, y);
@@ -127,26 +154,53 @@ void main() {
                     c = imageLoad(uLin, p).rgb;
                 }
                 const float l = max(dot(c, kLumW), 0.0);
-                s += linMean ? l : log2(l + EPS);
-                n += 1.0;
+                const float e = linMean ? l : log2(l + EPS);
+                // poradi textureGather: w = (0, 0), z = (1, 0), x = (0, 1), y = (1, 1)
+                if (skipVm && dq[(y >> 1) * 4 + (x >> 1)][(y & 1) == 0 ? 3 - (x & 1) : (x & 1)] <= pc.vmDepth) {
+                    sv += e;
+                    nv += 1.0;
+                } else {
+                    s += e;
+                    n += 1.0;
+                }
             }
         }
+        const float w = n <= 0.0 ? W_MIN : max(n / (n + nv), W_MIN);
+        const float cov = nv / max(n + nv, 1.0);
+        if (n <= 0.0) {
+            s = sv;
+            n = nv;
+        }
         const float v = n <= 0.0 ? log2(EPS) : linMean ? log2(s / n + EPS) : s / n;
-        imageStore(uA, id, vec4(v, pc.radiusWide > 0 ? v : 0.0, 0.0, 1.0));
+        imageStore(uA, id, vec4(v, pc.radiusWide > 0 ? v : 0.0, cov, w));
     } else if ((pc.flags & 6u) != 0u) {
         if (id.x >= pc.gw || id.y >= pc.gh) return;
         const bool horiz = (pc.flags & 2u) != 0u;
         const int rr = max(pc.radius, pc.radiusWide);
         vec2 s = vec2(0.0), n = vec2(0.0);
+        float cnt = 0.0;  // pocet bloku v dosahu polomeru (vaha A vysledku = prumerna vaha)
         for (int k = -rr; k <= rr; ++k) {
             const ivec2 q = id + (horiz ? ivec2(k, 0) : ivec2(0, k));
             if (q.x < 0 || q.y < 0 || q.x >= pc.gw || q.y >= pc.gh) continue;
-            const vec2 x = horiz ? imageLoad(uA, q).rg : imageLoad(uB, q).rg;
-            const vec2 w = vec2(abs(k) <= pc.radius ? 1.0 : 0.0, abs(k) <= pc.radiusWide ? 1.0 : 0.0);
-            s += x * w;
+            const vec4 x = horiz ? imageLoad(uA, q) : imageLoad(uB, q);
+            const vec2 in_ = vec2(abs(k) <= pc.radius ? 1.0 : 0.0, abs(k) <= pc.radiusWide ? 1.0 : 0.0);
+            const vec2 w = in_ * x.a;
+            s += x.rg * w;
             n += w;
+            cnt += in_.x;
         }
-        const vec4 o = vec4(s.x / max(n.x, 1.0), pc.radiusWide > 0 ? s.y / max(n.y, 1.0) : 0.0, 0.0, 1.0);
+        vec4 o = vec4(s.x / max(n.x, 1e-5), pc.radiusWide > 0 ? s.y / max(n.y, 1e-5) : 0.0,
+                      horiz ? imageLoad(uA, id).b : imageLoad(uB, id).b, max(n.x / max(cnt, 1.0), 1e-4));
+        if ((pc.flags & 1024u) != 0u) {
+            if (o.b > 0.0 && pc.ga < 1.0) {  // prvni snimek (ga = 1) uroven sceny jeste nema
+                float c = 0.0;
+                for (int k = 0; k < 9; ++k)
+                    c += imageLoad(uB, clamp(id + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), ivec2(pc.gw - 1, pc.gh - 1))).b / 9.0;
+                const vec4 st = pc.gb > 0.0 ? imageLoad(uB, ivec2(pc.gw, 0)) : vec4(0.0, 1.0, 0.0, 1.0);
+                if (st.g > 0.5 && !isnan(st.r) && !isinf(st.r)) o.r = mix(o.r, st.r * pc.gb, smoothstep(0.5, 1.0, c));
+            }
+            o.b = 0.0;  // B bloku (0, 0) patri prumeru sceny (pruchod 256)
+        }
         if (horiz) imageStore(uB, id, o);
         else imageStore(uA, id, o);
     } else if ((pc.flags & 8u) != 0u) {
