@@ -2019,7 +2019,7 @@ static const MenuItem kItemsDiag[] = {
 // OSD ladicich klaves (DebugKeys=1: Alt+Ins, Alt+F1) z nich bere nazev a hodnotu. Klic v ini zustava pro pokrocile.
 static const MenuItem kItemsDlss[] = {
     MI(IK_CHOICE, S_IT_INPUT, S_HELP_INPUT, []() { return (int)EffInputMode(); },
-       [](int id, Src s) { SetInputMode((unsigned)id, s); }, ChInput)
+       [](int, Src) { ResetInputModes(); }, ChInput)  // skryta polozka: vola ji jen "Vse na vychozi"
         .Ini("dlaa", "InputMode", "1").Def(BMSD_INPUT_HDR).Heavy().Vis(VisNever).Key("Alt+Ins").Osd(OSD_INPUT),
     MI(IK_CHOICE, S_IT_DOWN, S_HELP_DOWN, []() { return (int)g_downFilter; },
        [](int id, Src s) { SetDownFilter((unsigned)id, s); }, ChDown)

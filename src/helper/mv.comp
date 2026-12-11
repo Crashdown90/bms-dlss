@@ -55,6 +55,8 @@ layout(push_constant) uniform Push {
                           // bit 3 = zive obrazovky: pixel s maskou RGBA = 1 dostane MV mimo obraz (bez historie)
                           // bit 4 = vodni hladina: pixel s maskou RGBA = stejna hodnota 0.02..0.99 take
                           // bit 5 = bez pocitadel (druhy vypocet MV tehoz snimku pro DLSS, viz helper.cpp)
+                          // bity 6 a 7 = MV kamery podle nejblizsi hloubky v okoli ([dlaa] ThinMotion): 1 = 3x3, 2 = 5x5,
+                          // 3 = 3x3 a u tenkych predmetu 5x5 (za nimi je v tom smeru zase pozadi), viz ThinDepth
 } pc;
 
 float PrevLum(ivec2 q) {
@@ -70,6 +72,34 @@ float PrevLumBilin(vec2 x) {
                t.y);
 }
 
+float DepthAt(ivec2 q) { return texelFetch(uDepth, clamp(q, ivec2(0), ivec2(pc.size) - 1), 0).r; }
+
+// Draty, pletivo, antena: predmet tencim nez par pixelu v nekterych snimcich z rastru vypadne a pixel ma hloubku pozadi.
+// S pohybem do boku (paralaxa) by DLSS tam vzal historii podle pozadi a drat roztrhal. Pixel proto dostane MV nejblizsiho
+// povrchu z okoli 5x5. Rezim 3: 5x5 jen kdyz je ten povrch tenky - do 4 px za nim je ve stejnem smeru zase neco aspon
+// o 5 % vzdalenejsiho; u kraju velkych predmetu staci 3x3. 1 - d je umerne 1 / vzdalenost.
+float ThinDepth(ivec2 p, float d0) {
+    const uint mode = (pc.vmCheck >> 6) & 3u;
+    const int R = mode == 1u ? 1 : 2;
+    float best = d0, near = d0;  // near = nejblizsi v okoli 3x3
+    ivec2 bo = ivec2(0);
+    for (int y = -R; y <= R; ++y)
+        for (int x = -R; x <= R; ++x) {
+            const float q = DepthAt(p + ivec2(x, y));
+            if (q > pc.vmDepth && q < near && max(abs(x), abs(y)) <= 1) near = q;
+            if (q > pc.vmDepth && q < best) {
+                best = q;
+                bo = ivec2(x, y);
+            }
+        }
+    if (mode != 3u || bo == ivec2(0)) return best;
+    if ((1.0 - best) < 1.1 * (1.0 - d0)) return near;  // skoro stejna vzdalenost: stejny povrch
+    const vec2 u = normalize(vec2(bo));
+    for (int k = 1; k <= 4; ++k)
+        if ((1.0 - DepthAt(p + bo + ivec2(round(u * float(k))))) * 1.05 < 1.0 - best) return best;
+    return near;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
@@ -81,6 +111,7 @@ void main() {
     if (pc.valid != 0u && !viewmodel) {
         // 1.0 = obloha / smazana hloubka; kousek pred far, at to funguje i s nekonecnou projekci
         float d = min(rawDepth, 0.999999);
+        if ((pc.vmCheck & 192u) != 0u) d = ThinDepth(p, d);
         vec2 cur = vec2(p) - pc.jitter;  // pozice bez jitteru v pixelech
         vec4 clip = vec4(2.0 * cur.x / pc.size.x - 1.0, 1.0 - 2.0 * cur.y / pc.size.y, d, 1.0);
         vec4 prev = vec4(dot(pc.r0, clip), dot(pc.r1, clip), dot(pc.r2, clip), dot(pc.r3, clip));

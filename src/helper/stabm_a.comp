@@ -16,6 +16,7 @@ layout(push_constant) uniform Push {
     float alpha, lo, hi, maxc;
     int reset;
     float vmDepth;  // 0 = zbran nerozlisovat
+    float darkLo, darkHi;   // jas (nejvetsi kanal), pod kterym se neustaluje; darkHi 0 = bez pojistky
 } pc;
 
 void main() {
@@ -63,7 +64,11 @@ void main() {
         const vec4 h4 = texture(uPrev, prevCell / vec2(cs));
         const vec3 h = h4.rgb;
         const vec3 d = abs(h - lf);
-        const float k = smoothstep(pc.lo, pc.hi, max(d.r, max(d.g, d.b)));
+        float k = smoothstep(pc.lo, pc.hi, max(d.r, max(d.g, d.b)));
+        // Ve tme je pomala zmena jasu vetsinou svetlo (kuzel svitilny), ne kmitani vzoru: ustalena by se tahla jako stopa.
+        // Staci, kdyz je tmava historie nebo soucasnost (nabezny i dobezny okraj kuzelu).
+        if (pc.darkHi > 0.0)
+            k = max(k, 1.0 - smoothstep(pc.darkLo, pc.darkHi, min(max(h.r, max(h.g, h.b)), max(lf.r, max(lf.g, lf.b)))));
         cool = k > 0.5 ? 1.0 : max(h4.a - 0.125, 0.0);
         if (cool <= 0.0) S = mix(h, lf, mix(pc.alpha, 1.0, k));
     }

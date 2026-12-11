@@ -437,11 +437,14 @@ static struct {
     bool weaponTrailAuto = true;                   // WeaponTrailFix=-1 (vychozi): 4 px, jen s presetem K
     int weaponTrailEdge = 3;                       // [dlaa] WeaponTrailEdge: pas 0..4 px kolem zbrane bez oznaceni (obrys)
     bool weaponTrailEdgeVm = true;                 // [dlaa] WeaponTrailEdgeMode: 1 = pas dostane MV zbrane, 0 = MV pozadi
+    int mvDilate = 3;                              // [dlaa] ThinMotion: MV pro DLSS u hran a tenkych dratu, 0 = ne
+    bool mvDilateAuto = true;                      // ... ThinMotion=-1: jen s presetem K
     float dlssDtMs = 0.0f;                         // [debug] DlssFrameTimeMs (test): cas snimku pro DLSS / FSR, 0 = skutecny
     int reactiveDump = 0;                        // [upscale] ReactiveDump (ladeni): ulozit tolik trojic vstup / vystup / maska
     int reactiveDumpAfter = 300;                   // ... az po tolika snimcich s maskou od proxy (-1 = po souboru rmdump.go)
     int reactiveDumpEvery = 1;                     // ... kazdy N-ty takovy snimek
     bool autoPresetK = true;                       // [dlaa] AutoPresetK: Preset=0 = K pro vsechny rezimy (SDK by dal M / L)
+    uint32_t inputEncK = 2;                        // [debug] InputEncK: kodovani vstupu K s LightDemod (1 = orez na 1.0, 2 = bez)
     // Tvorba DLSS feature / FSR kontextu pri zmene za behu na pracovnim vlakne (AsyncStart): bit 1 DLSS, bit 2 FSR
     int asyncCreate = 3;                           // [debug] AsyncCreate; 0 = vse na hlavnim vlakne jako 1.2.0
     int featureDelayMs = 0;                        // [debug] FeatureDelayMs (test): umele prodlouzeni kazde tvorby
@@ -509,6 +512,7 @@ static void LoadConfig() {
         if (!dl.empty()) g_cfg.ngxLog = (int)wcstol(dl.c_str(), nullptr, 0);
     }
     g_cfg.autoPresetK = wcstol(IniStr(L"dlaa", L"AutoPresetK", L"1").c_str(), nullptr, 0) != 0;
+    g_cfg.inputEncK = wcstol(IniStr(L"debug", L"InputEncK", L"2").c_str(), nullptr, 0) == 1 ? 1u : 2u;
     // Inverzni tone mapping (InputMode 3): k < 1, jinak by rozsireni pro bilou slo do nekonecna
     g_cfg.itmStrength = std::min(0.99f, std::max(0.0f, IniFloat(L"ITMStrength", 0.95f)));
     Log("config [dlaa]: JitterSign=%+.0f,%+.0f MVScale=%g,%g ViewmodelDepth=%g CutDistance=%g CutAngle=%g "
@@ -592,7 +596,7 @@ static void LoadConfig() {
         g_cfg.lightMethod == 2 ? "oboji: stinova historie + vystup DLSS proti vstupu" : g_cfg.lightMethod ? "vystup DLSS proti okoli vstupu" : "stinova historie (EMA po snimcich)",
         (int)g_cfg.lightMeasure, g_cfg.lightHoldMs, g_cfg.lightLatchMs, (int)g_cfg.lightDilate, g_cfg.lightNbr, (int)g_cfg.lightOldHold);
     if (g_cfg.lightDemod && g_cfg.lightFix)
-        Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodWide=%d px LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodMotionOnly=%d LightDemodWeapon=%d (demodulace osvetleni pro DLSS s LightHistoryFix, jen vstup HDR - InputMode 1 / 2)",
+        Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodWide=%d px LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodMotionOnly=%d LightDemodWeapon=%d (demodulace osvetleni pro DLSS s LightHistoryFix; vstup HDR - InputMode 1 / 2, s K i LDR)",
             g_cfg.demodRadius * 8, g_cfg.demodStrength, (int)g_cfg.demodLinMean, g_cfg.demodWide * 8, g_cfg.demodGlobal, g_cfg.demodGlobalMs,
             (int)g_cfg.demodMotionOnly, g_cfg.demodWeapon);
     {
@@ -617,6 +621,12 @@ static void LoadConfig() {
                                       : "pas u obrysu beze zmeny");
     else
         Log("config [dlaa] WeaponTrailFix=0 (vypnuto)");
+    {
+        const int v = (int)wcstol(IniStr(L"dlaa", L"ThinMotion", L"-1").c_str(), nullptr, 0);
+        g_cfg.mvDilateAuto = v < 0;
+        g_cfg.mvDilate = v < 0 || v == 1 ? 3 : v == 2 ? 1 : v == 3 ? 2 : 0;  // 2 a 3 (test): vsude 3x3 / 5x5
+        Log("config [dlaa] ThinMotion=%d (%s)", v, v < 0 ? "auto: jen s presetem K" : v == 1 ? "se vsemi presety" : g_cfg.mvDilate ? "test: pevne okoli 3x3 / 5x5" : "vypnuto");
+    }
     if (g_cfg.dlssDtMs > 0.0f)
         Log("config [debug] DlssFrameTimeMs=%.3f: DLSS / FSR dostava pevny cas snimku (test)", g_cfg.dlssDtMs);
     g_cfg.reactiveDump = std::max(0, std::min(200, (int)wcstol(IniStr(L"upscale", L"ReactiveDump", L"0").c_str(), nullptr, 0)));
@@ -939,6 +949,16 @@ static bool LightFixActive() {
     if (!g_cfg.lightAuto) return true;
     return DlssPresetIsK();
 }
+// Vstup DLSS podle presetu posila proxy (K ma vychozi LDR, [dlaa] InputModeK: v linearnim HDR prevazi jasne pozadi nad
+// dratem tencim nez pixel a ploty jsou s K pruhledne). S barvou sceny RGBA16F (g_scIn) dostane K misto LDR linearni HDR
+// jako do 1.2.9: LightDemod v jejich shaderech deli a nasobi az za prevodem na sRGB, s LDR by nesel.
+static uint32_t ResolveInput(uint32_t im, uint32_t preset) {
+    const bool k = preset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K || (preset == 0 && g_cfg.autoPresetK);
+    return im == BMSD_INPUT_LDR && k && g_scIn && g_cfg.lightFix && g_cfg.lightDemod ? (uint32_t)BMSD_INPUT_HDR : im;
+}
+// Feature K se vstupem LDR, ale cestou pres obrazy RGBA16F: LightDemod deli a nasobi v linearnim svetle, DLSS mezi tim
+// dostane hodnoty v krivce sRGB (pc.enc v linearize.comp / alpha.comp). Jen S = 1, cast A; jinak obycejny vstup LDR.
+static bool g_encPath;
 static int g_lightFixLogged = -1;        // posledni zalogovany stav LightFixActive (auto: zmena presetu)
 static uint32_t g_hdrMode;               // vstup, se kterym feature skutecne bezi (BMSD_INPUT_*; LDR pri fallbacku)
 static bool g_dlssFresh;                 // prvni vyhodnoceni po vytvoreni -> reset
@@ -2058,6 +2078,7 @@ static ULONGLONG g_dlssRetryAt;  // DLSS feature nedobehla na GPU (pomale PC): n
 // Poradi: nejdriv feature (muze odkazovat na pameti obrazu jen behem vyhodnoceni, ale uvolnit ji pred nimi),
 // pak obrazy velikosti vystupu (HDR, RGBA8), pak obrazy velikosti vstupu a finalniho obrazu, nakonec pohledy
 // na sdilene obrazy (ty rusi volajici az po DestroySized).
+static void StabViewsGone();  // stabilizator: sady ukazuji na rusene pohledy (niz)
 static void DestroySized() {
     ReleaseDlss();
     ReleaseFsr();
@@ -2073,6 +2094,7 @@ static void DestroySized() {
     g_lightOk = g_lightValid = false;    // vazby 15 az 17 taky
     g_light2Ok = g_light2Valid = false;  // vazby 18 az 20 taky
     g_wtOk = g_wtValid = false;          // vazba 23 taky
+    StabViewsGone();
     g_depthImgOk = false;  // vazba 7 ted ukazuje na zruseny pohled; depthmin.comp bez g_depthImgOk nebezi
     g_reactImgOk = false;  // vazby 11 a 12 taky
     if (g_maskInView) vk.vkDestroyImageView(g_dev, g_maskInView, nullptr);
@@ -3138,6 +3160,7 @@ static void AsyncDrop(const char* why) {
 static void CreateDlss(float tryScale) {
     // g_dlssPreset a g_dlssInputMode (pozadavek) nastavil CreateUpscaler
     g_hdrMode = BMSD_INPUT_LDR;
+    g_encPath = false;
     g_outScale = 1.0f;
     g_outW = g_w;
     g_outH = g_h;
@@ -3153,7 +3176,9 @@ static void CreateDlss(float tryScale) {
         return DlaaFail("rozliseni %ux%u je pro DLSS moc male", g_rW, g_rH);
     }
 
-    const uint32_t wantMode = g_dlssInputMode < BMSD_INPUT_COUNT ? g_dlssInputMode : BMSD_INPUT_LDR;
+    const uint32_t wantMode =
+        ResolveInput(g_dlssInputMode < BMSD_INPUT_COUNT ? g_dlssInputMode : BMSD_INPUT_LDR, g_dlssPreset);
+    bool enc = false;  // viz g_encPath
     const float reqScale = SanitizeScale(tryScale);
     float scale = reqScale;
     std::string upWhy;  // proc S > 1 neslo (log a helperMsg)
@@ -3204,9 +3229,15 @@ static void CreateDlss(float tryScale) {
         // neni): jinak by po selhani S > 1 (casto nedostatek VRAM) RGBA8 / RGBA16F vystupu S > 1 drzely pamet i pri
         // pokusu o S = 1 a fallback by zbytecne koncil trvalou ztratou DLSS. RGBA8 jen pro S > 1 se vstupem LDR
         // (selze-li HDR, EnsureBig ho vytvori), RGBA16F jen se vstupem HDR (EnsureHdr ho pri jine velikosti vytvori znovu).
+        enc = wantMode == BMSD_INPUT_LDR && !g_scIn && !up && !sub && DlssPresetIsK() && LightFixActive() && g_cfg.lightDemod &&
+              g_demPipeOk && g_hdrFmtOk;
         if (!(up && !FpPath(wantMode))) DestroyBig();
-        if (!FpPath(wantMode)) DestroyHdr();
+        if (!FpPath(wantMode) && !enc) DestroyHdr();
         mode = wantMode;
+        if (enc && !EnsureHdr(outW, outH)) {
+            Log("WARN: obrazy RGBA16F pro LightDemod nejdou vytvorit - K bezi bez opravy svetla");
+            enc = false;
+        }
         if (g_scIn) {  // obrazy RGBA16F jsou potreba i pro vstup LDR (bez nich jdou snimky jako kopie)
             if (!EnsureHdr(outW, outH)) Log("WARN: barva sceny RGBA16F: obrazy upscaleru nejdou vytvorit - snimky bez upscaleru");
         } else if (mode != BMSD_INPUT_LDR && !EnsureHdr(outW, outH)) {
@@ -3304,9 +3335,10 @@ static void CreateDlss(float tryScale) {
         return DlaaFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);
     }
     // Obrazy, ktere tato konfigurace nepotrebuje (GPU stoji): RGBA16F pri LDR, RGBA8 vystupu mimo S > 1 s LDR
-    if (!FpPath(mode)) DestroyHdr();
+    if (!FpPath(mode) && !enc) DestroyHdr();
     if (!(scale > 1.0f && !FpPath(mode))) DestroyBig();
     g_hdrMode = mode;
+    g_encPath = enc;
     g_outScale = scale;
     g_outW = outW;
     g_outH = outH;
@@ -3339,7 +3371,11 @@ static void CreateDlss(float tryScale) {
         Log("preset: vychozi (SDK pro rezim %s: %s)", PerfName(perf), DefaultPresetFor(perf));
     else
         Log("preset: %s", PresetName(g_dlssPreset).c_str());
-    if (mode == g_dlssInputMode)
+    if (enc)
+        Log("vstup DLSS: LDR (preset K), LightDemod v linearnim svetle (RGBA16F, kodovani %u)", g_cfg.inputEncK);
+    else if (mode == wantMode && mode != g_dlssInputMode)
+        Log("vstup DLSS: %s (preset K s barvou sceny RGBA16F, pozadovano %s)", InputName(mode), InputName(g_dlssInputMode));
+    else if (mode == g_dlssInputMode)
         Log("vstup DLSS: %s", InputName(mode));
     else
         Log("vstup DLSS: %s (pozadovano %s, nejde - viz vyse)", InputName(mode), InputName(g_dlssInputMode));
@@ -3634,6 +3670,7 @@ static const char* FsrModeName(int32_t perf) {
 // false = FSR pro tuto konfiguraci nejde (trvale jen kdyz LoadFfx nastavilo g_fsrBroken).
 static bool CreateFsr(float tryScale) {
     g_hdrMode = BMSD_INPUT_LDR;
+    g_encPath = false;
     g_outScale = 1.0f;
     g_outW = g_w;
     g_outH = g_h;
@@ -4111,7 +4148,7 @@ static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
     const bool sub = g_rW != g_w || g_rH != g_h;
     char b[200];
     if (j.kind == BMSD_UPSCALER_DLSS) {
-        const uint32_t wantMode = rq.inputMode < BMSD_INPUT_COUNT ? rq.inputMode : BMSD_INPUT_LDR;
+        const uint32_t wantMode = ResolveInput(rq.inputMode < BMSD_INPUT_COUNT ? rq.inputMode : BMSD_INPUT_LDR, rq.preset);
         if (wantMode != BMSD_INPUT_LDR && !g_hdrFmtOk) return false;  // obvykla tvorba prejde na LDR (s logem)
         float scale = SanitizeScale(rq.outScale);
         if (scale > 1.0f && (!g_upOk || sub)) scale = 1.0f;  // jako CreateDlss: bez shaderu zmenseni / cast B
@@ -5056,6 +5093,7 @@ static struct {
     int on = -2, stillOnly = 1;      // on: -2 = nastaveni jeste nenacteno, -1 auto, 0 vypnuto, 1 vzdy
     int moveOn = 0;                  // [dlaa] StabilizeMove (stabm_*.comp), stejne hodnoty
     float moveAlpha = 0.2f, moveLo = 8.0f / 255.0f, moveHi = 20.0f / 255.0f, moveMax = 16.0f / 255.0f, moveStrength = 1.0f;
+    float darkLo = 64.0f / 255.0f, darkHi = 112.0f / 255.0f;   // [debug] StabMoveDark: ve tme se za pohybu neustaluje (svitilna)
     bool actStill = false, actMove = false, moveFailed = false;
     int key = 0;                     // [dlaa] StabilizeKey: Alt + klavesa prepina za behu (0 = zadna)
     bool live = true, keyDown = false;
@@ -5082,8 +5120,9 @@ struct StabPush {
 };
 
 // Jednou za snimek: nacte nastaveni, vypinac za behu (Alt + StabilizeKey, jen kdyz je nastavena) a urci, co v tomto
-// snimku bezi. -1 = auto: jen DLSS s presetem L nebo M (K a FSR v rytmu fazi jitteru nekmitaji tolik, aby to stalo za pamet).
-static void StabUpdate(bool dlssLM, bool fsr) {
+// snimku bezi. -1 = auto: ve stoje DLSS se vsemi presety (do 1.2.9 jen L a M), za pohybu vychozi vypnuto (StabilizeMove=0). U K se v nekterych vzdalenostech potka
+// mrizka demodulace svetla s rozteci pletiva a po plotu chodi mekke skvrny jasu v rytmu fazi jitteru. FSR nekmita tolik.
+static void StabUpdate(bool dlssOn, bool dlssLM, bool fsr) {
     if (g_stab.on < -1) {
         auto mode = [](const wchar_t* key, const wchar_t* def) {
             const int v = (int)wcstol(IniStr(L"dlaa", key, def).c_str(), nullptr, 0);
@@ -5095,13 +5134,18 @@ static void StabUpdate(bool dlssLM, bool fsr) {
         g_stab.strength = std::min(1.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeStrength", L"1").c_str())));
         g_stab.stillOnly = wcstol(IniStr(L"dlaa", L"StabilizeStill", L"1").c_str(), nullptr, 0) != 0 ? 1 : 0;
         g_stab.key = (int)wcstol(IniStr(L"dlaa", L"StabilizeKey", L"0").c_str(), nullptr, 0) & 0xFF;
-        g_stab.moveOn = mode(L"StabilizeMove", L"-1");
+        g_stab.moveOn = mode(L"StabilizeMove", L"0");   // 1.2.9: -1 (L / M) - tahlo svetlo svitilny (skvrnita stopa za kuzelem)
         g_stab.moveAlpha = std::min(1.0f, std::max(0.05f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveAlpha", L"0.2").c_str())));
         g_stab.moveLo = std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveLow", L"8").c_str())) / 255.0f;
         g_stab.moveHi = std::max(g_stab.moveLo + 1.0f / 255.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveHigh", L"20").c_str()) / 255.0f);
         g_stab.moveMax = std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveMax", L"16").c_str())) / 255.0f;
         g_stab.moveStrength = std::min(1.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveStrength", L"1").c_str())));
-        Log("config [dlaa] Stabilize=%d (-1 = auto: DLSS s presetem L / M) StabilizeLow=%.0f StabilizeHigh=%.0f StabilizeStrength=%.2f "
+        static const float darkT[4][2] = {{0.0f, 0.0f}, {64.0f, 112.0f}, {128.0f, 176.0f}, {168.0f, 216.0f}};
+        const long dk = std::min(3L, std::max(0L, wcstol(IniStr(L"debug", L"StabMoveDark", L"1").c_str(), nullptr, 0)));
+        g_stab.darkLo = darkT[dk][0] / 255.0f;
+        g_stab.darkHi = darkT[dk][1] / 255.0f;
+        Log("config [debug] StabMoveDark: uklidneni za pohybu od jasu %.0f..%.0f / 255", g_stab.darkLo * 255.0f, g_stab.darkHi * 255.0f);
+        Log("config [dlaa] Stabilize=%d (-1 = auto: DLSS; za pohybu jen preset L / M) StabilizeLow=%.0f StabilizeHigh=%.0f StabilizeStrength=%.2f "
             "StabilizeStill=%d StabilizeKey=0x%02X StabilizeMove=%d StabilizeMoveAlpha=%.2f StabilizeMoveLow=%.0f StabilizeMoveHigh=%.0f StabilizeMoveMax=%.0f",
             g_stab.on, g_stab.lo * 255.0f, g_stab.hi * 255.0f, g_stab.strength, g_stab.stillOnly, g_stab.key, g_stab.moveOn, g_stab.moveAlpha, g_stab.moveLo * 255.0f, g_stab.moveHi * 255.0f, g_stab.moveMax * 255.0f);
     }
@@ -5118,14 +5162,21 @@ static void StabUpdate(bool dlssLM, bool fsr) {
         g_stab.keyDown = down;
     }
     const bool allow = g_stab.live && !fsr && !g_scIn;
-    const bool still = allow && !g_stab.failed && (g_stab.on == 1 || (g_stab.on < 0 && dlssLM));
+    const bool still = allow && !g_stab.failed && (g_stab.on == 1 || (g_stab.on < 0 && dlssOn));
     const bool move = allow && !g_stab.moveFailed && (g_stab.moveOn == 1 || (g_stab.moveOn < 0 && dlssLM));
     if (still != g_stab.actStill || move != g_stab.actMove)
-        Log("stabilizator: ve stoje %s, za pohybu %s (%s, preset %s)", still ? "zapnut" : "vypnut", move ? "zapnut" : "vypnut",
-            fsr ? "FSR" : "DLSS", dlssLM ? "L / M" : "jiny");
+        Log("stabilizator: ve stoje %s, za pohybu %s (%s)", still ? "zapnut" : "vypnut", move ? "zapnut" : "vypnut",
+            fsr ? "FSR" : "DLSS");
     if (!still) g_stab.lastN = 0;   // po zapnuti: N != lastN + 1 -> kruh od zacatku
     g_stab.actStill = still;
     g_stab.actMove = move;
+}
+
+// Pohledy finalnich obrazu zanikly (DestroySized, GPU stoji): sady stabilizatoru prepsat i pri stejnem rozliseni - novy
+// pohled muze dostat stejny handle a porovnani v StabEnsure by zmenu nepoznalo. Historie patri ke starym obrazum.
+static void StabViewsGone() {
+    g_stab.inView[0] = g_stab.inView[1] = VK_NULL_HANDLE;
+    g_stab.lastN = 0;
 }
 
 static void StabDestroyImages() {
@@ -5288,7 +5339,7 @@ static struct {
 struct StabmPushA {
     float mvToOut[2], outToMv[2], alpha, lo, hi, maxc;
     int32_t reset;
-    float vmDepth;
+    float vmDepth, darkLo, darkHi;
 };
 struct StabmPushB {
     float strength;
@@ -5403,7 +5454,8 @@ static VkImage StabMovePass(VkCommandBuffer cmd, VkImage finalImg, VkImageView f
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.pipeA);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.layA, 0, 1, &g_stm.setA[slot], 0, nullptr);
     const float sx = (float)g_w / (float)std::max(1u, g_rW), sy = (float)g_h / (float)std::max(1u, g_rH);
-    const StabmPushA pa = {{sx, sy}, {1.0f / sx, 1.0f / sy}, g_stab.moveAlpha, g_stab.moveLo, g_stab.moveHi, g_stab.moveMax, rst ? 1 : 0, g_cfg.viewmodelDepth};
+    const StabmPushA pa = {{sx, sy}, {1.0f / sx, 1.0f / sy}, g_stab.moveAlpha, g_stab.moveLo, g_stab.moveHi, g_stab.moveMax, rst ? 1 : 0, g_cfg.viewmodelDepth,
+                           g_stab.darkLo, g_stab.darkHi};
     vk.vkCmdPushConstants(cmd, g_stm.layA, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pa, &pa);
     const uint32_t cw = (g_w + 7) / 8, ch = (g_h + 7) / 8;
     vk.vkCmdDispatch(cmd, (cw + 7) / 8, (ch + 7) / 8, 1);
@@ -5471,7 +5523,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     const bool mvDebug = mode == BMSD_MODE_MVDEBUG && g_ownOk && !g_scIn;  // (mv.comp pise vizualizaci do RGBA8)
     // Vstup DLSS v linearnim HDR (feature vytvorena s IsHDR a obrazy RGBA16F existuji). Barva sceny RGBA16F: cesta pres
     // obrazy RGBA16F i se vstupem LDR - scEnc: 1 = hodnoty sRGB 0..1 (DLSS LDR), 2 = krivka sRGB bez orezu nad 1.0 (FSR)
-    const bool hdr = dlaa && FpPath(g_hdrMode) && g_hdrImgOk;
+    const bool encPath = g_encPath && !fsrOn && !g_scIn;  // K se vstupem LDR pres obrazy RGBA16F (LightDemod)
+    const uint32_t encK = encPath ? g_cfg.inputEncK : 0u;
+    const bool hdr = dlaa && (FpPath(g_hdrMode) || encPath) && g_hdrImgOk;
     const uint32_t scEnc = g_scIn && g_hdrMode == BMSD_INPUT_LDR ? (fsrOn ? 2u : 1u) : 0u;
     const float itmK = hdr && g_hdrMode == BMSD_INPUT_HDR_ITM ? g_cfg.itmStrength : 0.0f;  // linearize/alpha HDR_IN
     // Supersampling (S > 1): vystup DLSS (g_hdrOutImg u HDR, jinak g_bigImg) je vetsi nez finalni obraz, zmensuje ho
@@ -5753,7 +5807,15 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         // snapshotem, ktery si MV kopiruje z g_mvImg, volba v tom snimku nebezi.
         const bool wtOn = g_wtOk && WeaponTrailActive() && dlaa && !fsrOn && camOk && !fgCopiesMv;
         if (!wtOn) g_wtValid = false;  // vzdalenosti minuleho snimku pak neplati
-        const bool waterSplit = (waterMv || lightOn || light2Mark || wtOn) && g_mvCur != &g_mvImg;
+        // [dlaa] ThinMotion (ThinDepth v mv.comp): jen MV pro DLSS. FSR si MV rozsiruje samo a generator je dostat nesmi.
+        const bool thinMv = g_cfg.mvDilate && (!g_cfg.mvDilateAuto || DlssPresetIsK()) && dlaa && !fsrOn && camOk && camMoved && !mvDebug && !fgCopiesMv;
+        static int s_thinLogged = -1;
+        if (dlaa && !fsrOn && g_cfg.mvDilate && s_thinLogged != (int)thinMv && (thinMv || (g_cfg.mvDilateAuto && !DlssPresetIsK()))) {
+            s_thinLogged = (int)thinMv;
+            Log("ThinMotion: %s", thinMv ? "bezi (MV pro DLSS u hran a tenkych dratu podle blizsiho povrchu)" : "vypnuto (auto: jen preset K)");
+        }
+        const uint32_t thinBits = thinMv ? (uint32_t)g_cfg.mvDilate << 6 : 0u;
+        const bool waterSplit = (waterMv || lightOn || light2Mark || wtOn || thinMv) && g_mvCur != &g_mvImg;
         const OwnImg* mvUp = waterSplit ? &g_mvImg : g_mvCur;
         VkImageMemoryBarrier pre[12] = {
             IB(in.img, in.aspect, 0, VK_ACCESS_SHADER_READ_BIT, GEN, SRO),
@@ -5797,10 +5859,10 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         pc.statBase = (uint32_t)s * kObjStatPerSlot;
         pc.prevJitter[0] = g_vmPrevJit[0];
         pc.prevJitter[1] = g_vmPrevJit[1];
-        pc.vmCheck = 0u;
+        pc.vmCheck = waterSplit ? 0u : thinBits;
         if (vmOn) {
             if (g_vmPrevW != g_rW || g_vmPrevH != g_rH) g_vmPrevValid = false;
-            pc.vmCheck = 1u | (g_vmPrevValid && objOn ? 2u : 0u) | (g_vmParity ? 4u : 0u);
+            pc.vmCheck |= 1u | (g_vmPrevValid && objOn ? 2u : 0u) | (g_vmParity ? 4u : 0u);
             g_vmPrevJit[0] = g_sh->jitterX;
             g_vmPrevJit[1] = g_sh->jitterY;
             g_vmPrevW = g_rW;
@@ -5840,7 +5902,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         if (waterSplit) {
             // druhy vypocet pro DLSS: se znackou hladiny (bit 4), bez pocitadel, mereni zbrane a ladiciho obrazu (bit 5)
             auto pc2 = pc;
-            pc2.vmCheck = (pc.vmCheck & ~3u) | (waterMv ? 16u : 0u) | 32u;
+            pc2.vmCheck = (pc.vmCheck & ~3u) | (waterMv ? 16u : 0u) | 32u | thinBits;
             pc2.debugScale = 0.0f;
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc2, &pc2);
@@ -6063,9 +6125,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             s_demW = want ? std::min(1.0f, s_demW + dt / 150.0f) : std::max(0.0f, s_demW - dt / 500.0f);
         }
         const float demPw = g_cfg.demodStrength * s_demW;
-        // [dlaa] LightDemod: jen vstup HDR (linearni, IsHDR), DLAA v casti A bez zmenseni a bez FSR
+        // [dlaa] LightDemod: vstup HDR (linearni, IsHDR) nebo K se vstupem LDR (encPath), DLAA v casti A bez zmenseni a FSR
         const bool demodOn = g_demOk && lightFixNow && demPw > 0.0f && hdr && !up && !sub && !fsrOn && !mvDebug &&
-                             (g_hdrMode == BMSD_INPUT_HDR || g_hdrMode == BMSD_INPUT_HDR_AUTO);
+                             (g_hdrMode == BMSD_INPUT_HDR || g_hdrMode == BMSD_INPUT_HDR_AUTO || encPath);
         if (hdr) {
             const uint32_t dgw = (g_rW + 7) / 8, dgh = (g_rH + 7) / 8;
             if (demodOn) {
@@ -6132,7 +6194,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                     uint32_t enc;
                     int32_t gw, gh;
                     float pw;
-                } lp = {itmK, g_scIn ? scEnc : 0u, (int32_t)dgw, (int32_t)dgh, demPw};
+                } lp = {itmK, g_scIn ? scEnc : encK, (int32_t)dgw, (int32_t)dgh, demPw};
                 vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
             } else if (g_scIn) {  // linearize.comp SC_IN: k a kodovani vstupu upscaleru
                 const struct {
@@ -6141,7 +6203,11 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 } lp = {itmK, scEnc};
                 vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
             } else {
-                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof itmK, &itmK);
+                const struct {
+                    float k;
+                    uint32_t enc;
+                } lp = {itmK, encK};
+                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
             }
             vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
         }
@@ -6452,8 +6518,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                                          demodOn ? (g_scIn ? g_alphaHdrScDemPipe : g_alphaHdrDemPipe)
                                                  : g_scIn ? g_alphaHdrScPipe : g_alphaHdrPipe);
                     if (demodOn) {  // alpha.comp DEM: k, kodovani (SC_OUT) / vypln, alphaScale, mrizka a sila
-                        uint32_t encBits = 0u;
-                        if (g_scIn) encBits = scEnc;
+                        const uint32_t encBits = g_scIn ? scEnc : encK;
                         const struct {
                             float k;
                             uint32_t enc;
@@ -6471,7 +6536,11 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                         } hp = {itmK, scEnc, {alphaSx, alphaSy}};
                         vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof hp, &hp);
                     } else {
-                        const AlphaPush hp = {itmK, 0.0f, {alphaSx, alphaSy}};
+                        const struct {
+                            float k;
+                            uint32_t enc;
+                            float scale[2];
+                        } hp = {itmK, encK, {alphaSx, alphaSy}};
                         vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof hp, &hp);
                     }
                     vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
@@ -6563,10 +6632,10 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             g_light2Valid = false;
         }
 
-        // Stabilizator po DLSS ([dlaa] Stabilize / StabilizeMove): jen DLSS, vychozi auto = presety L a M
+        // Stabilizator po DLSS ([dlaa] Stabilize / StabilizeMove): jen DLSS, vychozi auto = ve stoje vsechny presety, za pohybu L a M
         if (dlaa && outReady && !mvDebug) {
-            StabUpdate(!fsrOn && (g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_L ||
-                                  g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_M), fsrOn);
+            StabUpdate(!fsrOn, !fsrOn && (g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_L ||
+                                          g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_M), fsrOn);
             if (g_stab.actStill) {
                 // jen se stojici kamerou: pri pohybu by se opakujici vzor (pletivo) posunuty o nasobek roztece shodl se
                 // snimkem stejne faze a zprumeroval by se

@@ -17,6 +17,8 @@
 //
 // Varianta DEM (linearize_dem / linearize_sc_dem, [dlaa] LightDemod): vystup se rovnou vydeli L^s z mrizky bloku
 // demod.comp (vazba 21, spocitana pred timto pruchodem z COLOR_IN) - bez samostatneho pruchodu pres cely obraz.
+// pc.enc v zakladni variante a DEM (preset K se vstupem LDR, [dlaa] InputModeK=0): po linearizaci (a deleni L^s v linearnim
+// svetle) se hodnoty prevedou zpet krivkou sRGB, 1 = orez na 0..1, 2 = bez orezu nad 1.0 (demodulace je muze prekrocit).
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -29,11 +31,7 @@ layout(binding = 21, rgba16f) uniform readonly image2D uA;    // mrizka bloku de
 
 layout(push_constant) uniform Push {
     float k;  // sila inverzniho tone mappingu 0..0.99, 0 = vypnuto
-#ifdef SC_IN
     uint enc;  // 0 = linearni vystup, 1 = hodnoty sRGB 0..1, 2 = krivka sRGB i nad 1.0
-#elif defined(DEM)
-    uint pad0;
-#endif
 #ifdef DEM
     int gw, gh;  // mrizka bloku (offset 8)
     float pw;    // sila s (exponent L)
@@ -83,6 +81,12 @@ void main() {
 #endif
 #ifdef DEM
     l /= GridL((vec2(p) + 0.5) / 8.0);
+#endif
+#ifndef SC_IN
+    if (pc.enc != 0u) {
+        if (pc.enc == 1u) l = min(l, vec3(1.0));
+        l = mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));
+    }
 #endif
     imageStore(uLin, p, vec4(l, c.a));
 }

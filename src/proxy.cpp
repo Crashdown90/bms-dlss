@@ -186,6 +186,8 @@ struct Config {
     float mipBiasNormal = 0.0f;  // [dlaa] MipBiasNormal: pricist k biasu u sampleru normalovych map (v25d)
     float mipBiasAlpha = 0.0f;   // [dlaa] MipBiasAlphaTest: pricist k biasu u drawu s alfa testem (v25d)
     unsigned inputMode = 1;  // vstup DLSS po spusteni (BMSD_INPUT_*; vychozi 1 = linearni HDR, v menu neni)
+    unsigned inputModeK = 0; // [dlaa] InputModeK: vstup pro preset K (vychozi 0 = LDR, dratene ploty plne i ve stoje)
+    bool autoPresetK = true; // [dlaa] AutoPresetK: Preset=0 = K (cte i helper)
     unsigned inputModeL = 0; // [dlaa] InputModeL: vstup pro preset L (vychozi 0 = LDR, u plotu klidnejsi)
     bool camHold = true;     // [dlaa] CamHold: pri skoku kamery dat prednost kandidatovi navazujicimu na minuly snimek
     float itmStrength = 0.95f;  // InputMode 3: sila inverzniho tone mappingu (pouziva helper, tady jen do logu)
@@ -323,6 +325,7 @@ static const char* DepthModeName(unsigned m) {
 // -> 3 linearni HDR + inverzni tone mapping -> 0
 static unsigned g_inputMode;
 static unsigned g_inputModeL;  // vstup pro preset L (12)
+static unsigned g_inputModeK;  // vstup pro preset K (11, i vychozi 0 s AutoPresetK)
 static const char* InputModeName(unsigned m) {
     static const char* names[BMSD_INPUT_COUNT] = {"LDR", "linearni HDR", "linearni HDR + auto expozice", nullptr};
     static char itm[64];
@@ -343,7 +346,10 @@ static int g_jitterSignIdx;
 static const unsigned kPresets[] = {0, 11, 12, 13};
 static const int kPresetCount = (int)(sizeof kPresets / sizeof kPresets[0]);
 static unsigned g_preset;
-static unsigned EffInputMode() { return g_preset == 12 ? g_inputModeL : g_inputMode; }  // vstup DLSS pro zvoleny preset
+static bool PresetIsK() { return g_preset == 11 || (g_preset == 0 && g_cfg.autoPresetK); }
+// Vstup DLSS pro zvoleny preset: K a L maji vlastni klic, InputMode plati pro M
+static unsigned& PresetInput() { return g_preset == 12 ? g_inputModeL : PresetIsK() ? g_inputModeK : g_inputMode; }
+static unsigned EffInputMode() { return PresetInput(); }
 
 static const char* PresetName(unsigned p) {
     static const char* names[] = {"vychozi", "K", "L", "M"};
@@ -480,6 +486,8 @@ static void LoadConfig() {
         Log("WARN: [dlaa] InputMode=%u neni 0 az 3 - pouzivam 1 (linearni HDR)", g_cfg.inputMode);
         g_cfg.inputMode = BMSD_INPUT_HDR;
     }
+    g_cfg.inputModeK = (unsigned)wcstoul(IniStr(L"dlaa", L"InputModeK", L"0").c_str(), nullptr, 0) % BMSD_INPUT_COUNT;
+    g_cfg.autoPresetK = wcstol(IniStr(L"dlaa", L"AutoPresetK", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.inputModeL = (unsigned)wcstoul(IniStr(L"dlaa", L"InputModeL", L"0").c_str(), nullptr, 0) % BMSD_INPUT_COUNT;
     g_cfg.camHold = wcstol(IniStr(L"dlaa", L"CamHold", L"1").c_str(), nullptr, 0) != 0;
     // stejne omezeni jako v helperu (ten hodnotu cte z ini sam)
@@ -2341,7 +2349,7 @@ static unsigned NextPreset() {
 static void SetPreset(unsigned preset, Src src) {
     g_preset = preset;
     Interop_SetPreset(g_preset);
-    Interop_SetInputMode(EffInputMode());  // L ma vlastni vstup
+    Interop_SetInputMode(EffInputMode());  // K a L maji vlastni vstup
     SrcBeep(src, MB_OK);
     SrcNotify(src, OSD_PRESET);
     Log("preset DLSS: %s (%u)%s%s", PresetName(g_preset), g_preset, SrcTag(src), DlaaNote());
@@ -2402,16 +2410,23 @@ static void SetMipBiasB(int idx, Src src) {
 
 // Alt+Ins: vstup DLSS LDR -> linearni HDR -> linearni HDR + auto expozice -> + inverzni tone mapping -> LDR
 // (helper znovu vytvori DLSS feature, stejne jako pri zmene presetu)
-// Preset L ma vlastni vstup ([dlaa] InputModeL, vychozi LDR): u plotu s L nejklidnejsi LDR, u K a M naopak HDR
-// (uzivatel 2026-11-21). Alt+Ins / menu meni vstup prave zvoleneho presetu.
+// Presety K a L maji vlastni vstup ([dlaa] InputModeK / InputModeL, vychozi LDR): L je u plotu s LDR nejklidnejsi, K ma
+// s LDR plne draty (v linearnim HDR jsou pruhledne, docs\plot-k-pruhledny.md). M ma HDR. Alt+Ins meni vstup zvoleneho presetu.
 static void SetInputMode(unsigned mode, Src src) {
-    (g_preset == 12 ? g_inputModeL : g_inputMode) = mode % BMSD_INPUT_COUNT;
+    PresetInput() = mode % BMSD_INPUT_COUNT;
     const unsigned eff = EffInputMode();
     Interop_SetInputMode(eff);
     SrcBeep(src, MB_OK);
     SrcNotify(src, OSD_INPUT);
-    Log("vstup DLSS: %s (%u)%s%s%s", InputModeName(eff), eff, g_preset == 12 ? " [preset L]" : "", SrcTag(src),
-        DlaaNote());
+    Log("vstup DLSS: %s (%u)%s%s%s", InputModeName(eff), eff, g_preset == 12 ? " [preset L]" : PresetIsK() ? " [preset K]" : "",
+        SrcTag(src), DlaaNote());
+}
+// "Vse na vychozi" v menu: vychozi vstupy vsech presetu
+static void ResetInputModes() {
+    g_inputMode = BMSD_INPUT_HDR;
+    g_inputModeL = g_inputModeK = BMSD_INPUT_LDR;
+    Interop_SetInputMode(EffInputMode());
+    Log("vstup DLSS: %s (vychozi)", InputModeName(EffInputMode()));
 }
 
 // Alt+F5: hloubka pro DLSS puvodni -> min 3x3 -> konstantni 1.0 (test) -> puvodni
@@ -6453,6 +6468,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         Interop_SetPreset(g_preset);
         g_inputMode = g_cfg.inputMode;
         g_inputModeL = g_cfg.inputModeL;
+        g_inputModeK = g_cfg.inputModeK;
         g_alphaJit = g_cfg.alphaJit;
         Interop_SetInputMode(EffInputMode());
         g_depthMode = g_cfg.depthMode;

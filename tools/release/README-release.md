@@ -1,4 +1,4 @@
-# bms-dlss 1.2.9 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.3.0 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -101,9 +101,11 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - **Bright trail behind the flashlight cone when turning** (DLSS preset K): fixed since 1.2.8, on automatically with
   preset K (`[dlaa] LightHistoryFix=-1`). It costs some FPS while moving; `LightHistoryFix=0` turns it off. See
   `bms_dlss.ini`.
-- **Fences or wire mesh ripple with DLSS preset L or M:** since 1.2.9 this is fixed while you stand still and weaker
-  while you move, on automatically with L and M (`[dlaa] Stabilize=-1`, `StabilizeMove=-1`). If it still bothers you
-  while moving, use preset K or FSR. See `bms_dlss.ini`.
+- **Fences or wire mesh ripple or flicker while you stand still:** fixed for every DLSS preset since 1.3.0 (with L and
+  M since 1.2.9), on automatically (`[dlaa] Stabilize=-1`). After you stop it takes a moment (about 16 real frames) to
+  settle. While moving, fences ripple a little more with DLSS than with FSR. See `bms_dlss.ini`.
+- **Blotchy trail behind the flashlight with DLSS preset L or M (1.2.9):** fixed in 1.3.0. If you set
+  `[dlaa] StabilizeMove=-1` or `1` in your `bms_dlss.ini`, set it back to `0`.
 - **Grey smudges on the wall behind the weapon** (DLSS preset K, mostly with frame generation): fixed since 1.2.9, on
   automatically with preset K (`[dlaa] WeaponTrailFix=-1`; `0` turns it off).
 - **Logs:** `bms_dlss.log` (game side) and `bms_dlss_helper.log` (DLSS / FSR / frame generation) in
@@ -164,12 +166,11 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Frame generation shows a faint halo around the weapon and hands during fast turns (the background behind the
   weapon has to be guessed). Less visible with more real frames. The thin line that DLSS-G drew next to the weapon is
   much fainter since 1.2.9 (`[fg] DlssgWeaponEdge`).
-- DLSS presets L and M: while you move, fences and wire mesh still ripple a little more than with FSR, mostly when
-  moving sideways and most visibly with frame generation. Since 1.2.9 it is weaker than before, and standing still they
-  are calm. The fix uses about 300 MB of video memory at 3840×2160 (about 130 MB at 2560×1440) and up to 0.5 ms of GPU
-  time per frame at 3840×2160, only with L and M. While moving, mid-sized texture detail loses a few percent of contrast
-  and slow, soft changes (smoke, light) can lag by a few frames. `[dlaa] StabilizeMove=0` turns off the part for motion,
-  `[dlaa] Stabilize=0` the part for standing still.
+- DLSS: while you move, fences and wire mesh ripple a little more than with FSR, mostly when moving sideways and most
+  visibly with frame generation; after you stop they take a moment to settle. Standing still they are calm. The fix for
+  standing still uses about 300 MB of video memory at 3840×2160 (about 130 MB at 2560×1440) and up to 0.25 ms of GPU
+  time per frame at 3840×2160 (`[dlaa] Stabilize=0` turns it off). The part for moving (`[dlaa] StabilizeMove`) is off
+  by default since 1.3.0, because it also smears the flashlight light.
 - With DLSS-G the driver uses its own frame generation preset; NVIDIA App / Profile Inspector overrides of the
   frame generation preset may not apply to the mod.
 - FSR frame generation 3×–6× blends very fast effects (e.g. the tau cannon beam can appear doubled in generated
@@ -230,6 +231,20 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.3.0**
+- Fixed: blotchy trail behind the flashlight cone with DLSS presets L and M. It came from the fence fix for moving in
+  1.2.9, which also smoothed the moving light. That part is now off by default (`[dlaa] StabilizeMove=0`; `-1` = as in
+  1.2.9, L and M only). The fix for standing still stays.
+- Preset K: wire fences look fuller and flicker less while you stand still. With preset K, DLSS now gets the image in
+  SDR; the flashlight fix works with it as before. `[dlaa] InputModeK=0` (default); `1` = linear HDR as in 1.2.9.
+- Preset K: thin wires (chain-link fences, barbed wire) no longer break up into dots when you move sideways in front of
+  a distant background; they now stay about as whole as with FSR. `[dlaa] ThinMotion=-1` (default, preset K only); `0` =
+  off, `1` = with every preset.
+- Preset K: fences no longer flicker in patches at some distances while you stand still. The fence fix for standing
+  still now runs with every DLSS preset (`[dlaa] Stabilize=-1`). With preset K it costs about 5 % FPS standing still at
+  2560×1440 and about 130 MB of video memory (about 300 MB at 3840×2160).
+- Fixed: "All to defaults" in the menu switched preset L to HDR input until the game was restarted.
+
 **1.2.9**
 - Fixed: bright / dark halo around the weapon when turning with DLSS preset K, with and without the flashlight
   (GitHub #5). It came from the flashlight fix in 1.2.8; the weapon no longer changes the brightness of the scene around
@@ -370,7 +385,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.2.9 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.3.0 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -469,9 +484,11 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   hru.
 - **Světlá stopa za kuželem svítilny při otáčení** (DLSS preset K): od 1.2.8 opraveno, s presetem K automaticky
   (`[dlaa] LightHistoryFix=-1`). V pohybu to stojí část FPS; `LightHistoryFix=0` opravu vypne. Viz `bms_dlss.ini`.
-- **Ploty nebo pletivo se vlní s DLSS presetem L nebo M:** od 1.2.9 je to ve stoje opravené a za pohybu slabší, s L a M
-  automaticky (`[dlaa] Stabilize=-1`, `StabilizeMove=-1`). Když to za pohybu pořád vadí, použij preset K nebo FSR.
-  Viz `bms_dlss.ini`.
+- **Ploty nebo pletivo se ve stoje vlní nebo míhají:** od 1.3.0 opraveno se všemi presety DLSS (s L a M od 1.2.9),
+  automaticky (`[dlaa] Stabilize=-1`). Po zastavení chvíli trvá (asi 16 skutečných snímků), než se uklidní. Za pohybu
+  se ploty s DLSS vlní o něco víc než s FSR. Viz `bms_dlss.ini`.
+- **Skvrnitá stopa za svítilnou s DLSS presetem L nebo M (1.2.9):** opraveno v 1.3.0. Pokud máš ve svém `bms_dlss.ini`
+  `[dlaa] StabilizeMove=-1` nebo `1`, vrať ho na `0`.
 - **Šedé šmouhy na zdi za zbraní** (DLSS preset K, hlavně s Frame Generation): od 1.2.9 opraveno, s presetem K
   automaticky (`[dlaa] WeaponTrailFix=-1`; `0` opravu vypne).
 - **Logy:** `bms_dlss.log` (strana hry) a `bms_dlss_helper.log` (DLSS / FSR / Frame Generation)
@@ -530,11 +547,11 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Při rychlém otáčení je s Frame Generation kolem zbraně a rukou slabé halo (pozadí za zbraní se musí dopočítat).
   S více skutečnými snímky je menší. Tenká čára, kterou vedle zbraně kreslilo DLSS-G, je od 1.2.9 výrazně slabší
   (`[fg] DlssgWeaponEdge`).
-- DLSS presety L a M: za pohybu se ploty a pletivo pořád vlní o něco víc než s FSR, hlavně při pohybu do stran a nejvíc
-  je to vidět s Frame Generation. Od 1.2.9 je to slabší než dřív a ve stoje jsou klidné. Oprava zabere asi 300 MB paměti
-  grafické karty ve 3840×2160 (asi 130 MB ve 2560×1440) a nejvýš 0,5 ms práce GPU na snímek ve 3840×2160, jen s L a M.
-  Za pohybu ztrácí středně velké detaily textur pár procent kontrastu a pomalé měkké změny (kouř, světlo) se můžou
-  o pár snímků opozdit. `[dlaa] StabilizeMove=0` vypne část pro pohyb, `[dlaa] Stabilize=0` část pro stání.
+- DLSS: za pohybu se ploty a pletivo vlní o něco víc než s FSR, hlavně při pohybu do stran a nejvíc s Frame
+  Generation; po zastavení chvíli trvá, než se uklidní. Ve stoje jsou klidné. Oprava pro stání zabere asi 300 MB paměti
+  grafické karty ve 3840×2160 (asi 130 MB ve 2560×1440) a nejvýš 0,25 ms práce GPU na snímek ve 3840×2160
+  (`[dlaa] Stabilize=0` ji vypne). Část pro pohyb (`[dlaa] StabilizeMove`) je od 1.3.0 výchozí vypnutá, protože
+  rozmazávala i světlo svítilny.
 - U DLSS-G použije ovladač vlastní preset generování snímků; přepsání presetu FG v NVIDIA App / Profile Inspectoru
   se na mod nemusí uplatnit.
 - FSR Frame Generation 3×–6× velmi rychlé efekty prolíná (paprsek tau kanónu může být v generovaných snímcích
@@ -591,6 +608,19 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.3.0**
+- Opraveno: skvrnitá stopa za kuželem svítilny s DLSS presety L a M. Způsobila ji oprava plotů za pohybu z 1.2.9, která
+  vyhlazovala i pohybující se světlo. Tato část je teď výchozí vypnutá (`[dlaa] StabilizeMove=0`; `-1` = jako v 1.2.9,
+  jen L a M). Oprava pro stání zůstává.
+- Preset K: drátěné ploty jsou ve stoje plnější a méně se chvějí. S presetem K teď DLSS dostává obraz v SDR; oprava
+  svítilny s ním funguje jako dřív. `[dlaa] InputModeK=0` (výchozí); `1` = lineární HDR jako v 1.2.9.
+- Preset K: tenké dráty (pletivo, ostnatý drát) se při pohybu do boku před vzdáleným pozadím už nerozpadají na tečky,
+  drží zhruba jako s FSR. `[dlaa] ThinMotion=-1` (výchozí, jen preset K); `0` = vypnuto, `1` = se všemi presety.
+- Preset K: ploty se ve stoje v některých vzdálenostech už nemíhají po skvrnách. Oprava plotů pro stání teď běží se
+  všemi presety DLSS (`[dlaa] Stabilize=-1`). S presetem K stojí ve stoje asi 5 % FPS ve 2560×1440 a asi 130 MB paměti
+  grafické karty (asi 300 MB ve 3840×2160).
+- Opraveno: „Vše na výchozí“ v menu přepnulo preset L na vstup HDR až do restartu hry.
+
 **1.2.9**
 - Opraveno: světlý / tmavý okraj (halo) kolem zbraně při otáčení s DLSS presetem K, se svítilnou i bez ní (GitHub #5).
   Způsobila ho oprava svítilny z 1.2.8; zbraň už nemění jas scény kolem sebe (`[dlaa] LightDemodWeapon=2`, výchozí;
