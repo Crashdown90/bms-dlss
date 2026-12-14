@@ -1,0 +1,57 @@
+name: Nexus Mods - update description
+
+# Manual only. Replaces the mod page description on Nexus Mods with
+# tools/release/nexus-description.bbcode from the default branch. Uploads no file.
+# dry_run (default) only checks the API key, the mod and the text.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only check, change nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-upload
+  cancel-in-progress: false
+
+jobs:
+  description:
+    runs-on: ubuntu-latest
+    env:
+      API: https://api.nexusmods.com/v3
+      GAME: blackmesa
+      MOD: "58"
+      DRY_RUN: ${{ inputs.dry_run }}
+      NEXUS_API_KEY: ${{ secrets.NEXUS_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update the mod page description
+        run: |
+          set -euo pipefail
+          [ -n "${NEXUS_API_KEY:-}" ] || { echo "Secret NEXUS_API_KEY is missing"; exit 1; }
+          F=tools/release/nexus-description.bbcode
+          [ -s "$F" ] || { echo "$F missing"; exit 1; }
+          ! grep -q "PENDING" "$F" || { echo "Description still contains PENDING"; exit 1; }
+          echo "description: $(wc -c < "$F") bytes"
+          api() {  # method path [json]
+            if [ $# -ge 3 ]; then
+              code=$(curl -sS -o resp.json -w '%{http_code}' -X "$1" -H "apikey: $NEXUS_API_KEY" \
+                -H 'Accept: application/json' -H 'Content-Type: application/json' --data "$3" "$API$2")
+            else
+              code=$(curl -sS -o resp.json -w '%{http_code}' -X "$1" -H "apikey: $NEXUS_API_KEY" \
+                -H 'Accept: application/json' "$API$2")
+            fi
+            echo "$1 $2 -> HTTP $code"
+            case "$code" in 2*) ;; *) head -c 1500 resp.json; echo; exit 1;; esac
+          }
+          api GET "/games/$GAME/mods/$MOD"
+          MODID=$(jq -r '.data.id' resp.json)
+          echo "mod: $(jq -r '.data.name' resp.json), version on Nexus $(jq -r '.data.version' resp.json)"
+          if [ "$DRY_RUN" = "true" ]; then echo "dry_run: description not changed"; exit 0; fi
+          api PATCH "/mods/$MODID" "$(jq -n --rawfile d "$F" '{description: ($d | gsub("\r"; ""))}')"
+          echo "description updated"
