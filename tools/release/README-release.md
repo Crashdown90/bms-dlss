@@ -108,6 +108,9 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   `[dlaa] StabilizeMove=-1` or `1` in your `bms_dlss.ini`, set it back to `0`.
 - **Grey smudges on the wall behind the weapon** (DLSS preset K, mostly with frame generation): fixed since 1.2.9, on
   automatically with preset K (`[dlaa] WeaponTrailFix=-1`; `0` turns it off).
+- **Black screen for a moment on Alt+Tab with Windows Auto HDR:** a player fixed it in the NVIDIA app (Black Mesa
+  profile) by setting "Vulkan/OpenGL Present Method" to "Prefer layered on DXGI Swapchain". The mod works with this
+  setting, including frame generation.
 - **Logs:** `bms_dlss.log` (game side) and `bms_dlss_helper.log` (DLSS / FSR / frame generation) in
   `bin\thirdparty\dxvk-windows-x86`, previous run as `.prev`. The menu item "Save a bug report" (Performance section)
   collects them into one folder.
@@ -491,6 +494,9 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   `[dlaa] StabilizeMove=-1` nebo `1`, vrať ho na `0`.
 - **Šedé šmouhy na zdi za zbraní** (DLSS preset K, hlavně s Frame Generation): od 1.2.9 opraveno, s presetem K
   automaticky (`[dlaa] WeaponTrailFix=-1`; `0` opravu vypne).
+- **Při Alt+Tabu na chvíli černá obrazovka se zapnutým Auto HDR ve Windows:** jeden hráč to vyřešil v NVIDIA app
+  (profil Black Mesa) nastavením „Vulkan/OpenGL Present Method“ na „Prefer layered on DXGI Swapchain“. Mod s tímto
+  nastavením funguje, i s Frame Generation.
 - **Logy:** `bms_dlss.log` (strana hry) a `bms_dlss_helper.log` (DLSS / FSR / Frame Generation)
   v `bin\thirdparty\dxvk-windows-x86`, minulé spuštění jako `.prev`. Položka menu „Uložit hlášení chyby“ (oddíl
   Výkon) je sebere do jedné složky.
