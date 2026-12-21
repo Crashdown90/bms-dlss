@@ -51,4 +51,4 @@ the mod in multiplayer.
 
 SHA256 of `bms-dlss-1.4.0.zip`: `a54cee127397decb697032e6a9309669484ad819c524232ee7ab6b2758ad4afe`
 
-VirusTotal: PENDING
+VirusTotal: 0 / 65 (https://www.virustotal.com/gui/file/a54cee127397decb697032e6a9309669484ad819c524232ee7ab6b2758ad4afe)
