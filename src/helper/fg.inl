@@ -2169,6 +2169,7 @@ static void FgDestroySnaps() {
     }
     g_fgSnapOk = false;
     g_fgSnapWanted = false;
+    StabViewsGone();  // sady stabilizatoru mohou ukazovat na MV snapshotu
 }
 
 // Most reimportuje zdroje (zmena rozliseni sceny): feature a snapshoty patri ke stare velikosti. Vola ImportResources

@@ -1318,7 +1318,7 @@ void Interop_OnPresent() {
                          g_sh->objMvStatValPixels, g_sh->objMvStatValMean, g_sh->objMvStatValMax,
                          g_sh->objMvStatValMean < 0.05f ? "OK" : "CHYBA, cil < 0.05");
         }
-        char partB[720], lat[512], rm[320];  // partB: cast B vcetne pocitadel LightsB (400 B radek orezavalo)
+        char partB[720], lat[512], rm[1600];  // rm: maska, lasery, posouvane textury (640 B orezavalo)  // partB: cast B vcetne pocitadel LightsB (400 B radek orezavalo)
         ProxyPartBPerf(partB, sizeof partB);  // cast B: prazdne, kdyz se v intervalu neobjevila
         ProxyLatencyPerf(lat, sizeof lat);    // regulator latence: prazdne pri [latency] Mode=0
         ProxyReactivePerf(rm, sizeof rm);     // maska reaktivity: prazdne pri [upscale] ReactiveMask=0

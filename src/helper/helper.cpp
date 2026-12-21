@@ -5103,8 +5103,10 @@ static struct {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet set[2] = {};
-    VkImageView inView[2] = {};
+    // sady: klic (vstup, obraz MV snimku) - s FG se obraz MV strida mezi g_mvImg a snapshoty, sada se prepisuje jen vyjimecne
+    VkDescriptorSet set[8] = {};
+    VkImageView inView[8] = {}, mvView[8] = {};
+    uint32_t nextSet = 0;
     VkImage ring = VK_NULL_HANDLE;
     VkDeviceMemory ringMem = VK_NULL_HANDLE;
     VkImageView ringView = VK_NULL_HANDLE;
@@ -5117,6 +5119,7 @@ static struct {
 struct StabPush {
     int32_t slot, phases, reset, pad;
     float lo, hi, strength;
+    float mvMin;   // MV (px renderu) nad tuto mez a v obraze = pohyb v obraze (posouvana textura, objekt): neustalovat
 };
 
 // Jednou za snimek: nacte nastaveni, vypinac za behu (Alt + StabilizeKey, jen kdyz je nastavena) a urci, co v tomto
@@ -5175,7 +5178,7 @@ static void StabUpdate(bool dlssOn, bool dlssLM, bool fsr) {
 // Pohledy finalnich obrazu zanikly (DestroySized, GPU stoji): sady stabilizatoru prepsat i pri stejnem rozliseni - novy
 // pohled muze dostat stejny handle a porovnani v StabEnsure by zmenu nepoznalo. Historie patri ke starym obrazum.
 static void StabViewsGone() {
-    g_stab.inView[0] = g_stab.inView[1] = VK_NULL_HANDLE;
+    for (int i = 0; i < 8; ++i) g_stab.inView[i] = g_stab.mvView[i] = VK_NULL_HANDLE;
     g_stab.lastN = 0;
 }
 
@@ -5192,38 +5195,40 @@ static void StabDestroyImages() {
 }
 
 // Pripravi pipeline, obrazy velikosti W x H s P vrstvami a sadu pro dany vstupni pohled. false = nejde (trvale).
-static bool StabEnsure(uint32_t P, VkImageView inView, int which) {
+// Vraci index sady (0..7) pro vstup inView a obraz MV mvView, -1 = chyba
+static int StabEnsure(uint32_t P, VkImageView inView, VkImageView mvView) {
     const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
     if (!g_stab.pipe) {
-        const VkDescriptorSetLayoutBinding b[4] = {
+        const VkDescriptorSetLayoutBinding b[5] = {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-        const VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b};
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        const VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, b};
         const VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(StabPush)};
         if (!FormatHas(fmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !FormatHas(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ||
             vk.vkCreateDescriptorSetLayout(g_dev, &dlci, nullptr, &g_stab.dsl) != VK_SUCCESS)
-            return false;
+            return -1;
         const VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_stab.dsl, 1, &pcr};
-        if (vk.vkCreatePipelineLayout(g_dev, &plci, nullptr, &g_stab.layout) != VK_SUCCESS) return false;
+        if (vk.vkCreatePipelineLayout(g_dev, &plci, nullptr, &g_stab.layout) != VK_SUCCESS) return -1;
         VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof kStabCompSpv, kStabCompSpv};
         VkShaderModule sm = VK_NULL_HANDLE;
-        if (vk.vkCreateShaderModule(g_dev, &smci, nullptr, &sm) != VK_SUCCESS) return false;
+        if (vk.vkCreateShaderModule(g_dev, &smci, nullptr, &sm) != VK_SUCCESS) return -1;
         VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main"};
         cpci.layout = g_stab.layout;
         const VkResult r = vk.vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &g_stab.pipe);
         vk.vkDestroyShaderModule(g_dev, sm, nullptr);
-        if (r != VK_SUCCESS) return false;
-        const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8};
-        const VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 1, &ps};
-        if (vk.vkCreateDescriptorPool(g_dev, &dpci, nullptr, &g_stab.pool) != VK_SUCCESS) return false;
-        const VkDescriptorSetLayout l2[2] = {g_stab.dsl, g_stab.dsl};
-        const VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_stab.pool, 2, l2};
-        if (vk.vkAllocateDescriptorSets(g_dev, &dsai, g_stab.set) != VK_SUCCESS) return false;
+        if (r != VK_SUCCESS) return -1;
+        const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8}};
+        const VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 8, 2, ps};
+        if (vk.vkCreateDescriptorPool(g_dev, &dpci, nullptr, &g_stab.pool) != VK_SUCCESS) return -1;
+        VkDescriptorSetLayout l8[8];
+        for (int i = 0; i < 8; ++i) l8[i] = g_stab.dsl;
+        const VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_stab.pool, 8, l8};
+        if (vk.vkAllocateDescriptorSets(g_dev, &dsai, g_stab.set) != VK_SUCCESS) return -1;
     }
-    bool rewrite = g_stab.inView[which] != inView;
     if (g_stab.w != g_w || g_stab.h != g_h || g_stab.layers != P) {
         DeviceWaitIdleLocked();
         StabDestroyImages();
@@ -5238,58 +5243,67 @@ static bool StabEnsure(uint32_t P, VkImageView inView, int which) {
         ci.usage = VK_IMAGE_USAGE_STORAGE_BIT;
         ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (vk.vkCreateImage(g_dev, &ci, nullptr, &g_stab.ring) != VK_SUCCESS) return false;
+        if (vk.vkCreateImage(g_dev, &ci, nullptr, &g_stab.ring) != VK_SUCCESS) return -1;
         VkMemoryRequirements req = {};
         vk.vkGetImageMemoryRequirements(g_dev, g_stab.ring, &req);
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, DeviceLocalType(req.memoryTypeBits)};
         if (ai.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g_dev, &ai, nullptr, &g_stab.ringMem) != VK_SUCCESS ||
             vk.vkBindImageMemory(g_dev, g_stab.ring, g_stab.ringMem, 0) != VK_SUCCESS)
-            return false;
+            return -1;
         VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = g_stab.ring;
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         vci.format = fmt;
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, P};
-        if (vk.vkCreateImageView(g_dev, &vci, nullptr, &g_stab.ringView) != VK_SUCCESS) return false;
+        if (vk.vkCreateImageView(g_dev, &vci, nullptr, &g_stab.ringView) != VK_SUCCESS) return -1;
         if (!MakeOwnImage(g_stab.cnt, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, g_w, g_h) ||
             !MakeOwnImage(g_stab.out, fmt, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, g_w, g_h))
-            return false;
+            return -1;
         g_stab.w = g_w;
         g_stab.h = g_h;
         g_stab.layers = P;
         g_stab.fresh = true;
         g_stab.sinceReset = 0;
-        g_stab.inView[0] = g_stab.inView[1] = VK_NULL_HANDLE;
-        rewrite = true;
+        for (int k = 0; k < 8; ++k) g_stab.inView[k] = g_stab.mvView[k] = VK_NULL_HANDLE;
         Log("stabilizator: obrazy %ux%u, kruh %u vrstev (%.0f MB), prah %.0f..%.0f / 255", g_w, g_h, P,
             (double)req.size / 1048576.0, g_stab.lo * 255.0f, g_stab.hi * 255.0f);
     }
-    if (rewrite) {
-        if (g_stab.inView[which]) DeviceWaitIdleLocked();   // sada muze byt v rozpracovanem snimku
-        const VkDescriptorImageInfo ii[4] = {{VK_NULL_HANDLE, inView, VK_IMAGE_LAYOUT_GENERAL},
-                                             {VK_NULL_HANDLE, g_stab.ringView, VK_IMAGE_LAYOUT_GENERAL},
-                                             {VK_NULL_HANDLE, g_stab.cnt.view, VK_IMAGE_LAYOUT_GENERAL},
-                                             {VK_NULL_HANDLE, g_stab.out.view, VK_IMAGE_LAYOUT_GENERAL}};
-        VkWriteDescriptorSet wr[4];
-        for (uint32_t i = 0; i < 4; ++i)
-            wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_stab.set[which], i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], nullptr, nullptr};
-        vk.vkUpdateDescriptorSets(g_dev, 4, wr, 0, nullptr);
-        g_stab.inView[which] = inView;
+    for (int k = 0; k < 8; ++k)
+        if (g_stab.inView[k] == inView && g_stab.mvView[k] == mvView) return k;
+    int k = -1;
+    for (int i = 0; i < 8 && k < 0; ++i)
+        if (!g_stab.inView[i]) k = i;
+    if (k < 0) {  // vsech 8 obsazeno (nove pohledy po zmene obrazu): prepsat dalsi v poradi
+        k = (int)(g_stab.nextSet++ % 8u);
+        DeviceWaitIdleLocked();   // sada muze byt v rozpracovanem snimku
     }
-    return true;
+    const VkDescriptorImageInfo ii[5] = {{VK_NULL_HANDLE, inView, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, g_stab.ringView, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, g_stab.cnt.view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, g_stab.out.view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {g_sampler, mvView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkWriteDescriptorSet wr[5];
+    for (uint32_t i = 0; i < 5; ++i)
+        wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_stab.set[k], i, 0, 1,
+                 i == 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], nullptr, nullptr};
+    vk.vkUpdateDescriptorSets(g_dev, 5, wr, 0, nullptr);
+    g_stab.inView[k] = inView;
+    g_stab.mvView[k] = mvView;
+    return k;
 }
 
 // Prida pruchod za finalni obraz (GENERAL, naposledy zapsany compute shaderem). Vraci novy finalni obraz, nebo puvodni.
 static VkImage StabPass(VkCommandBuffer cmd, VkImage finalImg, uint64_t N, bool reset) {
     const uint32_t P = g_sh->jitterPhases;
-    if (g_scIn || P < 2 || P > 16 || (finalImg != g_outImg.img && finalImg != g_sharpImg.img)) {
+    if (g_scIn || P < 2 || P > 16 || (finalImg != g_outImg.img && finalImg != g_sharpImg.img) || !g_mvCur || !g_mvCur->view) {
         static bool s_said;
         if (!s_said) Log("stabilizator: vynechan (finalni obraz RGBA16F, nebo %u fazi jitteru mimo 2..16)", P);
         s_said = true;
         return finalImg;
     }
     const int which = finalImg == g_sharpImg.img ? 1 : 0;
-    if (!StabEnsure(P, which ? g_sharpImg.view : g_outImg.view, which)) {
+    const int si = StabEnsure(P, which ? g_sharpImg.view : g_outImg.view, g_mvCur->view);
+    if (si < 0) {
         g_stab.failed = true;
         StabDestroyImages();
         Log("WARN: stabilizator: priprava selhala (pamet GPU?), bezi se bez nej");
@@ -5307,8 +5321,9 @@ static VkImage StabPass(VkCommandBuffer cmd, VkImage finalImg, uint64_t N, bool 
     b[1].subresourceRange.layerCount = P;
     vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 4, b);
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.pipe);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.layout, 0, 1, &g_stab.set[which], 0, nullptr);
-    const StabPush sp = {(int32_t)(g_stab.frame % P), (int32_t)P, g_stab.sinceReset < P ? 1 : 0, 0, g_stab.lo, g_stab.hi, g_stab.strength};
+    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.layout, 0, 1, &g_stab.set[si], 0, nullptr);
+    const StabPush sp = {(int32_t)(g_stab.frame % P), (int32_t)P, g_stab.sinceReset < P ? 1 : 0, 0, g_stab.lo, g_stab.hi, g_stab.strength,
+                         0.25f};
     vk.vkCmdPushConstants(cmd, g_stab.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
     vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
     ++g_stab.frame;

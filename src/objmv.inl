@@ -509,8 +509,11 @@ static uint64_t OmMix(uint64_t h, uint64_t v) {
 
 static void OmRecord(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, INT base, UINT minIdx, UINT numVerts, UINT startIdx,
                      UINT prims) {
-    // G-buffer hlavniho pohledu: RT0 = R32F velikosti backbufferu, pred koncem sceny
-    if (!g_omActive || g_sceneEndDone || g_rt0Fmt != D3DFMT_R32F || !g_bbW || g_rt0W != g_bbW || g_rt0H != g_bbH) return;
+    // G-buffer hlavniho pohledu: RT0 = linearni hloubka velikosti backbufferu, pred koncem sceny. Hra do sestaveni
+    // 26768221 R32F, od public-beta 27526170 (2026-12-19) R16F (normaly v RT1 A8R8G8B8 misto A16B16G16R16F)
+    if (!g_omActive || g_sceneEndDone || (g_rt0Fmt != D3DFMT_R32F && g_rt0Fmt != D3DFMT_R16F) || !g_bbW ||
+        g_rt0W != g_bbW || g_rt0H != g_bbH)
+        return;
     const LONGLONG t0 = OmQpc();
     OmStat& st = g_omF;
     ++st.seen;
@@ -935,7 +938,12 @@ static unsigned OmDrawList(IDirect3DDevice9* d, bool skinOk, OmStat& st, bool* d
     return drawn;
 }
 
-static unsigned OmDraw(IDirect3DDevice9* d, size_t nSkin, OmStat& st) {
+// [upscale] ScrollFix=2 (src/reactive.inl, vlozeno az za timto souborem): posouvane textury jako MV slozi do OBJMV
+static bool ScrlMvPending();
+static unsigned ScrlMvComposite(IDirect3DDevice9* d, UINT w, UINT h);
+
+// comp: 1 = do OBJMV se po objektech slozily i MV posouvanych textur
+static unsigned OmDraw(IDirect3DDevice9* d, size_t nSkin, OmStat& st, unsigned* comp) {
     // Palety kosti (aktualni a minula) do textury, jednou za snimek. Poradi radku = poradi skinned v g_omList.
     bool skinOk = false;
     if (nSkin && g_omPalTex) {
@@ -997,6 +1005,8 @@ static unsigned OmDraw(IDirect3DDevice9* d, size_t nSkin, OmStat& st) {
     bool drop = false;
     if (SUCCEEDED(hrRT) && SUCCEEDED(hrDS)) {
         drawn = OmDrawList(d, skinOk, st, &drop);
+        // posouvane textury: MV kamery + posun textury tam, kde neni blizsi pohyblivy objekt (D24S8 OBJMV)
+        if (!drop && ScrlMvPending()) *comp = ScrlMvComposite(d, g_omW, g_omH);
     } else {
         drop = true;
         if (!g_omTargetLogged) {
@@ -1023,6 +1033,7 @@ static unsigned OmDraw(IDirect3DDevice9* d, size_t nSkin, OmStat& st) {
     OmSafeRelease(oldDS);
     if (FAILED(hr)) {
         OmFail("obnova stavu hry (StateBlock::Apply)", hr);
+        *comp = 0;
         return 0;
     }
     if (g_capState == CAP_ACTIVE)
@@ -1030,6 +1041,7 @@ static unsigned OmDraw(IDirect3DDevice9* d, size_t nSkin, OmStat& st) {
             drop ? " ZAHOZENA" : "", (unsigned)g_omCur.size(), g_omGuardHits);
     if (drop) {
         ++st.dropped;
+        *comp = 0;
         return 0;
     }
     return drawn;
@@ -1091,9 +1103,10 @@ static unsigned OmBatch(IDirect3DDevice9* d) {
         g_omList.push_back((int)i);
     }
 
-    // Nic k prehrani: bez state blocku, Clear i kopie OBJMV (objMvCount = 0, helper OBJMV necte)
-    unsigned drawn = 0;
-    if (!g_omList.empty() && OmEnsure(d, g_bbW, g_bbH)) drawn = OmDraw(d, nSkin, st);
+    // Nic k prehrani: bez state blocku, Clear i kopie OBJMV (objMvCount = 0, helper OBJMV necte). Posouvane textury
+    // jako MV ([upscale] ScrollFix=2) davku spusti i bez pohyblivych objektu.
+    unsigned drawn = 0, comp = 0;
+    if ((!g_omList.empty() || ScrlMvPending()) && OmEnsure(d, g_bbW, g_bbH)) drawn = OmDraw(d, nSkin, st, &comp);
     st.replayed += drawn;
     OmCloseWindow();  // dalsi Locky uz davku neovlivni
 
@@ -1117,7 +1130,7 @@ static unsigned OmBatch(IDirect3DDevice9* d) {
     const LONGLONG dt = OmQpc() - t0;
     st.batchQpc += dt;
     if (dt > st.batchMaxQpc) st.batchMaxQpc = dt;
-    return drawn;
+    return drawn + comp;
 }
 
 // Rezim pro helper (BmsdShared::objMvMode)

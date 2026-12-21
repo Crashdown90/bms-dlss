@@ -1,4 +1,4 @@
-# bms-dlss 1.3.0 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.4.0 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -231,9 +231,30 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   and pressing it right after the overlay appears closes it again.
 - Security-camera monitors: ghost trails behind objects moving in the camera image were reported but could not be
   reproduced; the grain and image changes are fixed in 1.2.5. If you still see trails, please report the place.
+- DLSS preset K: laser beams ripple while you move and can leave faint outlines of the walls behind them. This comes
+  from preset K itself (the same with `[upscale] LaserFix=0`); presets L, M and FSR look fine there.
+- Visible steps in dark grey gradients (e.g. in dark tunnels) come from the game. They look the same with the mod
+  switched off (Alt+F8).
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.4.0**
+- Fixed for the Steam public beta of Black Mesa (build 27526170): motion vectors of moving objects work again, so the
+  tram, moving signs and other moving things stay sharp with DLSS (GitHub #1). The beta stores scene depth in a
+  different format; the mod now accepts both, so it works on the beta and on the normal branch.
+- Fixed: at native resolution (DLAA / FSR Native AA) the floor in the light of lamps and glowing objects could
+  flicker with small black spots (GitHub #3). `[upscale] LightJitterFix=1` (default); `0` = off.
+- Laser beams (Lambda labs, Xen, tripmines, turrets) keep their look with DLSS and FSR. Before, the upscaler smoothed
+  the moving beam and it looked calmer or more smeared than in the game, mostly with presets K and M. DLSS now uses only
+  the current frame on the beams and FSR gets them in its reactive mask. Only the bright part of the beam is marked,
+  so walls behind the beams keep a clean image. `[upscale] LaserFix=1` and `LaserMaskMin=0.35` (defaults); `LaserFix=0`
+  = off. Also works in Black Mesa: Blue Shift, which uses the same beam textures.
+- Conveyor belts and other scrolling textures (flowing slime, energy shields on Xen) are no longer smeared with DLSS.
+  The mod gives DLSS motion vectors for the moving texture, and the fence fix for standing still skips pixels that
+  move on screen, so a running belt stays as sharp as with FSR. `[upscale] ScrollFix=2` (default, needs
+  `[mv] ObjectMV=1`). Where that is not possible (the slime river with its wave layer) and with FSR, the surface gets
+  the same treatment as water; `ScrollFix=1` does that everywhere, `0` = off.
+
 **1.3.0**
 - Fixed: blotchy trail behind the flashlight cone with DLSS presets L and M. It came from the fence fix for moving in
   1.2.9, which also smoothed the moving light. That part is now off by default (`[dlaa] StabilizeMove=0`; `-1` = as in
@@ -388,7 +409,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.3.0 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.4.0 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -611,9 +632,29 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   zavře.
 - Monitory bezpečnostních kamer: hlášené stopy za pohybujícími se objekty v obraze kamery se nepodařilo vyvolat;
   zrnění a změny obrazu jsou opravené v 1.2.5. Pokud stopy pořád vidíš, napiš prosím, na kterém místě.
+- DLSS preset K: laserové paprsky se za pohybu vlní a za nimi mohou být vidět slabé obrysy stěn. Dělá to samotný
+  preset K (stejné je to i s `[upscale] LaserFix=0`); presety L, M a FSR jsou na stejném místě v pořádku.
+- Viditelné stupně v tmavých šedých přechodech (např. v tmavých tunelech) jsou ze hry. Stejně vypadají i s vypnutým
+  modem (Alt+F8).
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.4.0**
+- Oprava pro veřejnou betu Black Mesa na Steamu (build 27526170): pohybové vektory pohyblivých objektů zase fungují,
+  takže tramvaj, pohyblivé nápisy a další pohyblivé věci jsou s DLSS ostré (GitHub #1). Beta ukládá hloubku scény
+  v jiném formátu; mod teď přijme oba, takže funguje na betě i na běžné větvi.
+- Opraveno: v nativním rozlišení (DLAA / FSR Native AA) mohla podlaha ve světle lamp a svítících předmětů problikávat
+  malými černými skvrnami (GitHub #3). `[upscale] LightJitterFix=1` (výchozí); `0` = vypnuto.
+- Laserové paprsky (laboratoře Lambda, Xen, laserové miny, věže) si s DLSS a FSR drží svůj vzhled. Dřív je upscaler
+  vyhlazoval a paprsek byl klidnější nebo rozmazanější než ve hře, hlavně s presety K a M. DLSS teď na paprscích používá
+  jen aktuální snímek a FSR je dostává v reactive masce. Označí se jen jasná část paprsku, takže stěny za paprsky
+  zůstanou čisté. `[upscale] LaserFix=1` a `LaserMaskMin=0.35` (výchozí); `LaserFix=0` = vypnuto. Funguje i v Black
+  Mesa: Blue Shift, které používá stejné textury paprsků.
+- Dopravníkové pásy a jiné posouvané textury (tekoucí sliz, energetické štíty na Xenu) už nejsou s DLSS rozmazané.
+  Mod dává DLSS pohybové vektory pro posun textury a oprava plotů pro stání vynechá pixely, které se v obraze hýbou,
+  takže jedoucí pás je ostrý jako s FSR. `[upscale] ScrollFix=2` (výchozí, potřebuje `[mv] ObjectMV=1`). Kde to nejde
+  (slizová řeka s vrstvou vln) a s FSR se plocha ošetří jako voda; `ScrollFix=1` tak ošetří všechno, `0` = vypnuto.
+
 **1.3.0**
 - Opraveno: skvrnitá stopa za kuželem svítilny s DLSS presety L a M. Způsobila ji oprava plotů za pohybu z 1.2.9, která
   vyhlazovala i pohybující se světlo. Tato část je teď výchozí vypnutá (`[dlaa] StabilizeMove=0`; `-1` = jako v 1.2.9,

@@ -39,7 +39,8 @@ foreach ($sh in @(@('vs_3_0', 'VSBrush', 'kObjMvVsBrush', 'objmv_vs_brush'),
                   @('ps_3_0', 'PSEdge1', 'kWaterEdge1Ps', 'water_edge1_ps', 'water.hlsl'),
                   @('ps_3_0', 'PSEdge2', 'kWaterEdge2Ps', 'water_edge2_ps', 'water.hlsl'),
                   @('ps_3_0', 'PSEdge3', 'kWaterEdge3Ps', 'water_edge3_ps', 'water.hlsl'),
-                  @('ps_2_0', 'PSCompose', 'kHudRsPs', 'hudrs_ps', 'hudrs.hlsl'))) {
+                  @('ps_2_0', 'PSCompose', 'kHudRsPs', 'hudrs_ps', 'hudrs.hlsl'),
+                  @('ps_2_0', 'PSLasTex', 'kLasTexPs', 'lasertex_ps', 'lasermask.hlsl'))) {
     $src = "$root\src\shaders\$(if ($sh.Count -gt 4) { $sh[4] } else { 'objmv.hlsl' })"
     $hdr = "$gen\$($sh[3]).h"
     # /WX: varovani je chyba. fxc pise i hlaseni o uspechu; pres cmd 2>&1 a vypsat jen pri chybe (jako u glslang).
@@ -47,6 +48,22 @@ foreach ($sh in @(@('vs_3_0', 'VSBrush', 'kObjMvVsBrush', 'objmv_vs_brush'),
     if ($LASTEXITCODE -ne 0) { $out | Write-Host; throw "Preklad shaderu $src ($($sh[1])) selhal (kod $LASTEXITCODE)." }
     Write-Host "OK: $hdr"
 }
+# [upscale] ScrollFix=2 (src\shaders\scrollmv.hlsl): PS posunu textury pro kazdy vystup VS hry TEXCOORD0..7 (.xy / .zw)
+# -> build\gen\scrlmv_ps_<n><xy|zw>.h (kScrlMvPs<n><Xy|Zw>), slozeni do OBJMV -> scrlmv_comp_ps.h (kScrlMvCompPs)
+$smvSrc = "$root\src\shaders\scrollmv.hlsl"
+foreach ($tc in 0..7) {
+    foreach ($zw in 0, 1) {
+        $suf = if ($zw) { 'zw' } else { 'xy' }
+        $name = "kScrlMvPs$tc$(if ($zw) { 'Zw' } else { 'Xy' })"
+        $hdr = "$gen\scrlmv_ps_$tc$suf.h"
+        $out = cmd /c "`"$fxc`" /nologo /O3 /WX /T ps_3_0 /E PSScrlMv /D SCRL_TC=$tc /D SCRL_ZW=$zw /Vn $name /Fh `"$hdr`" `"$smvSrc`" 2>&1"
+        if ($LASTEXITCODE -ne 0) { $out | Write-Host; throw "Preklad shaderu $smvSrc (PSScrlMv $tc $suf) selhal (kod $LASTEXITCODE)." }
+    }
+}
+$hdr = "$gen\scrlmv_comp_ps.h"
+$out = cmd /c "`"$fxc`" /nologo /O3 /WX /T ps_3_0 /E PSScrlMvComp /Vn kScrlMvCompPs /Fh `"$hdr`" `"$smvSrc`" 2>&1"
+if ($LASTEXITCODE -ne 0) { $out | Write-Host; throw "Preklad shaderu $smvSrc (PSScrlMvComp) selhal (kod $LASTEXITCODE)." }
+Write-Host "OK: $gen\scrlmv_*.h (17 shaderu)"
 
 # /utf-8: texty menu (src/menu_text.inl) jsou v UTF-8; gdi32: atlas pisma menu (src/menu.inl)
 # VERSIONINFO (src\res\d3d9.rc, verze v src\res\version.h)
