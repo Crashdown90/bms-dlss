@@ -976,7 +976,7 @@ static void LasOnNewDevice() {
     g_lasMem.clear();
 }
 
-// Posouvane textury ([upscale] ScrollFix): dopravniky, reky z modelu, stity na Xenu, obrazovky s posouvanym obrazem.
+// Posouvane textury ([upscale] ScrollFix): dopravniky, reky z modelu, obrazovky s posouvanym obrazem.
 // Geometrie stoji a hra posouva jen souradnice textury (proxy materialu TextureScroll / TextureTransform -> konstanta
 // VS s transformaci textury, v CTAB napr. cBaseTexCoordTransform, cBaseTextureTransform, cDetailTexCoordTransform),
 // takze MV = 0 a DLSS / FSR texturu z vice snimku rozmazou. Draw, jehoz transformace textury se meni snimek po snimku,
@@ -992,6 +992,7 @@ static void LasOnNewDevice() {
 // draw s novou hodnotou. Transformace jednotkove (vetsina draw) se nesleduji vubec. Kdyz se v jednom snimku meni prilis
 // mnoho klicu (kScrlMaxKeys - transformace zavisla na kamere?), dalsi snimek se nic neznaci. Voda (PS vody, WtrNotePs),
 // stin vrzeny na svet (cTextureJitter) a cBlendMaskTexCoordTransform (hra v c14..15 nechava matici kamery) se vynechavaji.
+// Michane vrstvy (silova pole a stity na Xenu) se od 1.4.1 neznaci (RmClassify).
 static const int kScrlSlots = 2048;           // mista tabulky klicu (mocnina 2)
 static const int kScrlVals = 4;               // ruznych hodnot transformace na klic a snimek
 static const int kScrlMaxF = 32;              // floatu transformace (8 registru)
@@ -1540,9 +1541,12 @@ static inline int RmClassify(IDirect3DDevice9* d) {
             if (g_cfg.laserFix >= 3) return RM_LASER;
         }
     }
-    // posouvana textura (dopravnik, reka, stit) - pred rozdelenim podle michani (stity jsou aditivni); ne voda (PS vody
+    // posouvana textura (dopravnik, reka) - pred rozdelenim podle michani; ne voda (PS vody
     // i s vypnutou opravou vody) a ne ziva obrazovka (ta ma silnejsi znacku)
-    if (g_scrlFrame && !g_wtrBound && ScrlDraw() && !(g_cfg.liveScreens && !g_rsAlphaBlend && ScrIsLiveDraw(d)))
+    // Michana vrstva (silove pole, stit) se neznaci: je skrz ni videt a znacka by vzala
+    // historii i vecem za ni (Interloper bm_c4a3b: trubky a mriz za cervenym polem se trpytily, FSR i DLSS). Proto bez
+    // znacky, jako ve verzi 1.3.0. Pruhledne vrstvy s alpha testem (vlny na slizove rece) se znaci dal.
+    if (g_scrlFrame && !g_wtrBound && ScrlDraw() && !g_rsAlphaBlend && !(g_cfg.liveScreens && ScrIsLiveDraw(d)))
         return RM_SCROLL;
     if (!g_rsAlphaBlend) {
         if (g_cfg.liveScreens && ScrIsLiveDraw(d)) return RM_SCREEN;
@@ -1956,7 +1960,8 @@ template <class F>
 static int ScrlMvDraw(IDirect3DDevice9* d, F draw) {
     const ShaderInfo* si = g_curInfo;
     const uintptr_t vb = (uintptr_t)g_curVB0, ib = (uintptr_t)g_curIB;
-    // Prekryv (alpha test nebo michani): ktere pixely zakryje, rozhoduje alfa textury, kterou replay MV nema (reka
+    // Prekryv (alpha test; michane vrstvy sem od 1.4.1 nejdou, RmClassify): ktere pixely zakryje, rozhoduje alfa
+    // textury, kterou replay MV nema (reka
     // bm_c1a4e: nepruhledna reka + vlny s alpha testem, jiny VB a jina rychlost posunu). Pixely jeho geometrie v SCRMV
     // se zneplatni (MV jen kamery, draw jde do masky jako s ScrollFix=1). Prekryv nakresleny pred spodni vrstvou
     // se nepozna (Source kresli alpha test a pruhledne az po nepruhlednych).

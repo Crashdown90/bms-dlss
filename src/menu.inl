@@ -2028,7 +2028,7 @@ static const MenuItem kItemsDlss[] = {
        [](int id, Src s) { SetDepthMode((unsigned)id, s); }, ChDepth)
         .Ini("dlaa", "DepthMode", "0").Def(BMSD_DEPTH_RAW).App(AppNotEco).Vis(VisDlss).Key("Alt+F5").Osd(OSD_DEPTH),
     MI(IK_CHOICE, S_IT_PHASES, S_HELP_PHASES, []() { return g_phasesSetting; }, SetPhases, ChPhases)
-        .Ini("jitter", "Phases", "8").Def(8).Key("Alt+F2").Osd(OSD_PHASES),
+        .Ini("jitter", "Phases", "8").Def(8).Vis(VisNever).Key("Alt+F2").Osd(OSD_PHASES),  // 1.4.1: skryto, jine nez 8 je na plotech neklidne
     MI(IK_CHOICE, S_IT_PIPELINE, S_HELP_PIPELINE, []() { return Interop_GetPipeline() ? 1 : 0; },
        [](int id, Src s) { SetPipeline(id != 0, s); }, ChPipeline)
         .Ini("bridge", "Pipeline", "1").Def(1).Key("Alt+ScrollLock").Osd(OSD_PIPELINE),

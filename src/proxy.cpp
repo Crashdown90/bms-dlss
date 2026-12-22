@@ -273,11 +273,11 @@ struct Config {
     // [upscale] LaserMaskMin (vychozi 0.35; 0 = cely pas paprsku jako do v130k): paprsek Sprite (a draw se znamym vystupem
     // souradnic zakladni textury TEXCOORD0.xy) jde do masky jen tam, kde je texel textury jasnejsi nez tento prah.
     float laserMaskMin = 0.35f;
-    // [upscale] ScrollFix (vychozi 2 od 1.4.0; 0 = chovani v130h): posouvane textury (dopravniky, reky, stity na Xenu) do masky
+    // [upscale] ScrollFix (vychozi 2 od 1.4.0; 0 = chovani v130h): posouvane textury (dopravniky, reky) do masky
     // proxy jako lasery - geometrie stoji, hra posouva jen souradnice textury (transformace v konstantach VS), MV = 0.
     // Pozna se podle toho, ze se transformace textury draw meni snimek po snimku (src/reactive.inl).
     // 2 = s DLSS skutecne MV posunu textury (pres OBJMV, potrebuje [mv] ObjectMV=1; dve vrstvy s ruznym posunem,
-    // posun mimo zakladni texturu a FSR dal maska jako 1).
+    // posun mimo zakladni texturu a FSR dal maska jako 1). Od 1.4.1 se michane (pruhledne) vrstvy neznaci vubec.
     int scrollFix = 2;
 } g_cfg;
 

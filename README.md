@@ -1,4 +1,4 @@
-# bms-dlss 1.4.0 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.4.1 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -238,6 +238,14 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.4.1**
+- Fixed a bug from 1.4.0: on Xen, edges seen through force fields (pipes, grids, cables) shimmered, mostly with FSR
+  (GitHub #3). The new scrolling texture fix also marked the see-through force field, and that turned off the smoothing
+  for everything behind it. See-through layers are now left alone, as in 1.3.0. If you set `[upscale] ScrollFix=0`
+  because of this, you can set it back to `2`.
+- "Jitter phases" is no longer in the menu. Fences are less stable with anything other than the default 8. If you
+  changed it before, set `[jitter] Phases=8` in `bms_dlss.ini`.
+
 **1.4.0**
 - Fixed for the Steam public beta of Black Mesa (build 27526170): motion vectors of moving objects work again, so the
   tram, moving signs and other moving things stay sharp with DLSS (GitHub #1). The beta stores scene depth in a
@@ -409,7 +417,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.4.0 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.4.1 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -639,6 +647,14 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.4.1**
+- Opravena chyba z 1.4.0: na Xenu se třpytily hrany viděné skrz silová pole (trubky, mříže, kabely), nejvíc s FSR
+  (GitHub #3). Nová oprava posouvaných textur označila i průhledné silové pole a tím vypnula vyhlazení všeho za ním.
+  Průhledné vrstvy se teď nechávají být, stejně jako v 1.3.0. Pokud máš kvůli tomu nastavené `[upscale] ScrollFix=0`,
+  můžeš ho vrátit na `2`.
+- Položka „Fáze jitteru“ už v menu není. S jinou hodnotou než výchozí 8 jsou ploty neklidnější. Pokud ji máš změněnou, nastav
+  v `bms_dlss.ini` `[jitter] Phases=8`.
+
 **1.4.0**
 - Oprava pro veřejnou betu Black Mesa na Steamu (build 27526170): pohybové vektory pohyblivých objektů zase fungují,
   takže tramvaj, pohyblivé nápisy a další pohyblivé věci jsou s DLSS ostré (GitHub #1). Beta ukládá hloubku scény
