@@ -1,7 +1,7 @@
 name: Nexus Mods - update description
 
-# Manual only. Replaces the mod page description on Nexus Mods with
-# tools/release/nexus-description.bbcode from the default branch. Uploads no file.
+# Manual only. Replaces the mod page description and the short summary on Nexus Mods with
+# tools/release/nexus-description.bbcode and tools/release/nexus-summary.txt from the default branch. Uploads no file.
 # dry_run (default) only checks the API key, the mod and the text.
 on:
   workflow_dispatch:
@@ -38,6 +38,11 @@ jobs:
           [ -s "$F" ] || { echo "$F missing"; exit 1; }
           ! grep -q "PENDING" "$F" || { echo "Description still contains PENDING"; exit 1; }
           echo "description: $(wc -c < "$F") bytes"
+          S=tools/release/nexus-summary.txt
+          [ -s "$S" ] || { echo "$S missing"; exit 1; }
+          LEN=$(jq -Rs 'gsub("\\s+"; " ") | length' "$S")
+          [ "$LEN" -le 350 ] || { echo "Summary is too long: $LEN characters (at most 350)"; exit 1; }
+          echo "summary: $LEN characters"
           api() {  # method path [json]
             if [ $# -ge 3 ]; then
               code=$(curl -sS -o resp.json -w '%{http_code}' -X "$1" -H "apikey: $NEXUS_API_KEY" \
@@ -53,5 +58,5 @@ jobs:
           MODID=$(jq -r '.data.id' resp.json)
           echo "mod: $(jq -r '.data.name' resp.json), version on Nexus $(jq -r '.data.version' resp.json)"
           if [ "$DRY_RUN" = "true" ]; then echo "dry_run: description not changed"; exit 0; fi
-          api PATCH "/mods/$MODID" "$(jq -n --rawfile d "$F" '{description: ($d | gsub("\r"; ""))}')"
-          echo "description updated"
+          api PATCH "/mods/$MODID" "$(jq -n --rawfile d "$F" --rawfile s "$S" '{description: ($d | gsub("\r"; "")), summary: $s}')"
+          echo "description and summary updated"

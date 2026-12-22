@@ -1,81 +1,103 @@
-[size=5][b]bms-dlss – DLSS, DLAA, FSR and Frame Generation for Black Mesa[/b][/size]
+[size=5][b]DLSS, DLAA, FSR and Frame Generation for Black Mesa (bms-dlss)[/b][/size]
 
-[b]Note: the file is waiting for a manual review by Nexus (automatic quarantine because of the .exe/.dll, VirusTotal 1/67, only Bkav Pro). Until it's released, download the latest version from GitHub: [url=https://github.com/Crashdown90/bms-dlss/releases]https://github.com/Crashdown90/bms-dlss/releases[/url][/b]
+[b]Note: the file is in automatic quarantine on Nexus because of the .exe and .dll files (VirusTotal 1/67, only Bkav Pro, most likely a false positive, see below) and is waiting for a manual review. Until it's released, download the latest version from GitHub: [url=https://github.com/Crashdown90/bms-dlss/releases]https://github.com/Crashdown90/bms-dlss/releases[/url][/b]
 
-Replaces Black Mesa's anti-aliasing with [b]NVIDIA DLSS / DLAA[/b] or [b]AMD FSR[/b] and adds [b]frame generation[/b] (NVIDIA DLSS Frame Generation or FSR). A much cleaner image on fences, wires and grates, and smooth high frame rates on high refresh rate monitors.
+This mod replaces Black Mesa's anti-aliasing with [b]NVIDIA DLSS / DLAA[/b] or [b]AMD FSR[/b] and adds [b]frame generation[/b] (NVIDIA DLSS Frame Generation or FSR). Fences, wires and grates look much cleaner, and you get smooth high frame rates on high refresh rate monitors.
 
-Download: the Files tab here, or [url=https://github.com/Crashdown90/bms-dlss/releases]GitHub Releases[/url] (same zip, same SHA256).
+Once Nexus releases the file, the Files tab here will have the same zip as [url=https://github.com/Crashdown90/bms-dlss/releases]GitHub Releases[/url], with the same SHA256.
 
 [size=4][b]Features[/b][/size]
 [list]
-[*][b]DLAA[/b] (DLSS at native resolution) and [b]DLSS supersampling[/b] (renders larger and scales down, like DLDSR – the cleanest fences). DLSS presets K, L, M.
-[*][b]AMD FSR[/b] upscaling for any graphics card with Vulkan.
-[*][b]Frame Generation[/b]:
+[*]DLAA (DLSS at native resolution) with DLSS presets K, L and M.
+[*]DLSS supersampling (off by default): the game still renders at native resolution, DLSS builds a larger image from it and the mod scales it down to your screen. It can look sharper, but it costs more GPU time. DLDSR renders the game itself at a higher resolution, so it shows more detail and costs more.
+[*]AMD FSR upscaling for any graphics card with Vulkan.
+[*]Frame generation:
 [list]
-[*][b]DLSS-G[/b] (RTX 40 and newer): 2×, on [b]RTX 50 up to 6×[/b].
-[*][b]FSR[/b] (any card with Vulkan – RTX 20/30, AMD, Intel): 2× and [b]3×–6×[/b] with the mod's own FSR-based generator. Not yet tested on AMD / Intel GPUs – reports welcome.
-[*][b]FSR adaptive[/b] and [b]DLSS-G adaptive[/b] (RTX 50): generate only the frames that are missing to reach the target (up to 4×).
-[*][b]Auto multiplier[/b] (2×–4×): the lowest multiplier that reaches your output frame rate – real frames first.
-[*]Output FPS cap (default: just below your refresh rate, works with G-SYNC / FreeSync), or any target, also above the refresh rate.
-[*]Even frame pacing (steadiest on NVIDIA with administrator rights); frame generation also at a game resolution lower than the monitor (start the game with frame generation on; the mod switches the monitor mode while you play).
+[*]DLSS-G (RTX 40 and newer): 2×, on RTX 50 up to 6×.
+[*]FSR (any card with Vulkan, including RTX 20/30, AMD and Intel): 2×, or 3× to 6× with the mod's own FSR-based generator. I haven't tested it on AMD or Intel GPUs yet, so reports are welcome.
+[*]FSR adaptive and DLSS-G adaptive (the second one needs RTX 50): they generate only the frames that are missing to reach the target, up to 4×.
+[*]Auto multiplier (2× to 4×): picks the lowest multiplier that reaches your output frame rate, so real frames come first.
+[*]Output FPS cap. The default is just below your refresh rate and works with G-SYNC / FreeSync. You can set any other target, also above the refresh rate.
+[*]Even frame pacing, steadiest on NVIDIA with administrator rights.
+[*]It also works when the game resolution is lower than the monitor's. Start the game with frame generation already on; the mod then switches the monitor mode while you play.
 [/list]
-[*]Motion vectors for moving objects and the weapon in hand (less ghosting).
+[*]Motion vectors for moving objects and the weapon in hand, which means less ghosting.
 [*]Latency reduction similar to NVIDIA Reflex when the GPU is the bottleneck.
-[*]In-game menu ([b]Alt+N[/b]) in English and Czech, basics on the Common page, the rest on the Advanced page.
+[*]In-game menu ([b]Alt+N[/b]) in English and Czech. The basics are on the Common page, the rest is on the Advanced page.
 [/list]
 
 [size=4][b]Requirements[/b][/size]
 [list]
-[*]Black Mesa from Steam, current Windows version. Linux / Steam Deck (Proton) is not supported.
-[*]Also works with [b]Black Mesa: Blue Shift[/b] (Steam Workshop version): it runs on Black Mesa's own engine files, so just install the mod into Black Mesa as usual. The F4 hotkey is not set up for Blue Shift.
-[*]Graphics card with Vulkan. DLSS / DLAA: NVIDIA RTX. DLSS Frame Generation: RTX 40+ (more than 2×: RTX 50). FSR: any Vulkan GPU.
-[*]For DLSS-G: Windows hardware-accelerated GPU scheduling on.
-[*]In-game anti-aliasing (MSAA) [b]off[/b], in-game V-Sync off (use the mod's FPS cap).
+[*]Black Mesa from Steam on a current Windows version. Linux / Steam Deck (Proton) is not supported.
+[*]A graphics card with Vulkan. DLSS / DLAA needs NVIDIA RTX, DLSS Frame Generation needs RTX 40 or newer (more than 2× needs RTX 50). FSR runs on any Vulkan GPU.
+[*]For DLSS-G, turn on hardware-accelerated GPU scheduling in Windows.
+[*]Turn in-game anti-aliasing (MSAA) and in-game V-Sync [b]off[/b]. Use the mod's FPS cap instead of V-Sync.
+[*]Single player only. Do not use the mod in multiplayer.
 [/list]
+The mod also works with [b]Black Mesa: Blue Shift[/b] (the Steam Workshop version). It runs on Black Mesa's own engine files, so just install the mod into Black Mesa as usual.
 
 [size=4][b]Installation[/b][/size]
 [list=1]
 [*]Close the game.
-[*]Steam > Black Mesa > Manage > Browse local files. Extract the whole zip there (a [i]bms-dlss[/i] folder appears next to bms.exe).
+[*]In Steam, go to Black Mesa > Manage > Browse local files and extract the whole zip there. A [i]bms-dlss[/i] folder appears next to bms.exe.
 [*]Run [b]bms-dlss\install.bat[/b].
-[*]Start the game with the Steam launch option [b]"DXVK"[/b] (Steam shows "Play DXVK"; Properties > General > Selected launch option). With "Play Black Mesa" the mod is not loaded.
-[*]In game: [b]Alt+N[/b] = menu, [b]Alt+F8[/b] = mod on/off.
+[*]Start the game with the Steam launch option [b]"DXVK"[/b] (Steam shows "Play DXVK"; you can set it in Properties > General > Selected launch option). With "Play Black Mesa" the mod is not loaded.
+[*]In the game, [b]Alt+N[/b] opens the menu and [b]Alt+F8[/b] turns the mod on or off.
+[*]DLSS (or FSR on cards without DLSS) is on right away. [b]Frame generation is off until you turn it on[/b] in the menu: Common → Frame Generation → Mode. README.md in the bms-dlss folder has the recommended settings.
 [/list]
-After a game update or "Verify integrity of game files", run install.bat again (settings are kept). Uninstall: [b]bms-dlss\uninstall.bat[/b] (a newer DXVK from a Steam update is left unchanged).
+After a game update or "Verify integrity of game files", run install.bat again. Your settings are kept. To uninstall, run [b]bms-dlss\uninstall.bat[/b] (a newer DXVK from a Steam update is left unchanged).
+
+Most settings are in the menu. The settings file is [i]bin\thirdparty\dxvk-windows-x86\bms_dlss.ini[/i]; the one in the bms-dlss folder is only a template. If you edit it by hand, remove the ; in front of the setting if there is one, and restart the game.
 
 [size=4][b]Troubleshooting[/b][/size]
 [list]
-[*]The mod does nothing (no Alt+N menu): start the game with the launch option "DXVK"; after a game update run install.bat again.
-[*]Game image, menus and mouse in the top-left part of the screen at a resolution above the desktop (DLDSR / DSR chosen in the game video options): fixed since 1.2.8 by the menu item Advanced → Image → "Correct scaling with DLDSR" ([i][present] DpiAware=1[/i], on by default). If the image or menus look wrong with it, turn it off and restart the game.
-[*]Bright trail behind the flashlight cone when turning (DLSS preset K): fixed since 1.2.8, on automatically with preset K ([i][dlaa] LightHistoryFix=-1[/i]). It costs some FPS while moving; [i]LightHistoryFix=0[/i] turns it off.
-[*]Fences or wire mesh ripple or flicker while you stand still: fixed for every DLSS preset since 1.3.0 (with L and M since 1.2.9), on automatically ([i][dlaa] Stabilize=-1[/i]). While moving, fences ripple a little more with DLSS than with FSR.
-[*]Blotchy trail behind the flashlight with DLSS preset L or M (1.2.9): fixed in 1.3.0. If you set [i][dlaa] StabilizeMove=-1[/i] or [i]1[/i] in your bms_dlss.ini, set it back to [i]0[/i].
-[*]Logs: [i]bms_dlss.log[/i] and [i]bms_dlss_helper.log[/i] in bin\thirdparty\dxvk-windows-x86. When reporting a bug, describe what you did and your GPU, and attach both logs (or use "Save a bug report" in the menu).
+[*]The mod does nothing and Alt+N opens no menu: start the game with the launch option "DXVK". After a game update, run install.bat again. Also run it after installing or reinstalling ReShade (6.7.1 or newer, set up for Direct3D 9).
+[*]The game image, menus and mouse are in the top-left part of the screen at a resolution above the desktop (DLDSR / DSR chosen in the game video options): this was fixed in 1.2.8 with the menu item Advanced → Image → "Correct scaling with DLDSR" ([i][present] DpiAware=1[/i], on by default). If the image or menus look wrong with it, turn it off and restart the game.
+[*]Blotchy trail behind the flashlight with DLSS preset L or M: this was a bug in 1.2.9, fixed in 1.3.0. If you first installed the mod with 1.2.9, your bms_dlss.ini still has the old value, because updates keep your settings. Set [i][dlaa] StabilizeMove[/i] to [i]0[/i].
+[*]The game image stays on the screen after Alt+Tab: set [i][present] DxvkFse=0[/i] in bms_dlss.ini and please report it with the logs.
+[*]Reporting a bug: describe what you did, name your GPU and attach [i]bms_dlss.log[/i] and [i]bms_dlss_helper.log[/i] from bin\thirdparty\dxvk-windows-x86. "Save a bug report" in the menu (Common → Performance) copies everything into one folder next to the logs. The logs include the path to the game folder, which may contain your Windows user name.
 [/list]
 
-[size=4][b]Known limitations[/b][/size]
+[size=4][b]Known limitations: image[/b][/size]
 [list]
-[*]Frame generation: a faint halo around the weapon and hands during fast turns. The thin line that DLSS-G drew next to the weapon is much fainter since 1.2.9.
-[*]DLSS: while you move, fences and wire mesh ripple a little more than with FSR, mostly when moving sideways and most visibly with frame generation; after you stop they take a moment to settle. Standing still they are calm. The fix for standing still uses about 300 MB of video memory at 3840×2160 (about 130 MB at 2560×1440) and up to 0.25 ms of GPU time per frame ([i][dlaa] Stabilize=0[/i] turns it off). The part for moving ([i][dlaa] StabilizeMove[/i]) is off by default since 1.3.0, because it also smears the flashlight light.
-[*]DLSS-G uses the driver's own frame generation preset; NVIDIA App / Profile Inspector preset overrides may not apply.
-[*]FSR 3×–6× blends very fast effects (the tau cannon beam may look doubled in generated frames).
-[*][b]Overlays do not work with frame generation[/b]: RivaTuner / MSI Afterburner (RTSS) OSD, DXVK HUD and OBS "game capture" do not see the frames, because the mod shows them itself. Instead: for FPS use the mod's own counter (menu, or [i][menu] FpsCounter=1[/i]), in OBS use window or display capture; a frame rate limit set in RTSS still limits the game's real frames. With frame generation off, these overlays work as usual.
-[*][b]Steam overlay[/b] (Shift+Tab) works with frame generation since 1.2.6: while it is open the game is shown without frame generation (capped at the frame generation output target), and frame generation comes back about a second after closing it. The overlay appears about 2 seconds after Shift+Tab (without frame generation about 0.2 s), because Steam needs that long to start drawing into the game window again; a second Shift+Tab during that wait is ignored, and pressing it right after the overlay appears closes it again. Steam notifications and the Steam FPS counter are still not visible with frame generation on.
-[*]The steadier frame pacing needs an NVIDIA GPU and administrator rights ([i][fg] GamePresentPriority[/i]). Without them frames are shown much as in earlier versions (measured only with a target above the refresh rate).
-[*]At a game resolution other than the desktop, frame generation works only if it is on at game start (turned on while playing it starts after a game restart). The screen may go black for up to about a second when the monitor mode switches (Alt+Tab, exit).
-[*]If the game image stays on the screen after Alt+Tab, set [i][present] DxvkFse=0[/i] in bms_dlss.ini and please report it with the logs.
-[*]Tested on one PC only (RTX 5080, 1440p, 165 Hz VRR). Not verified: AMD, Intel and other NVIDIA cards, monitors without VRR, 4K with the adaptive modes, adaptive modes when the game alone runs just below the target (about 75–85 % of it), the monitor mode switch with other resolutions or more monitors, Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen), a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap). Slow PCs were only emulated.
-[*]d3d9.dll and bms_dlss_helper.exe are not code-signed. The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod does not connect to the internet. Some antivirus programs may still warn; SHA256 checksums are included.
-[*][b]HDR output is not supported yet.[/b] DXVK HDR-mod: since 1.2.6 DLSS / FSR keep the precision of the upgraded format ([i][bridge] HighPrecision=1[/i], no banding in dark areas), but frame generation still works with 8-bit SDR frames, so with it on the shown image is 8-bit again (dark areas can band, values above SDR white are clipped). NVIDIA DLSS frame generation cannot produce frames in HDR-mod's scRGB format at all; HDR output for FSR frame generation is being worked on. With the back buffer upgrade and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
-[*]Water: things seen through the water surface (the bottom, submerged parts of plants) are not anti-aliased and can look pixelated, because the surface is drawn without the upscaler's history. With FSR the water itself is still a little softer than without the mod. Seen from under water, [i][upscale] WaterDlss=2[/i] (since 1.2.8) keeps the surface from looking grainy.
-[*]Flashlight with DLSS preset K: the fix from 1.2.8 ([i][dlaa] LightHistoryFix[/i], automatic with K) makes the trail behind the cone much weaker, but not always completely gone (at 3413×1920 about as faint as with preset L, at 2560×1440 roughly twice as strong as with L, still far weaker than before). It costs about 6–14 % FPS while moving at 2560×1440 and 14–20 % at 3413×1920 (about 1–2.5 % standing still), and fences can shimmer a few percent more while turning. With OutputScale above 1 only part of the fix runs. [i]LightHistoryFix=0[/i] turns it off.
-[*]Correct scaling with DLDSR ([i][present] DpiAware=1[/i], default since 1.2.8): if the image or menus look wrong, turn it off in the menu (Advanced → Image) and restart the game.
-[*]SHA256 of bms-dlss-1.4.1.zip: 06285e6274ea03114707cec9e93bad50ce6e5276681e3b8685a932a224011255
-[*]VirusTotal scan of bms-dlss-1.4.1.zip: 1 / 67, [url=https://www.virustotal.com/gui/file/06285e6274ea03114707cec9e93bad50ce6e5276681e3b8685a932a224011255]report[/url]. Only Bkav Pro flags it, most likely a false positive: the file it reports (bms_dlss_helper.exe) has the same code as in 1.4.0, only the version number and the build date differ.
-[*]ReShade for Direct3D 9 is supported (install.bat connects it in front of the mod). In 1.2.3 and 1.2.4 the image in motion was worse with it (crosshair ghosting, smeared FSR, because DLSS / FSR got no depth) – fixed in 1.2.5. Since 1.2.6 the HUD and crosshair also stay sharp with FSR frame generation. Effects that change the colour of the HUD differently from the scene (e.g. Daltonize, DisplayDepth with blending, depth of field) can leave a faint coloured fringe next to the crosshair, UIMask a faint halo around the HUD.
-[*]DLSS preset K: laser beams ripple while you move and can leave faint outlines of the walls behind them. This comes from preset K itself (the same with [i][upscale] LaserFix=0[/i]); presets L, M and FSR look fine there.
+[*]Fences and wire mesh with DLSS: when you stand still they no longer ripple or flicker (every preset since 1.3.0, L and M since 1.2.9). While you move they ripple a little more than with FSR, mostly when moving sideways and most visibly with frame generation, and after you stop they take a moment to settle. The fix for standing still ([i][dlaa] Stabilize=-1[/i], automatic) uses about 300 MB of video memory at 3840×2160 (about 130 MB at 2560×1440) and up to 0.25 ms of GPU time per frame; [i]Stabilize=0[/i] turns it off. The part for moving ([i][dlaa] StabilizeMove[/i]) is off by default since 1.3.0, because it also smears the flashlight light.
+[*]Flashlight with DLSS preset K: the bright trail behind the cone when turning is much weaker since 1.2.8 ([i][dlaa] LightHistoryFix=-1[/i], automatic with K), but not always completely gone. At 3413×1920 it is about as faint as with preset L, at 2560×1440 roughly twice as strong as with L. The fix costs about 6 to 14 % FPS while moving at 2560×1440 and 14 to 20 % at 3413×1920 (about 1 to 2.5 % standing still), and fences can shimmer a few percent more while turning. With OutputScale above 1 only part of it runs. [i]LightHistoryFix=0[/i] turns it off.
+[*]Laser beams with DLSS preset K ripple while you move and can leave faint outlines of the walls behind them. This comes from preset K itself (it's the same with [i][upscale] LaserFix=0[/i]); presets L, M and FSR look fine there.
+[*]Water: things seen through the surface (the bottom, submerged parts of plants) are not anti-aliased and can look pixelated, because the surface is drawn without the upscaler's history. With FSR the water itself is still a little softer than without the mod. If the surface looks grainy from under water, set [i][upscale] WaterDlss=2[/i] (since 1.2.8).
 [*]Visible steps in dark grey gradients (e.g. in dark tunnels) come from the game. They look the same with the mod switched off (Alt+F8).
-[*]Do not use in multiplayer.
+[*][b]HDR output is not supported yet.[/b] With DXVK HDR-mod, DLSS / FSR keep the precision of the upgraded format since 1.2.6 ([i][bridge] HighPrecision=1[/i], no banding in dark areas). Frame generation still works with 8-bit SDR frames, so with it on the shown image is 8-bit again: dark areas can band and values above SDR white are clipped. NVIDIA DLSS frame generation cannot produce frames in HDR-mod's scRGB format at all; I'm working on HDR output for FSR frame generation. With the back buffer upgrade on and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
+[*]ReShade for Direct3D 9 is supported (install.bat connects it in front of the mod), and since 1.2.6 the HUD and crosshair also stay sharp with FSR frame generation. Effects that change the colour of the HUD differently from the scene (e.g. Daltonize, DisplayDepth with blending, depth of field) can leave a faint coloured fringe next to the crosshair, and UIMask a faint halo around the HUD. In 1.2.3 and 1.2.4 the image in motion was worse with it (crosshair ghosting, smeared FSR), because DLSS / FSR got no depth. That was fixed in 1.2.5.
+[/list]
+
+[size=4][b]Known limitations: frame generation[/b][/size]
+[list]
+[*]There is a faint halo around the weapon and hands during fast turns. The thin line that DLSS-G drew next to the weapon is much fainter since 1.2.9.
+[*]DLSS-G uses the driver's own frame generation preset. Preset overrides in NVIDIA App / Profile Inspector may not apply.
+[*]FSR 3× to 6× blends very fast effects, so the tau cannon beam may look doubled in generated frames.
+[*][b]Overlays do not work with frame generation[/b]: RivaTuner / MSI Afterburner (RTSS) OSD, DXVK HUD and OBS "game capture" do not see the frames, because the mod shows them itself. For FPS use the mod's own counter (menu, or [i][menu] FpsCounter=1[/i]), and in OBS use window or display capture. A frame rate limit set in RTSS still limits the game's real frames. With frame generation off, these overlays work as usual.
+[*][b]Steam overlay[/b] (Shift+Tab) works with frame generation since 1.2.6. While it is open, the game is shown without frame generation (capped at the frame generation output target), and frame generation comes back about a second after you close it. The overlay appears about 2 seconds after Shift+Tab (about 0.2 s without frame generation), because Steam needs that long to start drawing into the game window again. A second Shift+Tab during that wait is ignored, and pressing it right after the overlay appears closes it again. Steam notifications and the Steam FPS counter are still not visible with frame generation on.
+[*]The steadier frame pacing needs an NVIDIA GPU and administrator rights ([i][fg] GamePresentPriority[/i]). Without them frames are shown much as in earlier versions (measured only with a target above the refresh rate).
+[*]At a game resolution other than the desktop, frame generation works only if it is on when the game starts. If you turn it on while playing, it starts after a game restart. The screen may go black for up to about a second when the monitor mode switches (Alt+Tab, exit).
+[/list]
+
+[size=4][b]What I haven't tested[/b][/size]
+I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs were only emulated. Not verified:
+[list]
+[*]AMD, Intel and other NVIDIA cards
+[*]monitors without VRR
+[*]4K with the adaptive modes
+[*]adaptive modes when the game alone runs just below the target (about 75 to 85 % of it)
+[*]the monitor mode switch with other resolutions or more monitors
+[*]Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen)
+[*]a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap)
+[/list]
+
+[size=4][b]Antivirus and checksums[/b][/size]
+[list]
+[*]SHA256 of bms-dlss-1.4.1.zip: 06285e6274ea03114707cec9e93bad50ce6e5276681e3b8685a932a224011255
+[*]VirusTotal scan of bms-dlss-1.4.1.zip: 1 / 67, [url=https://www.virustotal.com/gui/file/06285e6274ea03114707cec9e93bad50ce6e5276681e3b8685a932a224011255]report[/url]. Only Bkav Pro flags it, most likely a false positive: the file it reports (bms_dlss_helper.exe) has the same code as in 1.4.0, only the version number and the build date differ. Scanned on its own, d3d9.dll is flagged by one engine too (Cynet, [url=https://www.virustotal.com/gui/file/c4e0f6801fe90426f62308d0528d5c9c95cc947f95acfe761e32ef012eb1311d]1 / 70[/url]), again most likely a false positive.
+[*]d3d9.dll and bms_dlss_helper.exe are not code-signed, so some antivirus programs may still warn. SHA256 checksums are included.
+[*]The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod's own code does not connect to the internet. The DLSS and FSR libraries in the zip come from NVIDIA and AMD.
 [/list]
 
 [size=4][b]Changelog[/b][/size]
@@ -112,7 +134,7 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [/list]
 [b]1.2.8[/b]
 [list]
-[*]Fixed: bright, blotchy trail behind the flashlight cone with DLSS preset K when turning or moving. Where the lighting slides over a surface, DLSS drops its old history there, and with DLAA the large-scale lighting is also divided out before DLSS. On automatically with preset K ([i][dlaa] LightHistoryFix=-1[/i], default; 0 = off as in 1.2.7, 1 = every preset). Costs about 6–14 % FPS while moving at 2560×1440, 14–20 % at 3413×1920 (DLDSR), about 1–2.5 % standing still.
+[*]Fixed: bright, blotchy trail behind the flashlight cone with DLSS preset K when turning or moving. Where the lighting slides over a surface, DLSS drops its old history there, and with DLAA the large-scale lighting is also divided out before DLSS. On automatically with preset K ([i][dlaa] LightHistoryFix=-1[/i], default; 0 = off as in 1.2.7, 1 = every preset). Costs about 6 to 14 % FPS while moving at 2560×1440, 14 to 20 % at 3413×1920 (DLDSR), about 1 to 2.5 % standing still.
 [*]Correct scaling with DLDSR / DSR, on by default: at a game resolution above the desktop Windows scales the game to 150 %, so the game image, menus and mouse ended up in the top-left part of the screen. The game now uses the real pixels. Menu item Advanced → Image → "Correct scaling with DLDSR" (after a game restart), [i][present] DpiAware[/i] (0 = as in 1.2.7).
 [*][i][upscale] WaterDlss=2[/i]: the water surface is handled only from above; seen from under water it no longer looks grainy and pixelated with DLSS. The default stays 1.
 [/list]
@@ -142,7 +164,7 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [b]1.2.4[/b]
 [list]
 [*]Lens flares, the sun glow, lamps and glowing crystals no longer flicker with DLSS / FSR while the light is partly hidden.
-[*]The experimental F4 power saving modes (lower render resolution) were removed: the image was much blurrier than DLAA and lights and effects did not match everywhere. Use DLAA (default) or supersampling (Alt+F3).
+[*]The experimental F4 power saving modes (lower render resolution) were removed: the image was much blurrier than DLAA and lights and effects did not match everywhere. Use DLAA (default) or supersampling (menu: Common → Image → Output (supersampling)).
 [*]With ReShade, keys used in the mod menu (arrows, Enter, Esc) no longer reach the game.
 [*]From 1.2.3 (GitHub pre-release): ReShade for Direct3D 9 is connected in front of the mod by install.bat (effects also in generated frames); ReShade itself costs about 10 % frame rate.
 [/list]
@@ -159,7 +181,7 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [/list]
 [b]1.2.0[/b]
 [list]
-[*]Steadier frame generation (NVIDIA with administrator rights): much more even display intervals with 2×–4× and the adaptive modes (about 0.5–2.5 ms more input latency); 5× and 6× trade some real frames for even pacing.
+[*]Steadier frame generation (NVIDIA with administrator rights): much more even display intervals with 2× to 4× and the adaptive modes (about 0.5 to 2.5 ms more input latency); 5× and 6× trade some real frames for even pacing.
 [*]The automatic multiplier and the adaptive modes go up to 4× (5× and 6× stay as a fixed multiplier).
 [*]Frame cap with a fixed multiplier: after a short slowdown of the game itself it usually (not always after the game's Esc menu) comes back at once.
 [*]Frame generation at a resolution lower than the monitor (e.g. 1920×1080 on 2560×1440): the mod switches the monitor mode, so every frame is shown instead of a small window with skipped frames. Off: [i][present] FgModeSwitch=0[/i].
@@ -183,7 +205,7 @@ After a game update or "Verify integrity of game files", run install.bat again (
 [*]bms_dlss.ini template in English, menu text fixes, the debug section of the menu is hidden, the menu header shows the mod version.
 [*]The helper loads system libraries only from the Windows system folder.
 [/list]
-[b]1.0.0[/b] – first release.
+[b]1.0.0[/b]: first release.
 
 [size=4][b]Credits[/b][/size]
 Made by [b]Crashdown[/b]. Uses [b]NVIDIA DLSS[/b] (NVIDIA RTX SDK), [b]AMD FidelityFX FSR[/b] (AMD FidelityFX SDK) and the game's [b]DXVK[/b]. Mod code under the MIT License; third-party licenses in THIRD_PARTY_NOTICES.md.
