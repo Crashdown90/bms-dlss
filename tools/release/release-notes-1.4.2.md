@@ -34,4 +34,4 @@ kept. Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use t
 
 SHA256 of `bms-dlss-1.4.2.zip`: `4a08da9342c5df6556c913563723b29f871a0e5efe04735bd3899034383cb04c`
 
-VirusTotal: PENDING
+VirusTotal: 1 / 65 (https://www.virustotal.com/gui/file/4a08da9342c5df6556c913563723b29f871a0e5efe04735bd3899034383cb04c). Only Bkav Pro flags it, most likely a false positive. It flagged 1.4.1 too, and I reported that one to Bkav.
