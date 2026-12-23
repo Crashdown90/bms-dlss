@@ -223,17 +223,17 @@
                        L"kartách NVIDIA RTX, jinak FSR. Vypnuto platí jen do restartu hry.",                         \
       L"What smooths and reconstructs the image: NVIDIA DLSS or AMD FSR. Auto (default) = DLSS on NVIDIA RTX "       \
       L"cards, otherwise FSR. Off lasts only until the game restarts.")                                              \
-    X(S_HELP_OUTSCALE, L"DLSS dopočítá větší obraz a zmenší ho na monitor (jako DLDSR): ostřejší ploty a detaily, "  \
-                       L"ale stojí víc výkonu GPU. Hra kreslí vždy nativně. 1.0× = DLAA (výchozí).",                 \
-      L"DLSS renders a larger image and scales it down to the monitor (like DLDSR): sharper fences and detail, but " \
-      L"it costs more GPU time. The game always renders at native resolution. 1.0× = DLAA (default).")              \
+    X(S_HELP_OUTSCALE, L"DLSS dopočítá větší obraz a mod ho zmenší na monitor. Může být ostřejší, ale stojí víc "    \
+                       L"výkonu GPU. Hra kreslí vždy nativně, DLDSR ukáže víc detailu. 1.0× = DLAA (výchozí).",      \
+      L"DLSS builds a larger image and the mod scales it down to the monitor. It can look sharper, but it costs "    \
+      L"more GPU time. The game always renders natively; DLDSR shows more detail. 1.0× = DLAA (default).")           \
     X(S_OUT_NATIVE, L"1.0× (nativní)", L"1.0× (native)")                                                             \
     X(S_ST_SUPERSAMPLE, L"supersampling", L"supersampling")                                                          \
     X(S_HELP_PRESET, L"Jak DLSS skládá obraz. Výchozí (K) je doporučený: nejklidnější ploty (nejlépe 4/3–1,5×) a "   \
                      L"nejlepší s Frame Generation. L: klidný od 2× (náročné). M: jen nativně. L a M jsou pokusné.", \
       L"How DLSS builds the image. Default (K) is recommended: calmest fences (best 4/3–1.5×) and best with Frame "  \
       L"Generation. L: calm from 2× (costly). M: native only. L and M are experimental.")                            \
-    X(S_PRE_K, L"K – doporučeno", L"K – recommended")                                                                \
+    X(S_PRE_K, L"K – výchozí, doporučeno", L"K – default, recommended")                                              \
     X(S_PRE_L, L"L – experimentální", L"L – experimental")                                                           \
     X(S_PRE_M, L"M – experimentální", L"M – experimental")                                                           \
     X(S_HELP_SHARP, L"Doostření po DLSS / FSR (AMD RCAS). Vypnuto (výchozí), 0,1–1,0 = síla. Vyšší hodnota zvýrazní " \

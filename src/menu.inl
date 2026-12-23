@@ -1397,7 +1397,12 @@ static void SetOutScaleId(int id, Src src) {
 }
 
 static int ChPreset(Choice* o, int max) {
-    const Choice k[] = {ChS(0, S_ST_DEFAULT_K, "0"), ChS(11, S_PRE_K, "K"), ChS(12, S_PRE_L, "L"), ChS(13, S_PRE_M, "M")};
+    // Preset=0 je K ([dlaa] AutoPresetK=1, vychozi): jedna polozka misto dvou stejnych, i pro Preset=K v ini
+    if (g_cfg.autoPresetK) {
+        const Choice k[] = {ChS(0, S_PRE_K, "0"), ChS(12, S_PRE_L, "L"), ChS(13, S_PRE_M, "M")};
+        return MenuCopyChoices(k, 3, o, max);
+    }
+    const Choice k[] = {ChS(0, S_ST_DEFAULT, "0"), ChS(11, S_PRE_K, "K"), ChS(12, S_PRE_L, "L"), ChS(13, S_PRE_M, "M")};
     return MenuCopyChoices(k, 4, o, max);
 }
 
@@ -1881,7 +1886,7 @@ static void MenuResetAdvanced();
 // Pokrocile -> Obraz (prvni sekce stranky: tlacitko "Vse na vychozi" nahore)
 static const MenuItem kItemsImageAdv[] = {
     MI(IK_ACTION, S_IT_RESETADV, S_HELP_RESETADV).Act(MenuResetAdvanced),
-    MI(IK_CHOICE, S_IT_PRESET, S_HELP_PRESET, []() { return (int)g_preset; },
+    MI(IK_CHOICE, S_IT_PRESET, S_HELP_PRESET, []() { return PresetIsK() ? (g_cfg.autoPresetK ? 0 : 11) : (int)g_preset; },
        [](int id, Src s) { SetPreset((unsigned)id, s); }, ChPreset)
         .Ini("dlaa", "Preset", "0").Def(0).Heavy().Vis(VisDlss).Key("Alt+F9").Osd(OSD_PRESET),
     MI(IK_CHOICE, S_IT_MIPBIAS, S_HELP_MIPBIAS, GetMipBias,

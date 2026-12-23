@@ -54,6 +54,7 @@ layout(push_constant) uniform Push {
     uint vmCheck;         // bit 0 = zapsat jas do uPrevW[bit 2], bit 1 = cist minuly z uPrev[bit 2 ^ 1]
                           // bit 3 = zive obrazovky: pixel s maskou RGBA = 1 dostane MV mimo obraz (bez historie)
                           // bit 4 = vodni hladina: pixel s maskou RGBA = stejna hodnota 0.02..0.99 take
+                          // bit 8 = elektricky vyboj s FSR: jen hodnota 248/255 (hladina a lasery FSR historii maji)
                           // bit 5 = bez pocitadel (druhy vypocet MV tehoz snimku pro DLSS, viz helper.cpp)
                           // bity 6 a 7 = MV kamery podle nejblizsi hloubky v okoli ([dlaa] ThinMotion): 1 = 3x3, 2 = 5x5,
                           // 3 = 3x3 a u tenkych predmetu 5x5 (za nimi je v tom smeru zase pozadi), viz ThinDepth
@@ -148,12 +149,13 @@ void main() {
     }
     // Ziva obrazovka (monitor s obrazem kamery): obsah se meni sam, historie z minuleho snimku neplati. MV mimo obraz
     // = DLSS / FSR berou pixel jako nove odkryty a pouziji jen aktualni snimek.
-    if ((pc.vmCheck & 24u) != 0u) {
+    if ((pc.vmCheck & 280u) != 0u) {
         vec4 m = texelFetch(uMask, p, 0);
         float lo = min(min(m.r, m.g), min(m.b, m.a));
         float hi = max(max(m.r, m.g), max(m.b, m.a));
         if ((pc.vmCheck & 8u) != 0u && lo > 0.99) mv = -2.0 * pc.size;
         else if ((pc.vmCheck & 16u) != 0u && lo > 0.02 && hi < 0.99 && hi - lo < 0.01) mv = -2.0 * pc.size;
+        else if ((pc.vmCheck & 256u) != 0u && lo > 0.955 && hi < 0.99 && hi - lo < 0.01) mv = -2.0 * pc.size;
     }
     imageStore(uMV, p, vec4(mv, 0.0, 0.0));
 

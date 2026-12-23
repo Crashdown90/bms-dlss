@@ -387,6 +387,7 @@ static struct {
     // FSR ([upscale] Upscaler cte proxy a predava ho ve sdilene pameti, BmsdShared::upscaler)
     std::string fsrVersion;                        // [upscale] FsrVersion: cast nazvu verze ("3.1"); "" = vybere ffx API
     bool fsrSignatureCheck = true;                 // [upscale] FsrSignatureCheck: DLL AMD jen s platnym podpisem AMD
+    float fsrShadingChange = 0.3f;                 // [upscale] FsrShadingChange: citlivost FSR 3.1.4+ na zmenu stinovani (1 = vychozi AMD)
     bool fsrDebug = false;                         // [upscale] FsrDebug: FFX_UPSCALE_ENABLE_DEBUG_CHECKING (hlaseni do logu)
     bool fsrLinear = false;                        // [upscale] FsrInput: 0 = LDR sRGB (vychozi), 1 = linearni (pokus)
     bool fsrNonLinear = true;                      // [upscale] FsrNonLinear: LDR vstup FSR oznacit jako sRGB (S4)
@@ -532,6 +533,7 @@ static void LoadConfig() {
     while (!g_cfg.fsrVersion.empty() && g_cfg.fsrVersion.back() == ' ') g_cfg.fsrVersion.pop_back();
     g_cfg.fsrSignatureCheck = wcstol(IniStr(L"upscale", L"FsrSignatureCheck", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.fsrDebug = wcstol(IniStr(L"upscale", L"FsrDebug", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.fsrShadingChange = std::min(1.0f, std::max(0.0f, IniFloat(L"FsrShadingChange", 0.3f, L"upscale")));
     g_cfg.fsrLinear = wcstol(IniStr(L"upscale", L"FsrInput", L"0").c_str(), nullptr, 0) == 1;
     g_cfg.fsrNonLinear = wcstol(IniStr(L"upscale", L"FsrNonLinear", L"1").c_str(), nullptr, 0) != 0;
     Log("config [upscale] FSR: FsrVersion=%s FsrSignatureCheck=%d FsrDebug=%d FsrInput=%d (%s) FsrNonLinear=%d",
@@ -4916,7 +4918,7 @@ static FfxApiResource FfxImage(VkImage img, VkFormat fmt, uint32_t w, uint32_t h
 //   maska reaktivity (od verze 14) = reactive (castice, kour, ohen, jiskry z proxy, src/reactive.inl).
 static ffxReturnCode_t DispatchFsr(VkCommandBuffer cmd, VkImage color, VkFormat colorFmt, VkImage depth, bool depthR32,
                                    VkImage out, VkFormat outFmt, float jx, float jy, bool reset, float dtMs,
-                                   VkImage reactive) {
+                                   VkImage reactive, VkImage mv) {
     const uint32_t READ = FFX_API_RESOURCE_STATE_COMPUTE_READ;
     ffxDispatchDescUpscale d = {};
     d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
@@ -4925,7 +4927,7 @@ static ffxReturnCode_t DispatchFsr(VkCommandBuffer cmd, VkImage color, VkFormat 
     d.depth = depthR32 ? FfxImage(depth, kDepthFormat, g_inW, g_inH, FFX_API_RESOURCE_USAGE_READ_ONLY, READ)
                        : FfxImage(depth, g_depthFmt, g_inW, g_inH,
                                   FFX_API_RESOURCE_USAGE_DEPTHTARGET | FFX_API_RESOURCE_USAGE_STENCILTARGET, READ);
-    d.motionVectors = FfxImage(g_mvCur->img, kMvFormat, g_inW, g_inH, FFX_API_RESOURCE_USAGE_READ_ONLY, READ);
+    d.motionVectors = FfxImage(mv, kMvFormat, g_inW, g_inH, FFX_API_RESOURCE_USAGE_READ_ONLY, READ);
     d.output = FfxImage(out, outFmt, g_outW, g_outH, FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
     // exposure: zadny obraz. reactive (a s [upscale] ReactiveTC i transparencyAndComposition): maska reaktivity
     // z proxy (reactive.comp, R8 velikosti vstupu), VK_NULL_HANDLE = zadny obraz (jako verze 13).
@@ -4958,6 +4960,19 @@ static ffxReturnCode_t DispatchFsr(VkCommandBuffer cmd, VkImage color, VkFormat 
         if (++s_camLogs <= 20 || s_camLogs % 100 == 0)
             Log("FSR kamera: near %.2f, far %.0f, FOV svisle %.1f st%s", n, f, fov * 57.29578f,
                 camOk ? "" : " (zaloha - kamera neplatna nebo neni perspektiva D3D)");
+    }
+    // FSR 3.1.4+: jemne pruhy (mrizky) bere FSR kvuli jitteru jako zmenu stinovani, zahazuje historii a vzor blika.
+    // Mensi citlivost = klid; 0 = zmeny svetla dobihaji pomalu. Starsi FSR klic nezna (kod != 0) - bez ucinku.
+    if (g_ffxConfigure) {
+        static bool s_logged;
+        float val = g_cfg.fsrShadingChange;
+        ffxConfigureDescUpscaleKeyValue kv = {};
+        kv.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+        kv.key = FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE;
+        kv.ptr = &val;
+        const ffxReturnCode_t cr = g_ffxConfigure(&g_fsr, &kv.header);
+        if (!s_logged) Log("FSR: citlivost na zmenu stinovani %.2f ([upscale] FsrShadingChange, kod %u)", val, (unsigned)cr);
+        s_logged = true;
     }
     return g_ffxDispatch(&g_fsr, &d.header);
 }
@@ -5779,6 +5794,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         const bool fgCopiesMv = dlaa && g_fgPresenter && g_fgSnapWanted && g_fgSnapOk && g_mvCur == &g_mvImg;
         const bool waterMv = !fsrOn && g_cfg.waterDlss && dlaa && g_reactImgOk && g_sh->maskDraws > 0 &&
                              FullInput(BMSD_IMG_MASK_IN) && !fgCopiesMv;
+        // Elektricke vyboje s FSR (proxy: hodnota 248/255): MV mimo obraz jen pro FSR, generator snimku MV kamery
+        const bool arcMv = fsrOn && dlaa && g_reactImgOk && g_sh->maskDraws > 0 && FullInput(BMSD_IMG_MASK_IN) &&
+                           !fgCopiesMv;
         // [dlaa] LightHistoryFix (light.comp): pixely se zmenou osvetleni dostanou v MV pro DLSS (g_mvImg) MV mimo obraz.
         // Stejne jako u hladiny generator snimku znacku dostat nesmi: s vlastnim obrazem MV snapshotu se MV pocitaji
         // dvakrat (waterSplit), se snapshotem, ktery si MV kopiruje z g_mvImg, volba v tom snimku nebezi.
@@ -5830,7 +5848,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             Log("ThinMotion: %s", thinMv ? "bezi (MV pro DLSS u hran a tenkych dratu podle blizsiho povrchu)" : "vypnuto (auto: jen preset K)");
         }
         const uint32_t thinBits = thinMv ? (uint32_t)g_cfg.mvDilate << 6 : 0u;
-        const bool waterSplit = (waterMv || lightOn || light2Mark || wtOn || thinMv) && g_mvCur != &g_mvImg;
+        const bool waterSplit = (waterMv || arcMv || lightOn || light2Mark || wtOn || thinMv) && g_mvCur != &g_mvImg;
         const OwnImg* mvUp = waterSplit ? &g_mvImg : g_mvCur;
         VkImageMemoryBarrier pre[12] = {
             IB(in.img, in.aspect, 0, VK_ACCESS_SHADER_READ_BIT, GEN, SRO),
@@ -5895,6 +5913,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 Log("zive obrazovky: maska od proxy prisla, MV v oznacenych pixelech mimo obraz");
             }
         }
+        if (arcMv && !waterSplit) pc.vmCheck |= 256u;
         if (waterMv && !waterSplit) pc.vmCheck |= 16u;  // bez generovani: jeden obraz MV se znackou hladiny
         if (waterMv) {
             static int s_logged = -1;
@@ -5917,7 +5936,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         if (waterSplit) {
             // druhy vypocet pro DLSS: se znackou hladiny (bit 4), bez pocitadel, mereni zbrane a ladiciho obrazu (bit 5)
             auto pc2 = pc;
-            pc2.vmCheck = (pc.vmCheck & ~3u) | (waterMv ? 16u : 0u) | 32u | thinBits;
+            pc2.vmCheck = (pc.vmCheck & ~3u) | (waterMv ? 16u : 0u) | (arcMv ? 256u : 0u) | 32u | thinBits;
             pc2.debugScale = 0.0f;
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc2, &pc2);
@@ -6421,7 +6440,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                     DispatchFsr(cmd, hdr ? g_linImg.img : in.img, hdr ? kHdrFormat : VK_FORMAT_B8G8R8A8_UNORM,
                                 depthPass ? g_depthImg.img : depth.img, depthPass, dlssOut.img,
                                 hdr ? kHdrFormat : kOutFormat, ep.InJitterOffsetX, ep.InJitterOffsetY, reset, dtMs,
-                                maskPass && maskFsr ? g_reactImg.img : VK_NULL_HANDLE);
+                                maskPass && maskFsr ? g_reactImg.img : VK_NULL_HANDLE, mvUp->img);
                 if (guard) g_upInEval[gk].store(0);
                 evalOk = fr == FFX_API_RETURN_OK;
                 if (evalOk) g_fsrEvalFails = 0;  // S5: pocitaji se jen selhani za sebou

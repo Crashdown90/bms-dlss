@@ -278,8 +278,12 @@ static std::atomic<int> g_lasHi;      // pocet pouzitych mist (horni mez)
 static std::atomic<int> g_lasCount;   // oznacenych textur
 static std::mutex g_lasMx;            // zapis do tabulky, sledovane zamky, hacky vtable
 static bool g_lasHooked;
+static bool g_lasArcFrame;            // tento snimek jdou elektricke vyboje do masky vzdy (FSR, DLSS preset K; viz LasArc)
+static bool g_lasArcBound;            // posledni LasBound(0): textura je elektricky vyboj (sprites/lgtning)
 static bool g_lasFrame;               // tento snimek se lasery do masky kresli (podle beziciho upscaleru, RmOnZClear)
 static IDirect3DPixelShader9* g_lasConstPs;
+static IDirect3DPixelShader9* g_lasArcPs;  // elektricky vyboj s FSR: RGBA = 248/255 (helper: MV mimo obraz i pro FSR)
+static bool g_lasArcFsr;                   // tento snimek bezi FSR
 static IDirect3DPixelShader9* g_lasTexPs;  // [upscale] LaserMaskMin: maska jen svitici casti paprsku (lasermask.hlsl)
 static bool g_lasTexBroken;
 static bool g_lasLogged;
@@ -407,7 +411,13 @@ static PFN_TexUnlock o_TexUnlock;
 static PFN_SurfLock o_SurfLock;
 static PFN_SurfUnlock o_SurfUnlock;
 
-static inline bool LasEntryOn(const LaserTexEntry& e) { return e.set <= std::min(g_cfg.laserFix, 2); }
+// Elektricke vyboje (sprites/lgtning ze sady 2: castice c1a2a_water_electric*, env_beam, paprsek tau): FSR a DLSS preset
+// K je bez masky skoro vyhladi (Blue Shift bs_c2m0a: jen utrzky), proto s nimi do masky uz pri LaserFix=1 a cely pas
+// (tenky vyboj ma jen slaby stred, LaserMaskMin by ho orizl). Presety L a M je kresli dobre: pri LaserFix=1 beze zmeny.
+static inline bool LasArc(const LaserTexEntry& e) { return !strcmp(kLaserTexName[e.name], "sprites/lgtning"); }
+static inline bool LasEntryOn(const LaserTexEntry& e) {
+    return e.set <= std::min(g_cfg.laserFix, 2) || (g_cfg.laserFix && LasArc(e));
+}
 
 // Format a velikost urovne odpovida nektere polozce tabulky (jen ty se hashuji)
 static bool LasCandidate(uint32_t fmt, UINT w, UINT h) {
@@ -870,7 +880,9 @@ static bool LasBound(int st = 0) {
     IDirect3DBaseTexture9* b = (IDirect3DBaseTexture9*)t0;
     D3DSURFACE_DESC sd = {};
     if (b->GetType() != D3DRTYPE_TEXTURE || FAILED(((IDirect3DTexture9*)b)->GetLevelDesc(0, &sd))) return false;
-    return (uint32_t)sd.Format == g_lasSlot[i].fmt && sd.Width == g_lasSlot[i].w && sd.Height == g_lasSlot[i].h;
+    if ((uint32_t)sd.Format != g_lasSlot[i].fmt || sd.Width != g_lasSlot[i].w || sd.Height != g_lasSlot[i].h) return false;
+    if (!st) g_lasArcBound = LasArc(kLaserTex[g_lasSlot[i].entry]);
+    return true;
 }
 
 // Draw paprsku podle shaderu je aditivni (bezne michani, cil += zdroj) a neni to obtisk
@@ -945,6 +957,18 @@ static IDirect3DPixelShader9* LasConstPs(IDirect3DDevice9* d) {
     return g_lasConstPs;
 }
 
+// Elektricky vyboj s FSR: vlastni hodnota 248/255 (mv.comp bit 8) - helper da pixelu MV mimo obraz a FSR vezme jen aktualni snimek;
+// samotna reactive (max 0.9) nechavala vyboje slabe a pretrhane
+static IDirect3DPixelShader9* LasArcPs(IDirect3DDevice9* d) {
+    if (g_lasArcPs) return g_lasArcPs;
+    DWORD o;
+    const float f = 248.0f / 255.0f;
+    memcpy(&o, &f, sizeof o);
+    const DWORD code[] = {0xFFFF0200, 0x05000051, 0xA00F0000, o, o, o, o, 0x02000001, 0x800F0800, 0xA0E40000, 0x0000FFFF};
+    if (FAILED(o_CreatePS ? o_CreatePS(d, code, &g_lasArcPs) : d->CreatePixelShader(code, &g_lasArcPs))) g_lasArcPs = nullptr;
+    return g_lasArcPs;
+}
+
 // Maska laseru podle textury paprsku ([upscale] LaserMaskMin > 0): jen kdyz je zname, ze vystup VS TEXCOORD0.xy nese
 // souradnice textury ve stage 0 - paprsek shaderem Sprite (VS Sprite: oT0.xy = souradnice vrcholu) nebo VS se zjistenym
 // vystupem zakladni textury (ShaderBaseUvOut: TEXCOORD0.xy). Jinak cely pas jako drive.
@@ -961,6 +985,7 @@ static IDirect3DPixelShader9* LasTexPs(IDirect3DDevice9* d) {
 }
 static bool LasTexWanted() {
     if (g_cfg.laserMaskMin <= 0.0f || !g_tex4[0]) return false;
+    if (g_lasArcBound && g_lasArcFrame) return false;  // elektricky vyboj s FSR / K: cely pas
     const ShaderInfo* si = g_curInfo;
     return g_beamBound || (si && si->uvOut == 0 && si->uvComp == 0);
 }
@@ -1493,6 +1518,8 @@ static inline void RmOnZClear(IDirect3DDevice9* d) {
         const int up = Interop_ActiveUpscaler(nullptr);
         g_wtrFrame = up == BMSD_UPSCALER_FSR ? g_cfg.waterReactive > 0.0f : up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss;
         g_wtrTopOnly = up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss == 2;
+        g_lasArcFsr = up == BMSD_UPSCALER_FSR;
+        g_lasArcFrame = up == BMSD_UPSCALER_FSR || (up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss && PresetIsK());
         // lasery: FSR vzdy (reactive), DLSS jen s WaterDlss (helper oznaci pixely MV mimo obraz podle teze volby)
         g_lasFrame = g_cfg.laserFix && (up == BMSD_UPSCALER_FSR || (up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss));
         // posouvane textury: do masky totez; ScrollFix=2 s DLSS skutecne MV pres OBJMV (MV objektu musi bezet, cast A,
@@ -1530,12 +1557,17 @@ static inline int RmClassify(IDirect3DDevice9* d) {
     if (g_wtrBound && g_wtrFrame && (g_wtrBoundTop || !g_wtrTopOnly)) return RM_WATER;
     // laserovy paprsek (textura laseru ve stage 0) - pred rozdelenim podle michani: core_beam1 kresli shader Modulate
     if (g_lasFrame) {
+        bool arcOff = false;  // elektricky vyboj s DLSS L / M a LaserFix=1: neznaci se
+        g_lasArcBound = false;
         if (g_lasCount.load(std::memory_order_relaxed)) {
-            if (LasBound()) return RM_LASER;
+            if (LasBound()) {
+                arcOff = g_lasArcBound && !g_lasArcFrame && g_cfg.laserFix < 2;
+                if (!arcOff) return RM_LASER;
+            }
             if (LasBound(1) || LasBound(2) || LasBound(3)) ++g_rmSt.laserOther;  // diagnostika: laser v jine stage
         }
         // paprsek podle shaderu (Sprite PS, pas trojuhelniku, aditivni): s LaserFix=3 do masky, jinak jen radek do logu
-        if (g_beamBound && g_rmPrim == D3DPT_TRIANGLESTRIP && g_rsAlphaBlend && BeamAdditive(d)) {
+        if (!arcOff && g_beamBound && g_rmPrim == D3DPT_TRIANGLESTRIP && g_rsAlphaBlend && BeamAdditive(d)) {
             ++g_rmSt.beamSig;
             BeamDiag();
             if (g_cfg.laserFix >= 3) return RM_LASER;
@@ -1715,7 +1747,8 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
             d->SetPixelShaderConstantF(0, c0, 1);
             ++g_rmSt.laserTex;
         }
-        ScrSetPs(d, kind == RM_WATER ? g_wtrConstPs : s.lasTex ? g_lasTexPs : g_lasConstPs);
+        ScrSetPs(d, kind == RM_WATER ? g_wtrConstPs : s.lasTex ? g_lasTexPs
+                    : kind == RM_LASER && g_lasArcBound && g_lasArcFsr && LasArcPs(d) ? g_lasArcPs : g_lasConstPs);
     } else {  // RM_CLEAR
         o_SetRenderState(d, D3DRS_COLORWRITEENABLE, 0xF);
         o_SetRenderState(d, D3DRS_ALPHABLENDENABLE, TRUE);
@@ -2365,6 +2398,8 @@ static void RmBeforeReset() {
     g_scrWhitePs = nullptr;
     if (g_wtrConstPs) g_wtrConstPs->Release();
     g_wtrConstPs = nullptr;
+    if (g_lasArcPs) g_lasArcPs->Release();
+    g_lasArcPs = nullptr;
     if (g_lasConstPs) g_lasConstPs->Release();
     g_lasConstPs = nullptr;
     if (g_lasTexPs) g_lasTexPs->Release();

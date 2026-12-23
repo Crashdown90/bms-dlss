@@ -145,8 +145,8 @@ void Log(const char* fmt, ...) {
 }
 
 // Vychozi [upscale] WaterReactive (0 = vyp = chovani 1.2.5)
-static const float kWaterReactiveDef = 0.9f;
-static const wchar_t kWaterReactiveDefStr[] = L"0.9";
+static const float kWaterReactiveDef = 0.75f;
+static const wchar_t kWaterReactiveDefStr[] = L"0.75";
 
 struct Config {
     int captureKey = VK_F10;
@@ -582,7 +582,11 @@ static void LoadConfig() {
     {
         float w = (float)_wtof(IniStr(L"upscale", L"WaterReactive", kWaterReactiveDefStr).c_str());
         if (!(w > 0.0f)) w = 0.0f;
-        else w = std::min(0.9f, std::max(0.05f, w));
+        else if (fabsf(w - 0.9f) < 0.0005f) {
+            // 0.9 = vychozi hodnota z verzi 1.2.6 az 1.4.1, zustava v ini po aktualizaci; plna sila = 1 (orez na 0.9)
+            w = kWaterReactiveDef;
+            Log("config [upscale]: WaterReactive=0.9 je byvala vychozi hodnota, pouzije se %.2f (plna sila = 1)", w);
+        } else w = std::min(0.9f, std::max(0.05f, w));
         g_cfg.waterReactive = w;
         g_cfg.waterDlss = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0)));
         g_cfg.waterOccl = wcstol(IniStr(L"debug", L"WaterOcclusion", L"1").c_str(), nullptr, 0) != 0;
@@ -598,8 +602,8 @@ static void LoadConfig() {
         Log("config [upscale]: LaserFix=%d (%s)", g_cfg.laserFix,
             g_cfg.laserFix == 3   ? "lasery, energeticke paprsky / vyboje a vsechny paprsky shaderu Sprite do masky (zkusebni)"
             : g_cfg.laserFix == 2 ? "lasery a energeticke paprsky / vyboje do masky (zkusebni)"
-            : g_cfg.laserFix == 1 ? (g_cfg.waterDlss ? "laserove paprsky do masky: DLSS bez historie, FSR reactive"
-                                                     : "laserove paprsky do masky jen pro FSR (s DLSS potrebuje WaterDlss)")
+            : g_cfg.laserFix == 1 ? (g_cfg.waterDlss ? "laserove paprsky do masky: DLSS bez historie, FSR reactive; s FSR a presetem K i elektricke vyboje"
+                                                     : "laserove paprsky a elektricke vyboje do masky jen pro FSR (s DLSS potrebuje WaterDlss)")
                                   : "vypnuto");
         g_cfg.laserMaskMin = std::min(1.0f, std::max(0.0f, IniFloat(L"upscale", L"LaserMaskMin", 0.35f)));
         if (g_cfg.laserFix)
@@ -2494,7 +2498,8 @@ static void SetBridgeMode(uint32_t mode, Src src) {
 static unsigned NextPreset() {
     int i = 0;
     while (i < kPresetCount && kPresets[i] != g_preset) ++i;
-    return kPresets[(i + 1) % kPresetCount];
+    const unsigned n = kPresets[(i + 1) % kPresetCount];
+    return n == 11 && g_cfg.autoPresetK ? 12u : n;  // vychozi (0) je K: podruhe ho neopakovat
 }
 static void SetPreset(unsigned preset, Src src) {
     g_preset = preset;
