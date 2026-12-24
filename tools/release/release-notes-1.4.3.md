@@ -30,4 +30,4 @@ Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use the mod
 
 SHA256 of `bms-dlss-1.4.3.zip`: `997bfe0ea1e5d44f00dc000e89a14d6e7958d9c43f922a0550d5a7b88c2e646c`
 
-VirusTotal: PENDING
+VirusTotal: 0 / 67 (https://www.virustotal.com/gui/file/997bfe0ea1e5d44f00dc000e89a14d6e7958d9c43f922a0550d5a7b88c2e646c)
