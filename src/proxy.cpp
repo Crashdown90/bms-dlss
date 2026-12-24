@@ -146,7 +146,6 @@ void Log(const char* fmt, ...) {
 
 // Vychozi [upscale] WaterReactive (0 = vyp = chovani 1.2.5)
 static const float kWaterReactiveDef = 0.75f;
-static const wchar_t kWaterReactiveDefStr[] = L"0.75";
 
 struct Config {
     int captureKey = VK_F10;
@@ -580,7 +579,7 @@ static void LoadConfig() {
         "DLSS / FSR) LiveScreens=%d (obrazovky s zivym obrazem kamery bez historie)", (int)g_cfg.reactiveMask,
         (int)g_cfg.reactiveGlass, (int)g_cfg.liveScreens);
     {
-        float w = (float)_wtof(IniStr(L"upscale", L"WaterReactive", kWaterReactiveDefStr).c_str());
+        float w = IniFloat(L"upscale", L"WaterReactive", kWaterReactiveDef);
         if (!(w > 0.0f)) w = 0.0f;
         else if (fabsf(w - 0.9f) < 0.0005f) {
             // 0.9 = vychozi hodnota z verzi 1.2.6 az 1.4.1, zustava v ini po aktualizaci; plna sila = 1 (orez na 0.9)
@@ -3077,8 +3076,8 @@ static void ScenePrep(IDirect3DDevice9* d, const char* why) {
 // (PreDraw), se sub-rectem renderu. true = vysledek mostu bude v cele barve sceny.
 static bool SceneBridge(IDirect3DDevice9* d) {
     const unsigned objDraws = g_sceneObjDraws;
-    uint32_t maskDraws = 0;
-    IDirect3DSurface9* mask = RmForBridge(&maskDraws);
+    uint32_t maskDraws = 0, arcDraws = 0;
+    IDirect3DSurface9* mask = RmForBridge(&maskDraws, &arcDraws);
     SceneEndInfo info = {d,
                          g_sceneRT,
                          g_sceneDS,
@@ -3096,6 +3095,7 @@ static bool SceneBridge(IDirect3DDevice9* d) {
                          g_cfg.objMvTol,
                          mask,
                          maskDraws,
+                         arcDraws,
                          g_omEnabled,
                          RmWanted()};
     LatSceneEndEnter();  // regulator latence: most muze cekat na GPU (dokonceni predchoziho snimku)

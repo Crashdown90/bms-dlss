@@ -1,4 +1,4 @@
-# bms-dlss 1.4.2 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.4.3 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -249,6 +249,17 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.4.3**
+- Fixed: a decimal comma in `bms_dlss.ini` (`0,75` instead of `0.75`) was not read correctly in a few settings. In
+  `[upscale] WaterReactive` it counted as 0 and turned off the water fix for FSR. Both spellings now work there and in
+  `[fg] AutoUpHold`, `AutoDownHold`, `AdaptMarginMs` and `[dlaa] Stabilize...`. If `WaterReactive` is empty or not a
+  number, the mod uses the default `0.75`.
+- With FSR and frame generation, the mod calculated motion vectors twice whenever the game drew water, a laser, a live
+  camera monitor or a scrolling texture. Now it does that only when the game draws an electric arc or another beam with
+  the same texture. The image stays the same. This saves a little GPU time; I
+  haven't measured how much.
+- When you update, run `install.bat` again as usual. Files from 1.4.3 do not work together with files from older versions.
+
 **1.4.2**
 - Fixed: electric arcs were almost completely smoothed away with FSR and with DLSS preset K, for example at the
   electrified water in Blue Shift (GitHub #3). With FSR and preset K they can still look somewhat fainter than without
@@ -441,7 +452,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.4.2 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.4.3 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -681,6 +692,16 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.4.3**
+- Opraveno: desetinná čárka v `bms_dlss.ini` (`0,75` místo `0.75`) se u několika nastavení nečetla správně. U
+  `[upscale] WaterReactive` platila jako 0 a vypnula úpravu vody s FSR. Teď tam čárka i tečka fungují, a také
+  u `[fg] AutoUpHold`, `AutoDownHold`, `AdaptMarginMs` a `[dlaa] Stabilize...`. Když je `WaterReactive` prázdné nebo to
+  není číslo, platí výchozí `0.75`.
+- S FSR a generováním snímků mod počítal pohybové vektory dvakrát, kdykoli hra kreslila vodu, laser, monitor s živým
+  obrazem kamery nebo posouvanou texturu. Teď to dělá jen tehdy, když kreslí elektrický výboj nebo jiný paprsek se
+  stejnou texturou. Obraz zůstává stejný. Ušetří to trochu výkonu grafiky, kolik přesně, jsem neměřil.
+- Při aktualizaci spusť jako obvykle znovu `install.bat`. Soubory z 1.4.3 nefungují dohromady se soubory ze starších verzí.
+
 **1.4.2**
 - Opraveno: elektrické výboje s FSR a s DLSS presetem K skoro úplně mizely, například u vody pod proudem v Blue Shift
   (GitHub #3). S FSR a s presetem K mohou být pořád o něco slabší než bez modu. Výchozí `[upscale] LaserFix=1` je teď zahrnuje. Pokud máš

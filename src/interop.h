@@ -43,6 +43,7 @@ struct SceneEndInfo {
     // Maska reaktivity (BMSD_IMG_MASK_IN, src/reactive.inl):
     IDirect3DSurface9* mask;   // cil MASKA proxy (A8R8G8B8, velikost sceny); null = v tomto snimku bez masky
     uint32_t maskDraws;        // pruhlednych / aditivnich draw v masce (0 = nekopirovat, helper masku nepouzije)
+    uint32_t arcDraws;         // z toho elektrickych vyboju s FSR (hodnota 248/255)
     // Funkce zapnute (sdilene obrazy OBJMV_IN / MASK_IN v plne velikosti; vypnute = 1x1, setri VRAM):
     bool objMvOn;              // [mv] ObjectMV / Alt+Backspace
     bool maskOn;               // [upscale] ReactiveMask

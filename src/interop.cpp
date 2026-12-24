@@ -1895,6 +1895,7 @@ static bool SceneEnd(const SceneEndInfo& in) {
     g_sh->objMvTol = in.objMvTol;
     g_sh->objMvCount = objImg ? in.objMvCount : 0;
     g_sh->maskDraws = maskImg ? in.maskDraws : 0;  // maska reaktivity: jen kdyz se v tomto snimku zkopirovala
+    g_sh->arcDraws = maskImg ? in.arcDraws : 0;
     g_sh->mode = g_mode;
     g_sh->frameValue = N;
     g_postedN = N;

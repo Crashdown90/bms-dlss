@@ -42,6 +42,7 @@ static bool g_rmCleared;      // od nabiti uz maska smazana (prvni replay)
 static bool g_rmDirty;        // od smazani uz byl pruhledny replay (nepruhledne draw ji pak nuluji)
 static bool g_rmPersp;        // posledni PreDraw: perspektivni draw hlavniho pohledu
 static unsigned g_rmDraws;    // pruhlednych replayu od posledniho smazani masky (0 = maska se neposila)
+static unsigned g_rmArcDraws; // z toho elektricke vyboje s FSR (g_lasArcPs, 248/255)
 static bool g_rmLoggedArm, g_rmLoggedFirst, g_rmLoggedGlass;
 static IDirect3DSurface9* g_rmLastDS;  // depth-stencil sceny minuleho snimku (jen identita; g_sceneDS se nuluje v Present)
 // Statistika intervalu radku "vykon" (RmPerf)
@@ -1471,7 +1472,7 @@ static void RmReleaseTargets() {
     g_rmW = g_rmH = 0;
     ScrlMvReleaseTarget();
     g_rmArmed = g_rmCleared = g_rmDirty = false;
-    g_rmDraws = 0;
+    g_rmDraws = g_rmArcDraws = 0;
 }
 
 static bool RmEnsure(IDirect3DDevice9* d, UINT w, UINT h) {
@@ -1511,7 +1512,7 @@ static inline void RmOnZClear(IDirect3DDevice9* d) {
     }
     g_rmArmed = true;
     g_rmCleared = g_rmDirty = false;
-    g_rmDraws = 0;
+    g_rmDraws = g_rmArcDraws = 0;
     g_wtrZCleared = false;
     g_wtrZDraws = 0;
     {
@@ -2180,6 +2181,7 @@ static inline void RmReplay(IDirect3DDevice9* d, F draw) {
             // hladinu s vlastni hloubkou zakryje pruchod na konci sceny (i zbrani v ruce): nulovani kvuli ni netreba
             if (!((kind == RM_WATER || kind == RM_SCROLL) && s.wz)) g_rmDirty = true;
             ++g_rmDraws;
+            if (kind == RM_LASER && g_lasArcBound && g_lasArcFsr && g_lasArcPs) ++g_rmArcDraws;
             ++(kind == RM_ADD ? g_rmSt.add : kind == RM_SCREEN ? g_rmSt.screen : kind == RM_WATER ? g_rmSt.water
                : kind == RM_LASER ? g_rmSt.laser : kind == RM_SCROLL ? g_rmSt.scroll : g_rmSt.alpha);
             if (kind == RM_SCROLL && !g_scrlLogged) {
@@ -2372,10 +2374,11 @@ static void WtrResolve(IDirect3DDevice9* d) {
 }
 
 // Most (SceneBridge): cil masky pro tento snimek, nullptr = bez masky
-static IDirect3DSurface9* RmForBridge(uint32_t* draws) {
-    *draws = 0;
+static IDirect3DSurface9* RmForBridge(uint32_t* draws, uint32_t* arcDraws) {
+    *draws = *arcDraws = 0;
     if (!RmWanted() || !g_rmRT || !g_rmCleared || !g_rmDraws || g_rmW != g_sceneW || g_rmH != g_sceneH) return nullptr;
     *draws = g_rmDraws;
+    *arcDraws = g_rmArcDraws;
     ++g_rmSt.masked;
     return g_rmRT;
 }
@@ -2384,7 +2387,7 @@ static void RmFrameEnd() {
     if (RmWanted()) ++g_rmSt.frames;
     if (g_sceneDS) g_rmLastDS = g_sceneDS;
     g_rmArmed = g_rmCleared = g_rmDirty = false;
-    g_rmDraws = 0;
+    g_rmDraws = g_rmArcDraws = 0;
     g_wtrZCleared = false;
     g_wtrZDraws = 0;
     g_rmPersp = false;

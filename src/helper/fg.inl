@@ -4472,13 +4472,11 @@ static void FgInit(DWORD pid) {
     g_fgCfg.hudlessUse = num(L"HudLessUse", 1) != 0;
     g_fgCfg.adaptSnapPct = std::max(0, std::min(30, num(L"AdaptSnapPct", 5)));
     {
-        const std::wstring v = IniStr(L"fg", L"AdaptiveSnapMs", L"0");
-        g_fgCfg.adaptSnapMs = std::max(0.0, std::min(3.0, _wtof(v.c_str())));
+        g_fgCfg.adaptSnapMs = std::max(0.0, std::min(3.0, (double)IniFloat(L"AdaptiveSnapMs", 0.0f, L"fg")));
         if (g_fgCfg.adaptSnapMs > 0.0) Log("config [fg]: AdaptiveSnapMs=%.2f (rozvrh A: prichyceni na skutecny snimek)",
                                            g_fgCfg.adaptSnapMs);
         g_fgCfg.adaptGpuDone = num(L"AdaptGpuDone", 1) != 0 ? 1 : 0;
-        const std::wstring mg = IniStr(L"fg", L"AdaptMarginMs", L"1.0");
-        g_fgCfg.adaptMarginMs = std::max(0.0, std::min(5.0, _wtof(mg.c_str())));
+        g_fgCfg.adaptMarginMs = std::max(0.0, std::min(5.0, (double)IniFloat(L"AdaptMarginMs", 1.0f, L"fg")));
         if (!g_fgCfg.adaptGpuDone || fabs(g_fgCfg.adaptMarginMs - 1.0) > 1e-6)
             Log("config [fg]: AdaptGpuDone=%d, AdaptMarginMs=%.2f (rozvrh A: posun obsahu za zobrazenim)",
                 g_fgCfg.adaptGpuDone, g_fgCfg.adaptMarginMs);
@@ -4496,8 +4494,7 @@ static void FgInit(DWORD pid) {
             g_ptmDump.reserve(g_ptmDumpN);
             g_ptmDumpFrom = GetTickCount64() + 15000;
         }
-        const std::wstring lead = IniStr(L"fg", L"VblankLeadMs", L"3.0");
-        g_fgCfg.vblankLeadMs = std::max(0.5, std::min(6.0, _wtof(lead.c_str())));
+        g_fgCfg.vblankLeadMs = std::max(0.5, std::min(6.0, (double)IniFloat(L"VblankLeadMs", 3.0f, L"fg")));
         if (g_fgCfg.vblankGrid)
             Log("config [fg]: VblankGrid=1 VblankLeadMs=%.2f (rozvrh A: mrizka podle vblanku, jen s PresentTiming=1)",
                 g_fgCfg.vblankLeadMs);

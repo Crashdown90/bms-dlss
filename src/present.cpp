@@ -4473,8 +4473,12 @@ void Present_LoadConfig(const wchar_t* ini) {
         {
             wchar_t hb[32];
             GetPrivateProfileStringW(L"fg", L"AutoUpHold", L"3.0", hb, 32, ini);
+            for (wchar_t* c = hb; *c; ++c)
+                if (*c == L',') *c = L'.';
             cfg.fgAutoUpHold = std::max(0.5, std::min(30.0, _wtof(hb)));
             GetPrivateProfileStringW(L"fg", L"AutoDownHold", L"1.0", hb, 32, ini);
+            for (wchar_t* c = hb; *c; ++c)
+                if (*c == L',') *c = L'.';
             cfg.fgAutoDownHold = std::max(0.5, std::min(30.0, _wtof(hb)));
         }
         if (g_fgMultAuto) {  // start auto: [fg] AutoStartMultiplier (vychozi = AutoMinMultiplier)
@@ -4578,6 +4582,8 @@ void Present_LoadConfig(const wchar_t* ini) {
     {
         wchar_t kb[32];
         GetPrivateProfileStringW(L"debug", L"PrefCapK", L"1.0", kb, 32, ini);
+        for (wchar_t* c = kb; *c; ++c)
+            if (*c == L',') *c = L'.';
         const double k = wcstod(kb, nullptr);
         cfg.prefCapK = k >= 0.85 && k <= 1.0 ? k : 1.0;
         if (cfg.prefCapK < 0.999)

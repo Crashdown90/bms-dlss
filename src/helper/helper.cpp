@@ -987,7 +987,7 @@ static PfnFfxCreateContext g_ffxCreate;
 static PfnFfxDestroyContext g_ffxDestroy;
 static PfnFfxQuery g_ffxQuery;
 static PfnFfxDispatch g_ffxDispatch;
-static PfnFfxConfigure g_ffxConfigure;   // jen frame generation (fg.inl); nullptr = loader ji nema
+static PfnFfxConfigure g_ffxConfigure;   // frame generation (fg.inl) a FsrShadingChange (DispatchFsr); nullptr = loader ji nema
 static bool g_ffxTried;                  // nacteni ffx API pro upscaler uz probehlo (uspech = g_ffxUpOk)
 static bool g_ffxUpOk;                   // loader nacten a ffx API nabizi aspon jednu verzi upscaleru
 static bool g_fsrBroken;                 // FSR trvale nedostupne (duvod v logu)
@@ -3585,7 +3585,7 @@ static bool FfxLoadLoader(std::string* why) {
     g_ffxDestroy = (PfnFfxDestroyContext)GetProcAddress(g_ffxDll, "ffxDestroyContext");
     g_ffxQuery = (PfnFfxQuery)GetProcAddress(g_ffxDll, "ffxQuery");
     g_ffxDispatch = (PfnFfxDispatch)GetProcAddress(g_ffxDll, "ffxDispatch");
-    g_ffxConfigure = (PfnFfxConfigure)GetProcAddress(g_ffxDll, "ffxConfigure");  // jen pro frame generation
+    g_ffxConfigure = (PfnFfxConfigure)GetProcAddress(g_ffxDll, "ffxConfigure");  // nepovinna: frame generation a FsrShadingChange
     if (!g_ffxCreate || !g_ffxDestroy || !g_ffxQuery || !g_ffxDispatch) {
         g_ffxCreate = nullptr;
         snprintf(b, sizeof b, "%s nema funkce ffx API", Narrow(kFfxLoaderDll).c_str());
@@ -5147,17 +5147,17 @@ static void StabUpdate(bool dlssOn, bool dlssLM, bool fsr) {
             return v < 0 ? -1 : v ? 1 : 0;
         };
         g_stab.on = mode(L"Stabilize", L"-1");
-        g_stab.lo = std::min(254.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeLow", L"8").c_str()))) / 255.0f;
-        g_stab.hi = std::max(g_stab.lo + 1.0f / 255.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeHigh", L"20").c_str()) / 255.0f);
-        g_stab.strength = std::min(1.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeStrength", L"1").c_str())));
+        g_stab.lo = std::min(254.0f, std::max(0.0f, IniFloat(L"StabilizeLow", 8.0f))) / 255.0f;
+        g_stab.hi = std::max(g_stab.lo + 1.0f / 255.0f, IniFloat(L"StabilizeHigh", 20.0f) / 255.0f);
+        g_stab.strength = std::min(1.0f, std::max(0.0f, IniFloat(L"StabilizeStrength", 1.0f)));
         g_stab.stillOnly = wcstol(IniStr(L"dlaa", L"StabilizeStill", L"1").c_str(), nullptr, 0) != 0 ? 1 : 0;
         g_stab.key = (int)wcstol(IniStr(L"dlaa", L"StabilizeKey", L"0").c_str(), nullptr, 0) & 0xFF;
         g_stab.moveOn = mode(L"StabilizeMove", L"0");   // 1.2.9: -1 (L / M) - tahlo svetlo svitilny (skvrnita stopa za kuzelem)
-        g_stab.moveAlpha = std::min(1.0f, std::max(0.05f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveAlpha", L"0.2").c_str())));
-        g_stab.moveLo = std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveLow", L"8").c_str())) / 255.0f;
-        g_stab.moveHi = std::max(g_stab.moveLo + 1.0f / 255.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveHigh", L"20").c_str()) / 255.0f);
-        g_stab.moveMax = std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveMax", L"16").c_str())) / 255.0f;
-        g_stab.moveStrength = std::min(1.0f, std::max(0.0f, (float)_wtof(IniStr(L"dlaa", L"StabilizeMoveStrength", L"1").c_str())));
+        g_stab.moveAlpha = std::min(1.0f, std::max(0.05f, IniFloat(L"StabilizeMoveAlpha", 0.2f)));
+        g_stab.moveLo = std::max(0.0f, IniFloat(L"StabilizeMoveLow", 8.0f)) / 255.0f;
+        g_stab.moveHi = std::max(g_stab.moveLo + 1.0f / 255.0f, IniFloat(L"StabilizeMoveHigh", 20.0f) / 255.0f);
+        g_stab.moveMax = std::max(0.0f, IniFloat(L"StabilizeMoveMax", 16.0f)) / 255.0f;
+        g_stab.moveStrength = std::min(1.0f, std::max(0.0f, IniFloat(L"StabilizeMoveStrength", 1.0f)));
         static const float darkT[4][2] = {{0.0f, 0.0f}, {64.0f, 112.0f}, {128.0f, 176.0f}, {168.0f, 216.0f}};
         const long dk = std::min(3L, std::max(0L, wcstol(IniStr(L"debug", L"StabMoveDark", L"1").c_str(), nullptr, 0)));
         g_stab.darkLo = darkT[dk][0] / 255.0f;
@@ -5794,9 +5794,10 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         const bool fgCopiesMv = dlaa && g_fgPresenter && g_fgSnapWanted && g_fgSnapOk && g_mvCur == &g_mvImg;
         const bool waterMv = !fsrOn && g_cfg.waterDlss && dlaa && g_reactImgOk && g_sh->maskDraws > 0 &&
                              FullInput(BMSD_IMG_MASK_IN) && !fgCopiesMv;
-        // Elektricke vyboje s FSR (proxy: hodnota 248/255): MV mimo obraz jen pro FSR, generator snimku MV kamery
-        const bool arcMv = fsrOn && dlaa && g_reactImgOk && g_sh->maskDraws > 0 && FullInput(BMSD_IMG_MASK_IN) &&
-                           !fgCopiesMv;
+        // Elektricke vyboje s FSR (proxy: hodnota 248/255): MV mimo obraz jen pro FSR, generator snimku MV kamery.
+        // Jen kdyz v masce nejaky je (arcDraws): s generovanim snimku se kvuli nim MV pocitaji dvakrat (waterSplit).
+        const bool arcMv = fsrOn && dlaa && g_reactImgOk && g_sh->maskDraws > 0 && g_sh->arcDraws > 0 &&
+                           FullInput(BMSD_IMG_MASK_IN) && !fgCopiesMv;
         // [dlaa] LightHistoryFix (light.comp): pixely se zmenou osvetleni dostanou v MV pro DLSS (g_mvImg) MV mimo obraz.
         // Stejne jako u hladiny generator snimku znacku dostat nesmi: s vlastnim obrazem MV snapshotu se MV pocitaji
         // dvakrat (waterSplit), se snapshotem, ktery si MV kopiruje z g_mvImg, volba v tom snimku nebezi.

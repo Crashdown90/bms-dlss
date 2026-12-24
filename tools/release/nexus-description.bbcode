@@ -1,6 +1,6 @@
 [size=5][b]DLSS, DLAA, FSR and Frame Generation for Black Mesa (bms-dlss)[/b][/size]
 
-[b]Note: the file is in automatic quarantine on Nexus because of the .exe and .dll files (VirusTotal 1/65, only Bkav Pro, most likely a false positive, see below) and is waiting for a manual review. Until it's released, download the latest version from GitHub: [url=https://github.com/Crashdown90/bms-dlss/releases]https://github.com/Crashdown90/bms-dlss/releases[/url][/b]
+[b]Note: the file is in automatic quarantine on Nexus because of the .exe and .dll files (VirusTotal PENDING, see below) and is waiting for a manual review. Until it's released, download the latest version from GitHub: [url=https://github.com/Crashdown90/bms-dlss/releases]https://github.com/Crashdown90/bms-dlss/releases[/url][/b]
 
 This mod replaces Black Mesa's anti-aliasing with [b]NVIDIA DLSS / DLAA[/b] or [b]AMD FSR[/b] and adds [b]frame generation[/b] (NVIDIA DLSS Frame Generation or FSR). Fences, wires and grates look much cleaner, and you get smooth high frame rates on high refresh rate monitors.
 
@@ -94,13 +94,20 @@ I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs wer
 
 [size=4][b]Antivirus and checksums[/b][/size]
 [list]
-[*]SHA256 of bms-dlss-1.4.2.zip: 4a08da9342c5df6556c913563723b29f871a0e5efe04735bd3899034383cb04c
-[*]VirusTotal scan of bms-dlss-1.4.2.zip: 1 / 65, [url=https://www.virustotal.com/gui/file/4a08da9342c5df6556c913563723b29f871a0e5efe04735bd3899034383cb04c]report[/url]. Only Bkav Pro flags it, most likely a false positive. It flagged 1.4.1 too, and I reported that one to Bkav. In 1.4.1, d3d9.dll scanned on its own was also flagged by one engine (Cynet, [url=https://www.virustotal.com/gui/file/c4e0f6801fe90426f62308d0528d5c9c95cc947f95acfe761e32ef012eb1311d]1 / 70[/url]), again most likely a false positive.
+[*]SHA256 of bms-dlss-1.4.3.zip: 997bfe0ea1e5d44f00dc000e89a14d6e7958d9c43f922a0550d5a7b88c2e646c
+[*]VirusTotal scan of bms-dlss-1.4.3.zip: PENDING. In 1.4.1, d3d9.dll scanned on its own was also flagged by one engine (Cynet, [url=https://www.virustotal.com/gui/file/c4e0f6801fe90426f62308d0528d5c9c95cc947f95acfe761e32ef012eb1311d]1 / 70[/url]), again most likely a false positive.
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed, so some antivirus programs may still warn. SHA256 checksums are included.
 [*]The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod's own code does not connect to the internet. The DLSS and FSR libraries in the zip come from NVIDIA and AMD.
 [/list]
 
 [size=4][b]Changelog[/b][/size]
+[b]1.4.3[/b]
+[list]
+[*]Fixed: a decimal comma in bms_dlss.ini ([i]0,75[/i] instead of [i]0.75[/i]) was not read correctly in a few settings. In [i][upscale] WaterReactive[/i] it counted as 0 and turned off the water fix for FSR. Both spellings now work there and in [i][fg] AutoUpHold[/i], [i]AutoDownHold[/i], [i]AdaptMarginMs[/i] and [i][dlaa] Stabilize...[/i]. If [i]WaterReactive[/i] is empty or not a number, the mod uses the default [i]0.75[/i].
+[*]With FSR and frame generation, the mod calculated motion vectors twice whenever the game drew water, a laser, a live camera monitor or a scrolling texture. Now it does that only when the game draws an electric arc or another beam with the same texture. The image stays the same. This saves a little GPU time; I haven't measured how much.
+[*]When you update, run install.bat again as usual. Files from 1.4.3 do not work together with files from older versions.
+[/list]
+
 [b]1.4.2[/b]
 [list]
 [*]Fixed: electric arcs were almost completely smoothed away with FSR and with DLSS preset K, for example at the electrified water in Blue Shift (GitHub #3). With FSR and preset K they can still look somewhat fainter than without the mod. The default [i][upscale] LaserFix=1[/i] now covers them. If you set it to [i]3[/i] because of this, you can set it back to [i]1[/i].
@@ -226,6 +233,8 @@ Unofficial mod, not affiliated with or endorsed by Crowbar Collective, NVIDIA or
 Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD FSR[/b] a přidá [b]generování snímků[/b] (DLSS-G až 6× na RTX 50, FSR 2× a 3×–6× na všech kartách s Vulkanem, adaptivní režimy a násobek Auto do 4×). Instalace: rozbal celý zip do složky hry, spusť [b]bms-dlss\install.bat[/b] a hru spouštěj volbou Steamu [b]„DXVK“[/b] („Hrát DXVK“). Ve hře [b]Alt+N[/b] = menu (česky). FSR Frame Generation zatím není vyzkoušené na kartách AMD / Intel. Když mod nic nedělá, spouštěj hru volbou „DXVK“; logy [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] jsou v bin\thirdparty\dxvk-windows-x86. Zdrojový kód: [url=https://github.com/Crashdown90/bms-dlss]GitHub[/url]. Podrobnosti v README.md v balíku.
 
 Funguje i s [b]Black Mesa: Blue Shift[/b] z Workshopu (stačí mod nainstalovat do Black Mesa). Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce. V nižším rozlišení než monitor spouštěj hru se zapnutou Frame Generation (při přepnutí režimu monitoru může být obrazovka až asi sekundu černá). Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+
+[b]Změny 1.4.3:[/b] Opraveno: desetinná čárka v bms_dlss.ini ([i]0,75[/i] místo [i]0.75[/i]) se u několika nastavení nečetla správně. U [i][upscale] WaterReactive[/i] platila jako 0 a vypnula úpravu vody s FSR. Teď tam čárka i tečka fungují, a také u [i][fg] AutoUpHold[/i], [i]AutoDownHold[/i], [i]AdaptMarginMs[/i] a [i][dlaa] Stabilize...[/i]. Když je [i]WaterReactive[/i] prázdné nebo to není číslo, platí výchozí [i]0.75[/i]. S FSR a generováním snímků mod počítal pohybové vektory dvakrát, kdykoli hra kreslila vodu, laser, monitor s živým obrazem kamery nebo posouvanou texturu. Teď to dělá jen tehdy, když kreslí elektrický výboj nebo jiný paprsek se stejnou texturou. Obraz zůstává stejný. Ušetří to trochu výkonu grafiky, kolik přesně, jsem neměřil. Při aktualizaci spusť jako obvykle znovu install.bat. Soubory z 1.4.3 nefungují dohromady se soubory ze starších verzí.
 
 [b]Změny 1.4.2:[/b] Opraveno: elektrické výboje s FSR a s DLSS presetem K skoro úplně mizely, například u vody pod proudem v Blue Shift (GitHub #3). S FSR a s presetem K mohou být pořád o něco slabší než bez modu. Výchozí [i][upscale] LaserFix=1[/i] je teď zahrnuje. Pokud máš kvůli tomu nastavenou [i]3[/i], můžeš ji vrátit na [i]1[/i]. Mřížky s tenkými proužky s FSR ve stoje blikají mnohem méně a za chůze asi o třetinu méně (GitHub #3). FSR považovalo proužky za změnu osvětlení a pořád je překreslovalo. Světlo, které se rozsvítí, se za to ustálí o pár snímků později. [i][upscale] FsrShadingChange=0.3[/i] (výchozí); [i]1[/i] = jako dřív. Voda se s FSR ve stoje chvěje asi o 40 až 50 % méně než v 1.4.1. Za chůze má jemné vlnky o něco měkčí. Výchozí [i][upscale] WaterReactive[/i] je teď [i]0.75[/i] místo [i]0.9[/i]. Aktualizace nechává tvůj bms_dlss.ini beze změny, proto mod hodnotu [i]0.9[/i] čte jako [i]0.75[/i]. Původní sílu nastavíš hodnotou [i]1[/i]. V menu už není v seznamu presetů DLSS preset K dvakrát.
 
