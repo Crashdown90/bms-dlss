@@ -55,4 +55,4 @@ Files are not code-signed, checksums are in `SHA256SUMS.txt`. Do not use the mod
 
 SHA256 of `bms-dlss-1.4.4.zip`: `1270d913b1ae02eb2b1d7fc4aec2d6aee97715ab02c462843c6e779701091a6a`
 
-VirusTotal: PENDING
+VirusTotal: [1 / 68](https://www.virustotal.com/gui/file/1270d913b1ae02eb2b1d7fc4aec2d6aee97715ab02c462843c6e779701091a6a). Only Bkav Pro flags the zip, as it did with 1.4.1 and 1.4.2, most likely a false positive.
