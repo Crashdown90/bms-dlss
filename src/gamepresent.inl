@@ -185,6 +185,7 @@ static LONGLONG BlindShift(LONGLONG target) {
 // vypnuto): bit 4 (16) lowLatencyBoost = TRUE (napoveda ovladaci zvysit takty GPU), bit 5 (32) navic lowLatencyMode = TRUE;
 // oba zapnou i swapchain s rezimem latence (jako bit 0)
 static int g_gpLowLat = -1;
+static bool g_gpEngDxvk = true;  // [debug] PresentEngineDxvk: jmeno enginu instance presenteru (1 = "DXVK", 0 = jako do 1.4.4)
 static bool g_gpLlOk;
 static int g_abLead = -1;  // [debug] AbPlan lN: pevny predstih (us), -1 = podle mereni
 static volatile LONG g_tlOn;  // ladici casova osa GPU (abplan.inl)
@@ -395,8 +396,12 @@ bool GpInitDevice() {
     if (gipa && ((g_gpDebug & 8) || useIcd)) {  // vlastni instance (GPU podle UUID zarizeni DXVK)
         auto ci = (PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance");
         const char* iext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
-        VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bms_dlss_gp", 1, "bms-dlss", 1,
-                                 VK_API_VERSION_1_2};
+        // Ovladac NVIDIA muze swapchain teto instance vest pres DXGI ("Hardware: Independent Flip"): vkQueuePresentKHR pak trva
+        // 2-5 ms, na monitor jde i skryty swapchain DXVK a presenter zahazuje obrazy (HDR 2026-11-30, SDR po Alt+Tabu
+        // 2026-12-25). Instanci s enginem "DXVK" zobrazuje primo ("Hardware: Legacy Flip"), stejne jako obraz hry bez FG.
+        VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bms_dlss_gp", 1,
+                                 g_gpEngDxvk ? "DXVK" : "bms-dlss",
+                                 g_gpEngDxvk ? VK_MAKE_API_VERSION(0, 3, 0, 0) : 1u, VK_API_VERSION_1_2};
         VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 2, iext};
         VkInstance inst = VK_NULL_HANDLE;
         // bit 6: bez implicitnich vrstev (overlaye RTSS / Steam / Epic, Fossilize) - promenne jen po dobu vytvoreni
@@ -434,7 +439,8 @@ bool GpInitDevice() {
             auto di = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
             if (di) di(inst, nullptr);
         }
-        Log("prezentace: zobrazeni v procesu hry - vlastni VkInstance %s", g_gpInst != g_inst ? "ano (GPU hry)" : "bez GPU hry");
+        Log("prezentace: zobrazeni v procesu hry - vlastni VkInstance %s, engine %s", g_gpInst != g_inst ? "ano (GPU hry)" : "bez GPU hry",
+            g_gpEngDxvk ? "DXVK" : "bms-dlss");
     }
     }  // ovladace
     if (useIcd && g_gpInst == g_inst) return Log("prezentace: zobrazeni v procesu hry - GPU hry v ovladacich nenalezeno"), false;

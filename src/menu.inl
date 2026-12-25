@@ -276,6 +276,8 @@ static bool MkDecide(UINT vk, bool down, bool repeatFlag, bool haveRepeat, bool 
         if (wasHeld) word.fetch_and(~bit, std::memory_order_relaxed);
         return false;
     }
+    // Steam overlay otevreny: klavesy patri jemu, menu modu pod nim nic nedela (psani v chatu by menilo nastaveni)
+    if (Present_OverlayOpen()) return false;
     const bool repeat = haveRepeat ? repeatFlag : wasHeld;
     bool swallow = false;
     if ((int)vk == g_menuCfg.key && MkMenuModDown(altCtx, async, mods)) {
@@ -288,7 +290,10 @@ static bool MkDecide(UINT vk, bool down, bool repeatFlag, bool haveRepeat, bool 
         if (!repeat) g_f4Note.store(true, std::memory_order_relaxed);
         swallow = true;
     } else if (MkMenuActive()) {
-        if (!MkPassWhenOpen(vk)) {
+        // Shift+Tab = Steam overlay: i s otevrenym menu modu patri Steamu (Shift sam jde dal, hre nevadi)
+        const bool shift = (mods & MKM_SHIFT) || ((async ? GetAsyncKeyState(VK_SHIFT) : GetKeyState(VK_SHIFT)) & 0x8000);
+        const bool steam = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT || (vk == VK_TAB && shift);
+        if (!MkPassWhenOpen(vk) && !steam) {
             if (push && !MkIsModifier(vk)) MkPush((uint16_t)(vk | (repeat ? MK_REPEAT : 0)));
             swallow = true;
         }
@@ -416,6 +421,32 @@ static void CiNoteActivate(HWND h, WPARAM wp) {
     g_ciAppActTick.store(GetTickCount64(), std::memory_order_relaxed);
     g_ciAppActN.fetch_add(1, std::memory_order_relaxed);
 }
+// [present] ActivateRepair=1 (vychozi): falesna aktivace minimalizovane hry. Windows ji i pres SW_SHOWMINNOACTIVE
+// (MinimizeNoActivate) obcas poslou WM_ACTIVATEAPP(TRUE), ackoli neni v popredi (testy: 5 ze 739 Alt+Tabu pri hrani, 3 z 30
+// pri nacitani), a pri skutecnem navratu uz nic: mys mrtva az do dalsiho Alt+Tabu a pri nem se hra sama neminimalizuje
+// (jeji obraz visi ~0,8 s). Hre se proto hned posle WM_ACTIVATEAPP(FALSE) a po navratu do popredi TRUE.
+bool g_ciActRepair = true;
+static const LPARAM kCiActMark = 0x424D5341;  // lParam zprav, ktere posila proxy (Source cte jen wParam)
+static bool g_ciActFake;                      // hra ma od proxy FALSE, Windows ji ale maji za aktivni (jen vlakno okna hry)
+static void CiActRepair(const CWPSTRUCT* c) {
+    if (!g_ciActRepair || c->hwnd != g_menuGameWnd) return;
+    const HWND h = c->hwnd;
+    if (c->message == WM_ACTIVATEAPP && c->lParam != kCiActMark) {
+        g_ciActFake = c->wParam && IsIconic(h) && GetForegroundWindow() != h && PostMessageW(h, WM_ACTIVATEAPP, FALSE, kCiActMark);
+        if (g_ciActFake) Log("alt+tab: Windows aktivovaly minimalizovanou hru mimo popredi - hre se hlasi neaktivni ([present] ActivateRepair=1)");
+    } else if (c->message == WM_ACTIVATE && LOWORD(c->wParam) && !HIWORD(c->wParam) && g_ciActFake && GetForegroundWindow() == h) {
+        g_ciActFake = false;
+        PostMessageW(h, WM_ACTIVATEAPP, TRUE, kCiActMark);
+        Log("alt+tab: navrat po falesne aktivaci - hre se hlasi aktivni");
+    }
+}
+// FALSE od proxy se dorucuje az z fronty. Kdyz je hra mezitim zpatky v popredi (hlavni vlakno pri nacitani stalo), potrebuje
+// dvojici FALSE + TRUE porad (jinak zustane mys mrtva), jen se pri ni nesmi znovu minimalizovat (Md_ShowWindow)
+volatile ULONGLONG g_ciActNoMin;
+static void CiActPumped(const MSG* m) {
+    if (m->message == WM_ACTIVATEAPP && m->lParam == kCiActMark && !m->wParam && GetForegroundWindow() == m->hwnd)
+        g_ciActNoMin = GetTickCount64() + 1000;
+}
 // Diagnostika "mys mrtva po Alt+Tab" (2026-12-08): zpravy aktivace / fokusu / velikosti okna hry do logu (nejvys 1500 radku)
 static void CiTraceMsg(HWND h, UINT m, WPARAM wp, LPARAM lp, bool sent) {
     if (h != g_menuGameWnd) return;
@@ -456,6 +487,7 @@ static LRESULT CALLBACK CiCallWndProc(int code, WPARAM wp, LPARAM lp) {
         const CWPSTRUCT* c = (const CWPSTRUCT*)lp;
         if (c->message == WM_ACTIVATEAPP) CiNoteActivate(c->hwnd, c->wParam);
         CiTraceMsg(c->hwnd, c->message, c->wParam, c->lParam, true);
+        CiActRepair(c);
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
@@ -463,6 +495,7 @@ static LRESULT CALLBACK CiGetMsgProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && wp == PM_REMOVE && lp) {
         MSG* m = (MSG*)lp;
         if (Lc_OnPumpMsg(m, false)) return CallNextHookEx(nullptr, code, wp, lp);  // znacka mereni latence -> WM_NULL
+        CiActPumped(m);
         if (m->message == WM_ACTIVATEAPP) CiNoteActivate(m->hwnd, m->wParam);
         CiTraceMsg(m->hwnd, m->message, m->wParam, m->lParam, false);
         if (m->message == WM_INPUT) {

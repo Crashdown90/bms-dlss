@@ -394,6 +394,7 @@ static struct {
     // Maska reaktivity (od verze 14; zapina ji proxy - [upscale] ReactiveMask, helper ji dostava jen pri maskDraws > 0)
     float reactiveScale = 1.0f;                    // [upscale] ReactiveScale: nasobek masky (max(RGB, A) * scale)
     float reactiveMax = 0.9f;                      // [upscale] ReactiveMax: strop hodnoty masky
+    float particleReactive = 2.0f;               // [upscale] ParticleReactive: nasobek toho, co do masky pridaly castice
     bool reactiveFsr = true;                       // [upscale] ReactiveFsr: maska do FSR (reactive)
     bool reactiveTC = false;                       // [upscale] ReactiveTC: tataz maska i jako transparencyAndComposition
     bool reactiveDlss = false;                     // [upscale] ReactiveDlss: maska do DLSS (Bias Current Color Mask)
@@ -541,6 +542,7 @@ static void LoadConfig() {
         (int)g_cfg.fsrDebug, (int)g_cfg.fsrLinear, g_cfg.fsrLinear ? "linearni" : "LDR sRGB",
         (int)g_cfg.fsrNonLinear);
     g_cfg.reactiveScale = std::max(0.0f, IniFloat(L"ReactiveScale", 1.0f, L"upscale"));
+    g_cfg.particleReactive = std::max(0.0f, IniFloat(L"ParticleReactive", 2.0f, L"upscale"));
     g_cfg.reactiveMax = std::min(1.0f, std::max(0.0f, IniFloat(L"ReactiveMax", 0.9f, L"upscale")));
     g_cfg.reactiveFsr = wcstol(IniStr(L"upscale", L"ReactiveFsr", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.reactiveTC = wcstol(IniStr(L"upscale", L"ReactiveTC", L"0").c_str(), nullptr, 0) != 0;
@@ -638,8 +640,8 @@ static void LoadConfig() {
         Log("config [upscale] ladeni masky: ReactiveDump=%d ReactiveDumpAfter=%d ReactiveDumpEvery=%d (rmdump_NN_*.bmp)",
             g_cfg.reactiveDump, g_cfg.reactiveDumpAfter, g_cfg.reactiveDumpEvery);
     Log("config [upscale] maska reaktivity: ReactiveScale=%g ReactiveMax=%g ReactiveFsr=%d ReactiveTC=%d "
-        "ReactiveDlss=%d (zapina proxy: ReactiveMask)",
-        g_cfg.reactiveScale, g_cfg.reactiveMax, (int)g_cfg.reactiveFsr, (int)g_cfg.reactiveTC, (int)g_cfg.reactiveDlss);
+        "ReactiveDlss=%d ParticleReactive=%g (zapina proxy: ParticleFix, ReactiveMask)",
+        g_cfg.reactiveScale, g_cfg.reactiveMax, (int)g_cfg.reactiveFsr, (int)g_cfg.reactiveTC, (int)g_cfg.reactiveDlss, g_cfg.particleReactive);
     g_cfg.asyncCreate = (int)wcstol(IniStr(L"debug", L"AsyncCreate", L"3").c_str(), nullptr, 0) & 3;
     g_cfg.featureDelayMs =
         std::max(0, std::min(600000, (int)wcstol(IniStr(L"debug", L"FeatureDelayMs", L"0").c_str(), nullptr, 0)));
@@ -4996,7 +4998,8 @@ static PFN_vkCmdCopyImageToBuffer g_rmdCopy;  // vlastni ukazatele (fvk se nacit
 static PFN_vkDestroyBuffer g_rmdDestroyBuf;
 
 static bool RmDumpWanted() {
-    if (!g_sh->maskDraws || !FullInput(BMSD_IMG_MASK_IN)) return false;
+    // na povel (After=-1) i bez masky: srovnani vstupu a vystupu
+    if ((!g_sh->maskDraws && g_cfg.reactiveDumpAfter >= 0) || !FullInput(BMSD_IMG_MASK_IN)) return false;
     if (g_cfg.reactiveDumpAfter < 0) {
         // ReactiveDumpAfter=-1: kazde vytvoreni souboru rmdump.go vedle helperu (test ho vytvori ve spravnou chvili)
         // spusti davku ReactiveDump trojic; helper soubor smaze. Celkem nejvys 400 trojic.
@@ -5120,7 +5123,7 @@ static struct {
     VkDescriptorPool pool = VK_NULL_HANDLE;
     // sady: klic (vstup, obraz MV snimku) - s FG se obraz MV strida mezi g_mvImg a snapshoty, sada se prepisuje jen vyjimecne
     VkDescriptorSet set[8] = {};
-    VkImageView inView[8] = {}, mvView[8] = {};
+    VkImageView inView[8] = {}, mvView[8] = {}, maskView[8] = {};
     uint32_t nextSet = 0;
     VkImage ring = VK_NULL_HANDLE;
     VkDeviceMemory ringMem = VK_NULL_HANDLE;
@@ -5132,15 +5135,17 @@ static struct {
     uint64_t lastN = 0;
 } g_stab;
 struct StabPush {
-    int32_t slot, phases, reset, pad;
+    int32_t slot, phases, reset, mask;   // mask: 1 = proxy v tomto snimku poslala masku (voda, vyboje, castice)
     float lo, hi, strength;
     float mvMin;   // MV (px renderu) nad tuto mez a v obraze = pohyb v obraze (posouvana textura, objekt): neustalovat
+    int32_t rw, rh;   // platna cast vstupu (render) od (0, 0)
 };
 
 // Jednou za snimek: nacte nastaveni, vypinac za behu (Alt + StabilizeKey, jen kdyz je nastavena) a urci, co v tomto
-// snimku bezi. -1 = auto: ve stoje DLSS se vsemi presety (do 1.2.9 jen L a M), za pohybu vychozi vypnuto (StabilizeMove=0). U K se v nekterych vzdalenostech potka
-// mrizka demodulace svetla s rozteci pletiva a po plotu chodi mekke skvrny jasu v rytmu fazi jitteru. FSR nekmita tolik.
-static void StabUpdate(bool dlssOn, bool dlssLM, bool fsr) {
+// snimku bezi. -1 = auto: ve stoje DLSS se vsemi presety (do 1.2.9 jen L a M) i FSR (do 1.4.3 ne), za pohybu vychozi vypnuto (StabilizeMove=0). U K se v nekterych vzdalenostech potka
+// mrizka demodulace svetla s rozteci pletiva a po plotu chodi mekke skvrny jasu v rytmu fazi jitteru. FSR kmita
+// mene, ale tenke vzdalene prouzky se s nim chveji take.
+static void StabUpdate(bool dlssLM, bool fsr) {
     if (g_stab.on < -1) {
         auto mode = [](const wchar_t* key, const wchar_t* def) {
             const int v = (int)wcstol(IniStr(L"dlaa", key, def).c_str(), nullptr, 0);
@@ -5163,7 +5168,7 @@ static void StabUpdate(bool dlssOn, bool dlssLM, bool fsr) {
         g_stab.darkLo = darkT[dk][0] / 255.0f;
         g_stab.darkHi = darkT[dk][1] / 255.0f;
         Log("config [debug] StabMoveDark: uklidneni za pohybu od jasu %.0f..%.0f / 255", g_stab.darkLo * 255.0f, g_stab.darkHi * 255.0f);
-        Log("config [dlaa] Stabilize=%d (-1 = auto: DLSS; za pohybu jen preset L / M) StabilizeLow=%.0f StabilizeHigh=%.0f StabilizeStrength=%.2f "
+        Log("config [dlaa] Stabilize=%d (-1 = auto: DLSS i FSR; za pohybu jen preset L / M) StabilizeLow=%.0f StabilizeHigh=%.0f StabilizeStrength=%.2f "
             "StabilizeStill=%d StabilizeKey=0x%02X StabilizeMove=%d StabilizeMoveAlpha=%.2f StabilizeMoveLow=%.0f StabilizeMoveHigh=%.0f StabilizeMoveMax=%.0f",
             g_stab.on, g_stab.lo * 255.0f, g_stab.hi * 255.0f, g_stab.strength, g_stab.stillOnly, g_stab.key, g_stab.moveOn, g_stab.moveAlpha, g_stab.moveLo * 255.0f, g_stab.moveHi * 255.0f, g_stab.moveMax * 255.0f);
     }
@@ -5180,7 +5185,8 @@ static void StabUpdate(bool dlssOn, bool dlssLM, bool fsr) {
         g_stab.keyDown = down;
     }
     const bool allow = g_stab.live && !fsr && !g_scIn;
-    const bool still = allow && !g_stab.failed && (g_stab.on == 1 || (g_stab.on < 0 && dlssOn));
+    // auto: DLSS vzdy, FSR jen kdyz proxy znaci tekouci vodu (maskFlags) - jinak by ji prumer pres snimky zpomalil a rozmazal
+    const bool still = g_stab.live && !g_scIn && !g_stab.failed && (g_stab.on == 1 || (g_stab.on < 0 && (!fsr || (g_sh->maskFlags & 1u))));
     const bool move = allow && !g_stab.moveFailed && (g_stab.moveOn == 1 || (g_stab.moveOn < 0 && dlssLM));
     if (still != g_stab.actStill || move != g_stab.actMove)
         Log("stabilizator: ve stoje %s, za pohybu %s (%s)", still ? "zapnut" : "vypnut", move ? "zapnut" : "vypnut",
@@ -5211,16 +5217,17 @@ static void StabDestroyImages() {
 
 // Pripravi pipeline, obrazy velikosti W x H s P vrstvami a sadu pro dany vstupni pohled. false = nejde (trvale).
 // Vraci index sady (0..7) pro vstup inView a obraz MV mvView, -1 = chyba
-static int StabEnsure(uint32_t P, VkImageView inView, VkImageView mvView) {
+static int StabEnsure(uint32_t P, VkImageView inView, VkImageView mvView, VkImageView maskView) {
     const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
     if (!g_stab.pipe) {
-        const VkDescriptorSetLayoutBinding b[5] = {
+        const VkDescriptorSetLayoutBinding b[6] = {
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-        const VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, b};
+        const VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, b};
         const VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(StabPush)};
         if (!FormatHas(fmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !FormatHas(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ||
             vk.vkCreateDescriptorSetLayout(g_dev, &dlci, nullptr, &g_stab.dsl) != VK_SUCCESS)
@@ -5236,7 +5243,7 @@ static int StabEnsure(uint32_t P, VkImageView inView, VkImageView mvView) {
         const VkResult r = vk.vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &g_stab.pipe);
         vk.vkDestroyShaderModule(g_dev, sm, nullptr);
         if (r != VK_SUCCESS) return -1;
-        const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8}};
+        const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16}};
         const VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 8, 2, ps};
         if (vk.vkCreateDescriptorPool(g_dev, &dpci, nullptr, &g_stab.pool) != VK_SUCCESS) return -1;
         VkDescriptorSetLayout l8[8];
@@ -5284,7 +5291,7 @@ static int StabEnsure(uint32_t P, VkImageView inView, VkImageView mvView) {
             (double)req.size / 1048576.0, g_stab.lo * 255.0f, g_stab.hi * 255.0f);
     }
     for (int k = 0; k < 8; ++k)
-        if (g_stab.inView[k] == inView && g_stab.mvView[k] == mvView) return k;
+        if (g_stab.inView[k] == inView && g_stab.mvView[k] == mvView && g_stab.maskView[k] == maskView) return k;
     int k = -1;
     for (int i = 0; i < 8 && k < 0; ++i)
         if (!g_stab.inView[i]) k = i;
@@ -5292,16 +5299,20 @@ static int StabEnsure(uint32_t P, VkImageView inView, VkImageView mvView) {
         k = (int)(g_stab.nextSet++ % 8u);
         DeviceWaitIdleLocked();   // sada muze byt v rozpracovanem snimku
     }
-    const VkDescriptorImageInfo ii[5] = {{VK_NULL_HANDLE, inView, VK_IMAGE_LAYOUT_GENERAL},
+    const VkDescriptorImageInfo ii[6] = {{VK_NULL_HANDLE, inView, VK_IMAGE_LAYOUT_GENERAL},
                                          {VK_NULL_HANDLE, g_stab.ringView, VK_IMAGE_LAYOUT_GENERAL},
                                          {VK_NULL_HANDLE, g_stab.cnt.view, VK_IMAGE_LAYOUT_GENERAL},
                                          {VK_NULL_HANDLE, g_stab.out.view, VK_IMAGE_LAYOUT_GENERAL},
-                                         {g_sampler, mvView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet wr[5];
-    for (uint32_t i = 0; i < 5; ++i)
+                                         {g_sampler, mvView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                         // bez masky (pohled jeste neni) jen platna vazba, shader ji s mask = 0 necte
+                                         {g_sampler, maskView ? maskView : mvView,
+                                          maskView ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkWriteDescriptorSet wr[6];
+    for (uint32_t i = 0; i < 6; ++i)
         wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_stab.set[k], i, 0, 1,
-                 i == 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], nullptr, nullptr};
-    vk.vkUpdateDescriptorSets(g_dev, 5, wr, 0, nullptr);
+                 i >= 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], nullptr, nullptr};
+    vk.vkUpdateDescriptorSets(g_dev, 6, wr, 0, nullptr);
+    g_stab.maskView[k] = maskView;
     g_stab.inView[k] = inView;
     g_stab.mvView[k] = mvView;
     return k;
@@ -5317,7 +5328,8 @@ static VkImage StabPass(VkCommandBuffer cmd, VkImage finalImg, uint64_t N, bool 
         return finalImg;
     }
     const int which = finalImg == g_sharpImg.img ? 1 : 0;
-    const int si = StabEnsure(P, which ? g_sharpImg.view : g_outImg.view, g_mvCur->view);
+    const bool mask = g_maskInView && g_reactImgOk && g_sh->maskDraws > 0 && FullInput(BMSD_IMG_MASK_IN);
+    const int si = StabEnsure(P, which ? g_sharpImg.view : g_outImg.view, g_mvCur->view, g_reactImgOk ? g_maskInView : VK_NULL_HANDLE);
     if (si < 0) {
         g_stab.failed = true;
         StabDestroyImages();
@@ -5337,8 +5349,8 @@ static VkImage StabPass(VkCommandBuffer cmd, VkImage finalImg, uint64_t N, bool 
     vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 4, b);
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.pipe);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.layout, 0, 1, &g_stab.set[si], 0, nullptr);
-    const StabPush sp = {(int32_t)(g_stab.frame % P), (int32_t)P, g_stab.sinceReset < P ? 1 : 0, 0, g_stab.lo, g_stab.hi, g_stab.strength,
-                         0.25f};
+    const StabPush sp = {(int32_t)(g_stab.frame % P), (int32_t)P, g_stab.sinceReset < P ? 1 : 0, mask ? 1 : 0, g_stab.lo, g_stab.hi, g_stab.strength,
+                         0.25f, (int32_t)g_rW, (int32_t)g_rH};
     vk.vkCmdPushConstants(cmd, g_stab.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
     vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
     ++g_stab.frame;
@@ -5572,7 +5584,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         // LiveScreens: mv.comp cte MASK_IN z vazby 11, kterou zapisuje EnsureReactImg
         const bool wantReact = g_reactPending && dlaa && g_sh->maskDraws > 0 &&
                                ((fsrOn ? g_cfg.reactiveFsr : g_cfg.reactiveDlss) || g_cfg.liveScreens ||
-                                g_cfg.waterDlss) &&
+                                g_cfg.waterDlss || g_stab.on != 0) &&
                                FullInput(BMSD_IMG_MASK_IN);
         if ((wantDepth || wantReact) && DrainGpu("novy obraz hloubky / masky")) {
             if (wantDepth) EnsureDepthImg();
@@ -5905,8 +5917,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             g_vmPrevValid = true;
             g_vmPrevInit = false;
         }
-        // Zive obrazovky: maska proxy v tomto snimku prisla (maskDraws > 0) - mv.comp ji cte z vazby 11
-        if (g_cfg.liveScreens && dlaa && g_reactImgOk && g_sh->maskDraws > 0 && FullInput(BMSD_IMG_MASK_IN)) {
+        // Zive obrazovky: maska proxy v tomto snimku prisla a nejaka v ni je (screenDraws > 0) - mv.comp ji cte z vazby 11
+        if (g_cfg.liveScreens && dlaa && g_reactImgOk && g_sh->screenDraws > 0 && FullInput(BMSD_IMG_MASK_IN)) {
             pc.vmCheck |= 8u;
             static bool s_logged;
             if (!s_logged) {
@@ -6271,8 +6283,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             // MASK_IN (GENERAL, prevzaty od DXVK) -> R8 maska pro FSR / DLSS, jen render. Push konstanty jako u depthmin.
             struct {
                 uint32_t w, h;
-                float scale, maxValue;
-            } rp = {g_rW, g_rH, g_cfg.reactiveScale, g_cfg.reactiveMax};
+                float scale, maxValue, particleScale, mark;
+            } rp = {g_rW, g_rH, g_cfg.reactiveScale, g_cfg.reactiveMax, g_cfg.particleReactive, g_sh->maskMark - 0.01f};
             vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_reactPipe);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rp, &rp);
             vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
@@ -6669,8 +6681,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
 
         // Stabilizator po DLSS ([dlaa] Stabilize / StabilizeMove): jen DLSS, vychozi auto = ve stoje vsechny presety, za pohybu L a M
         if (dlaa && outReady && !mvDebug) {
-            StabUpdate(!fsrOn, !fsrOn && (g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_L ||
-                                          g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_M), fsrOn);
+            StabUpdate(!fsrOn && (g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_L ||
+                                  g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_M), fsrOn);
             if (g_stab.actStill) {
                 // jen se stojici kamerou: pri pohybu by se opakujici vzor (pletivo) posunuty o nasobek roztece shodl se
                 // snimkem stejne faze a zprumeroval by se

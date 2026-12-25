@@ -247,7 +247,9 @@ struct Config {
     bool stripMsaa = true;
     // [upscale] ReactiveMask: maska reaktivity z pruhlednych a aditivnich draw sceny (src/reactive.inl) pro DLSS / FSR;
     // ReactiveScale a ReactiveMax cte helper
-    bool reactiveMask = false;
+    // 1 = [upscale] ReactiveMask: vsechny pruhledne i aditivni draw; 2 = ParticleFix (vychozi): jen castice a jen s FSR
+    int reactiveMask = 2;
+    int particleFix = 1;  // [upscale] ParticleFix: 1 = pruhledne castice jen do kRmAlphaMax na snimek, 2 = vzdy vsechny
     bool reactiveGlass = false;  // [upscale] ReactiveGlass: do masky i pruhledne draw bez castic (sklo)
     // [upscale] LiveScreens (vychozi 1): obrazovky monitoru s zivym obrazem kamery (func_monitor, textura je
     // render target jineho pohledu) oznacit v masce (src/reactive.inl) - helper jim zneplatni historii DLSS / FSR
@@ -264,6 +266,7 @@ struct Config {
     // [debug] WaterOcclusion (vychozi 1): hladina do masky s vlastni hloubkou + pruchod zakryti na konci sceny;
     // 0 = jen test proti hloubce sceny v okamziku draw
     bool waterOccl = true;
+    bool waterKeep = true;  // [debug] WaterKeep: castice a vyboje pred schovanou vodou zustanou v masce (0 = jako 1.4.3)
     // [upscale] LaserFix (vychozi 1; 0 = chovani v130g): pixely laserovych paprsku do masky proxy jako vodni hladina
     // (DLSS bez historie s WaterDlss, FSR reactive) - animovany paprsek se neprumeruje. Paprsek se pozna podle otisku
     // dat textury pri nahrani (src/laser_tex.inl). 2 = i energeticke paprsky a elektricke vyboje (zkusebni). 3 = sada 2
@@ -272,6 +275,10 @@ struct Config {
     // [upscale] LaserMaskMin (vychozi 0.35; 0 = cely pas paprsku jako do v130k): paprsek Sprite (a draw se znamym vystupem
     // souradnic zakladni textury TEXCOORD0.xy) jde do masky jen tam, kde je texel textury jasnejsi nez tento prah.
     float laserMaskMin = 0.35f;
+    // [upscale] ArcMaskMin (vychozi 0.08; 0 = cely ctverec): vyboje z castic (electrical_arc_sprites*) s FSR a DLSS K jdou do masky
+    // jen tam, kde je textura jasnejsi nez prah - ctverce jsou velke a je za nimi videt (plot, mrize)
+    float arcMaskMin = 0.08f;
+    bool arcSpriteDlss = true;  // [debug] ArcSpriteDlss: vyboje z castic do masky i s DLSS K (0 = jen FSR)
     // [upscale] ScrollFix (vychozi 2 od 1.4.0; 0 = chovani v130h): posouvane textury (dopravniky, reky) do masky
     // proxy jako lasery - geometrie stoji, hra posouva jen souradnice textury (transformace v konstantach VS), MV = 0.
     // Pozna se podle toho, ze se transformace textury draw meni snimek po snimku (src/reactive.inl).
@@ -572,12 +579,14 @@ static void LoadConfig() {
     Log("config [upscale]: SkipGameFxaa=%d (FXAA hry po DLSS / FSR vynechat) StripMsaa=%d (MSAA hry odebrat) "
         "OcclusionSmooth=%d (vyhlazeni okluznich dotazu pod jitterem)",
         (int)g_cfg.skipGameFxaa, (int)g_cfg.stripMsaa, g_cfg.occlMode);
-    g_cfg.reactiveMask = wcstol(IniStr(L"upscale", L"ReactiveMask", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.particleFix = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"ParticleFix", L"1").c_str(), nullptr, 0)));
+    g_cfg.reactiveMask = wcstol(IniStr(L"upscale", L"ReactiveMask", L"0").c_str(), nullptr, 0) != 0 ? 1
+                         : g_cfg.particleFix ? 2 : 0;
     g_cfg.reactiveGlass = wcstol(IniStr(L"upscale", L"ReactiveGlass", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.liveScreens = wcstol(IniStr(L"upscale", L"LiveScreens", L"1").c_str(), nullptr, 0) != 0;
     Log("config [upscale]: ReactiveMask=%d ReactiveGlass=%d (maska reaktivity z pruhlednych a aditivnich draw pro "
-        "DLSS / FSR) LiveScreens=%d (obrazovky s zivym obrazem kamery bez historie)", (int)g_cfg.reactiveMask,
-        (int)g_cfg.reactiveGlass, (int)g_cfg.liveScreens);
+        "DLSS / FSR) ParticleFix=%d (castice s FSR) LiveScreens=%d (obrazovky s zivym obrazem kamery bez historie)",
+        (int)(g_cfg.reactiveMask == 1), (int)g_cfg.reactiveGlass, g_cfg.reactiveMask == 2 ? g_cfg.particleFix : 0, (int)g_cfg.liveScreens);
     {
         float w = IniFloat(L"upscale", L"WaterReactive", kWaterReactiveDef);
         if (!(w > 0.0f)) w = 0.0f;
@@ -589,6 +598,7 @@ static void LoadConfig() {
         g_cfg.waterReactive = w;
         g_cfg.waterDlss = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0)));
         g_cfg.waterOccl = wcstol(IniStr(L"debug", L"WaterOcclusion", L"1").c_str(), nullptr, 0) != 0;
+        g_cfg.waterKeep = wcstol(IniStr(L"debug", L"WaterKeep", L"1").c_str(), nullptr, 0) != 0;
         g_cfg.waterEdge = std::min(3, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterEdge", L"3").c_str(), nullptr, 0)));
         Log("config [upscale]: WaterReactive=%.2f (%s) WaterDlss=%d (%s) WaterEdge=%d (%s)%s", w,
             w > 0.0f ? "vodni hladina do masky: FSR na ni drzi mene historie" : "vypnuto, hladina s FSR jako v 1.2.5",
@@ -608,6 +618,10 @@ static void LoadConfig() {
         if (g_cfg.laserFix)
             Log("config [upscale]: LaserMaskMin=%.2f (%s)", g_cfg.laserMaskMin,
                 g_cfg.laserMaskMin > 0.0f ? "do masky jen svitici cast paprsku podle textury" : "cely pas paprsku");
+        g_cfg.arcMaskMin = std::min(1.0f, std::max(0.0f, IniFloat(L"upscale", L"ArcMaskMin", 0.08f)));
+        g_cfg.arcSpriteDlss = wcstol(IniStr(L"debug", L"ArcSpriteDlss", L"1").c_str(), nullptr, 0) != 0;
+        Log("config [upscale]: ArcMaskMin=%.2f (%s: vyboje z castic do masky podle textury)", g_cfg.arcMaskMin,
+            g_cfg.arcSpriteDlss ? "FSR a DLSS K" : "FSR");
         g_cfg.scrollFix = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"ScrollFix", L"2").c_str(), nullptr, 0)));
         Log("config [upscale]: ScrollFix=%d (%s)", g_cfg.scrollFix,
             !g_cfg.scrollFix ? "vypnuto"
@@ -3096,6 +3110,9 @@ static bool SceneBridge(IDirect3DDevice9* d) {
                          mask,
                          maskDraws,
                          arcDraws,
+                         mask ? g_rmScreenDraws : 0u,
+                         RmMarkMin(),
+                         g_cfg.waterReactive > 0.1f && g_cfg.scrollFix ? 1u : 0u,
                          g_omEnabled,
                          RmWanted()};
     LatSceneEndEnter();  // regulator latence: most muze cekat na GPU (dokonceni predchoziho snimku)

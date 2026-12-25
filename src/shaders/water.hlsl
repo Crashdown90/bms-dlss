@@ -2,6 +2,7 @@
 // PSKill: pruchod pres cely cil masky na konci sceny. Vlastni hloubka hladiny (INTZ, kreslena pri opakovani draw vody)
 // se zapise jako hloubka fragmentu a zarizeni ji porovna s hloubkou sceny (ZFUNC = GREATER): kde je pred hladinou
 // neco blize (svet, modely, zbran v ruce), maska se vynuluje. Pixely bez hladiny (hloubka 1) se zahazuji.
+// Bez kopie masky (sMask) zaloha za PSKillKeep.
 sampler2D sWaterZ : register(s0);
 float4 cBias : register(c0);  // x = odstup hloubky (par kroku D24)
 
@@ -26,6 +27,20 @@ KillOut PSKill(float2 uv : TEXCOORD0) {
 // sMask = kopie masky po zakryti; cWater.xy = velikost pixelu v uv, cWater.z = hodnota hladiny v masce.
 sampler2D sMask : register(s1);
 float4 cWater : register(c1);
+
+// PSKillKeep: jako PSKill, ale castice, vyboje a zive obrazovky pred zdi, za kterou je schovana voda, v masce zustanou.
+// Hladina a posouvana textura maji ve vsech slozkach stejnou hodnotu (cWater.z, cBias.y); castice pridaly jen RGB nebo
+// jen A, takze po odecteni nejmensi slozky zbude jen jejich podil. Vyboj (0,97) a obrazovka (1) se nemeni.
+KillOut PSKillKeep(float2 uv : TEXCOORD0) {
+    float w = tex2D(sWaterZ, uv).r;
+    float4 m = tex2D(sMask, uv);
+    float lo = min(min(m.r, m.g), min(m.b, m.a));
+    clip(float3(0.9999995 - w, lo - min(cWater.z, cBias.y) + 0.006, max(0.955 - lo, 0.006 - abs(lo - cWater.z))));
+    KillOut o;
+    o.color = m - lo;
+    o.depth = w - cBias.x;
+    return o;
+}
 
 float4 WaterEdge(float2 uv, int r) {
     float4 c = tex2D(sMask, uv);

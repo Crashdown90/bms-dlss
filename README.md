@@ -1,4 +1,4 @@
-# bms-dlss 1.4.3 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
+# bms-dlss 1.4.4 – DLSS, DLAA, FSR and Frame Generation for Black Mesa
 
 Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-aliasing with **NVIDIA DLSS / DLAA** or
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
@@ -111,8 +111,9 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   preset K (`[dlaa] LightHistoryFix=-1`). It costs some FPS while moving; `LightHistoryFix=0` turns it off. See
   `bms_dlss.ini`.
 - **Fences or wire mesh ripple or flicker while you stand still:** fixed for every DLSS preset since 1.3.0 (with L and
-  M since 1.2.9), on automatically (`[dlaa] Stabilize=-1`). After you stop it takes a moment (about 16 real frames) to
-  settle. While moving, fences ripple a little more with DLSS than with FSR. See `bms_dlss.ini`.
+  M since 1.2.9) and with FSR since 1.4.4, on automatically (`[dlaa] Stabilize=-1`). After you stop it takes a moment
+  (about 16 real frames) to settle. While moving, fences ripple a little more with DLSS than with FSR. See
+  `bms_dlss.ini`.
 - **Blotchy trail behind the flashlight with DLSS preset L or M (1.2.9):** fixed in 1.3.0. If you
   first installed the mod with 1.2.9, your `bms_dlss.ini` still has the old value, because updates keep your settings.
   Set `[dlaa] StabilizeMove` to `0`.
@@ -181,9 +182,12 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   much fainter since 1.2.9 (`[fg] DlssgWeaponEdge`).
 - DLSS: while you move, fences and wire mesh ripple a little more than with FSR, mostly when moving sideways and most
   visibly with frame generation; after you stop they take a moment to settle. Standing still they are calm. The fix for
-  standing still uses about 300 MB of video memory at 3840×2160 (about 130 MB at 2560×1440) and up to 0.25 ms of GPU
-  time per frame at 3840×2160 (`[dlaa] Stabilize=0` turns it off). The part for moving (`[dlaa] StabilizeMove`) is off
+  standing still (since 1.4.4 also with FSR) uses about 300 MB of video memory at 3840×2160 (about 130 MB at
+  2560×1440) and up to 0.25 ms of GPU time per frame at 3840×2160 (`[dlaa] Stabilize=0` turns it off). The part for moving (`[dlaa] StabilizeMove`) is off
   by default since 1.3.0, because it also smears the flashlight light.
+- FSR softens fast, weak flicker of lights, for example the candle-like red lamps in Interloper: on the wall next to
+  one it kept about 40 % of the flicker, DLSS about 90 %. FSR averages several frames, and `[upscale]
+  FsrShadingChange` does not change this.
 - With DLSS-G the driver uses its own frame generation preset; NVIDIA App / Profile Inspector overrides of the
   frame generation preset may not apply to the mod.
 - FSR frame generation 3×–6× blends very fast effects (e.g. the tau cannon beam can appear doubled in generated
@@ -240,6 +244,8 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
   frame generation on. The overlay appears about 2 seconds after Shift+Tab (without frame generation about 0.2 s):
   Steam needs that long to start drawing into the game window again. A second Shift+Tab during that wait is ignored,
   and pressing it right after the overlay appears closes it again.
+  Steam sometimes closes it again about half a second later; since 1.4.4 the mod then reopens it, so it can blink once.
+  With the mod menu open, only Shift+Tab reaches Steam: if you use another overlay shortcut, close the menu first.
 - Security-camera monitors: ghost trails behind objects moving in the camera image were reported but could not be
   reproduced; the grain and image changes are fixed in 1.2.5. If you still see trails, please report the place.
 - DLSS preset K: laser beams ripple while you move and can leave faint outlines of the walls behind them. This comes
@@ -249,6 +255,33 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 - Do not use the mod in multiplayer.
 
 ## Changelog
+**1.4.4**
+- Waterfalls, spray and other fast particles no longer tear into ragged streaks with FSR (GitHub #3). FSR gets no motion
+  for them from the game, so it dragged the drops along. Now the mod marks them and FSR relies more on the current frame
+  there. I compared a waterfall in Blue Shift and one on Xen: the drops look much closer to the game without the mod.
+  Smoke, sparks and fire are marked too. When a scene has more than 64 smoke or spray particles at once (the clouds in
+  one menu background have 200), the mod leaves those alone, because marking them costs GPU time. `[upscale]
+  ParticleFix=1` (default); `2` = always mark all of them, `0` = as before.
+- Electric arcs made of particles (loose cables and electrified water in Blue Shift) stay whole with FSR. In 1.4.3 only
+  torn dots were left of them. DLSS preset K dimmed them and lost thin branches; now it keeps about as much of them as
+  FSR does.
+- Fine patterns in the distance stay calm with FSR while you stand still, for example the striped screens in the main
+  menu and wire mesh. DLSS already had this (`[dlaa] Stabilize=-1`), now it runs with FSR too. It uses about 130 MB of
+  video memory at 2560×1440 and about 300 MB at 3840×2160.
+- Flowing water with DLSS preset K no longer looks slowed down while you stand still (checked in the canal in Blue
+  Shift). The same averaging took the moving water for flicker.
+- Frame generation no longer drops frames when the NVIDIA driver routes the mod's output through DXGI. On my PC that
+  cost 31 to 101 of about 780 frames every 5 seconds, which you could see as stutter. Now it is 0 to 4.
+- Fixed another case of the mouse not turning the camera after Alt+Tab while the keyboard still worked. Windows
+  sometimes tells the minimized game that it is active again, and the game then ignored the real return. The mod now
+  catches this.
+- The Steam overlay stays open with frame generation (GitHub #3). Steam sometimes closed it about 2.5 seconds after
+  Shift+Tab, or it kept flashing on and off. If it closes by itself, the mod opens it again, so you may see it blink
+  once (`[fg] OverlayReopen=1`, default; `0` = off).
+- Shift+Tab also opens the Steam overlay while the mod menu is open, and the menu no longer reacts to keys you press
+  in the overlay.
+- When you update, run `install.bat` again as usual. Files from 1.4.4 do not work together with files from older versions.
+
 **1.4.3**
 - Fixed: a decimal comma in `bms_dlss.ini` (`0,75` instead of `0.75`) was not read correctly in a few settings. In
   `[upscale] WaterReactive` it counted as 0 and turned off the water fix for FSR. Both spellings now work there and in
@@ -452,7 +485,7 @@ also verify the game files in Steam – the mod's line in `autoexec.cfg` then st
 
 ---
 
-# bms-dlss 1.4.3 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
+# bms-dlss 1.4.4 – DLSS, DLAA, FSR a Frame Generation pro Black Mesa (česky)
 
 Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hry za **NVIDIA DLSS / DLAA** nebo
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
@@ -559,9 +592,9 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   hru.
 - **Světlá stopa za kuželem svítilny při otáčení** (DLSS preset K): od 1.2.8 opraveno, s presetem K automaticky
   (`[dlaa] LightHistoryFix=-1`). V pohybu to stojí část FPS; `LightHistoryFix=0` opravu vypne. Viz `bms_dlss.ini`.
-- **Ploty nebo pletivo se ve stoje vlní nebo míhají:** od 1.3.0 opraveno se všemi presety DLSS (s L a M od 1.2.9),
-  automaticky (`[dlaa] Stabilize=-1`). Po zastavení chvíli trvá (asi 16 skutečných snímků), než se uklidní. Za pohybu
-  se ploty s DLSS vlní o něco víc než s FSR. Viz `bms_dlss.ini`.
+- **Ploty nebo pletivo se ve stoje vlní nebo míhají:** od 1.3.0 opraveno se všemi presety DLSS (s L a M od 1.2.9)
+  a od 1.4.4 i s FSR, automaticky (`[dlaa] Stabilize=-1`). Po zastavení chvíli trvá (asi 16 skutečných snímků), než se
+  uklidní. Za pohybu se ploty s DLSS vlní o něco víc než s FSR. Viz `bms_dlss.ini`.
 - **Skvrnitá stopa za svítilnou s DLSS presetem L nebo M (1.2.9):** opraveno v 1.3.0. Kdo mod poprvé
   nainstaloval ve verzi 1.2.9, má v `bms_dlss.ini` pořád starou hodnotu, protože aktualizace nastavení nemění. Nastav
   `[dlaa] StabilizeMove` na `0`.
@@ -627,10 +660,12 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   S více skutečnými snímky je menší. Tenká čára, kterou vedle zbraně kreslilo DLSS-G, je od 1.2.9 výrazně slabší
   (`[fg] DlssgWeaponEdge`).
 - DLSS: za pohybu se ploty a pletivo vlní o něco víc než s FSR, hlavně při pohybu do stran a nejvíc s Frame
-  Generation; po zastavení chvíli trvá, než se uklidní. Ve stoje jsou klidné. Oprava pro stání zabere asi 300 MB paměti
+  Generation; po zastavení chvíli trvá, než se uklidní. Ve stoje jsou klidné. Oprava pro stání (od 1.4.4 i s FSR) zabere asi 300 MB paměti
   grafické karty ve 3840×2160 (asi 130 MB ve 2560×1440) a nejvýš 0,25 ms práce GPU na snímek ve 3840×2160
   (`[dlaa] Stabilize=0` ji vypne). Část pro pohyb (`[dlaa] StabilizeMove`) je od 1.3.0 výchozí vypnutá, protože
   rozmazávala i světlo svítilny.
+- FSR tlumí rychlé slabé mihotání světel, třeba červených lamp v kapitole Interloper: na zdi vedle jedné z nich z něj
+  zbylo asi 40 %, s DLSS asi 90 %. FSR průměruje několik snímků a `[upscale] FsrShadingChange` na to nemá vliv.
 - U DLSS-G použije ovladač vlastní preset generování snímků; přepsání presetu FG v NVIDIA App / Profile Inspectoru
   se na mod nemusí uplatnit.
 - FSR Frame Generation 3×–6× velmi rychlé efekty prolíná (paprsek tau kanónu může být v generovaných snímcích
@@ -683,6 +718,8 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   Overlay se objeví asi 2 sekundy po Shift+Tab (bez Frame Generation asi za 0,2 s): Steamu tak dlouho trvá, než
   začne do okna hry znovu kreslit. Druhý Shift+Tab během čekání Steam ignoruje a stisk hned po objevení overlay zase
   zavře.
+  Steam ho někdy asi půl sekundy po objevení sám zavře; od 1.4.4 ho mod otevře znovu, takže může jednou
+  bliknout. S otevřeným menu modu se ke Steamu dostane jen Shift+Tab: když máš pro overlay jinou zkratku, menu nejdřív zavři.
 - Monitory bezpečnostních kamer: hlášené stopy za pohybujícími se objekty v obraze kamery se nepodařilo vyvolat;
   zrnění a změny obrazu jsou opravené v 1.2.5. Pokud stopy pořád vidíš, napiš prosím, na kterém místě.
 - DLSS preset K: laserové paprsky se za pohybu vlní a za nimi mohou být vidět slabé obrysy stěn. Dělá to samotný
@@ -692,6 +729,31 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Mod nepoužívej v multiplayeru.
 
 ## Změny
+**1.4.4**
+- Vodopády, tříšť a jiné rychlé částice se s FSR už netrhají na zubaté cáry (GitHub #3). Hra k nim nedává žádný údaj
+  o pohybu, takže FSR kapky táhlo za sebou. Mod je teď označí a FSR se tam víc řídí aktuálním snímkem. Porovnal jsem
+  vodopád v Blue Shift a jeden na Xenu: kapky vypadají mnohem víc jako ve hře bez modu. Označuje se i kouř, jiskry
+  a oheň. Když je ve scéně najednou víc než 64 částic kouře nebo tříště (mraky na jednom pozadí menu jich mají 200),
+  mod je nechá být, protože jejich označení stojí výkon grafiky. `[upscale] ParticleFix=1` (výchozí); `2` = označit
+  vždy všechny, `0` = jako dřív.
+- Elektrické výboje složené z částic (utržené kabely a voda pod proudem v Blue Shift) zůstávají s FSR celé. V 1.4.3 z nich
+  zbyly jen roztrhané tečky. DLSS s presetem K je ztlumovalo a ztrácely se tenké větve; teď z nich zachová zhruba
+  stejně jako FSR.
+- Jemné vzory v dálce jsou s FSR ve stoje klidné, třeba pruhované obrazovky v hlavním menu nebo pletivo. DLSS to už
+  umělo (`[dlaa] Stabilize=-1`), teď to platí i s FSR. Zabere to asi 130 MB paměti grafické karty ve 2560×1440 a asi
+  300 MB ve 3840×2160.
+- Tekoucí voda s DLSS presetem K už ve stoje nevypadá zpomaleně (ověřeno v kanálu v Blue Shift). Stejné průměrování ji
+  totiž bralo jako blikání.
+- Frame Generation už nezahazuje snímky, když ovladač NVIDIA vede výstup modu přes DXGI. Na mém PC se tak ztrácelo 31
+  až 101 z asi 780 snímků každých 5 sekund, takže obraz škubal. Teď jsou to 0 až 4.
+- Opraven další případ, kdy po Alt+Tabu myš neotáčela kamerou a klávesnice fungovala. Windows někdy minimalizované
+  hře oznámí, že je zase aktivní, a hra pak skutečný návrat přehlédla. Mod to teď pozná.
+- Steam overlay zůstává s Frame Generation otevřený (GitHub #3). Steam ho někdy asi 2,5 sekundy po Shift+Tab sám
+  zavřel, nebo se overlay pořád dokola objevoval a mizel. Když se zavře sám, mod ho otevře znovu, takže může jednou
+  bliknout (`[fg] OverlayReopen=1`, výchozí; `0` = vypnuto).
+- Shift+Tab otevře Steam overlay i s otevřeným menu modu a menu už nereaguje na klávesy, které mačkáš v overlayi.
+- Při aktualizaci spusť jako obvykle znovu `install.bat`. Soubory z 1.4.4 nefungují dohromady se soubory ze starších verzí.
+
 **1.4.3**
 - Opraveno: desetinná čárka v `bms_dlss.ini` (`0,75` místo `0.75`) se u několika nastavení nečetla správně. U
   `[upscale] WaterReactive` platila jako 0 a vypnula úpravu vody s FSR. Teď tam čárka i tečka fungují, a také

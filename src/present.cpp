@@ -64,6 +64,8 @@
 bool g_lcWantFirst;  // src/latchain.inl, vlakno renderu: ceka se na prvni volani zarizeni po uvolneni snimku
 unsigned Proxy_MainDrawSeq();  // proxy.cpp: pocitadlo drawu hlavniho zarizeni (roste stale)
 void SdrEncodeRelease(bool destroy);
+extern bool g_ciActRepair;                // menu.inl (proxy.cpp): oprava falesne aktivace minimalizovane hry
+extern volatile ULONGLONG g_ciActNoMin;   // do tohoto casu hru v popredi neminimalizovat (Md_ShowWindow)
 
 namespace {
 
@@ -155,6 +157,7 @@ struct PCfg {
     // monitor -> swapchain presenteru znovu (ScHealComposed). 0 = vypnuto.
     bool healComposed = true;
     bool ovlFallback = true;  // [fg] OverlayFallback=1: se Steam overlayem otevrenym zobrazuje DXVK (FG docasne stranou)
+    bool ovlReopen = true;  // [fg] OverlayReopen=1: overlay, ktery se s FG zavre sam, otevrit znovu (OvlHoldUpdate)
     bool keepPresWnd = false;  // [debug] KeepPresentWindow=1: prezentacni okno mezi zapnutimi presenteru stejne (g_presWndKept)
     // [fg] GamePresent=1 (vychozi): snimky FG zobrazuje proxy v procesu hry (src/gamepresent.inl) - jen tak ovladac
     // zapne VRR (G-SYNC / FreeSync v okne); 0 = jako do v19 (helper prezentuje sam, monitor na pevne frekvenci)
@@ -1471,6 +1474,33 @@ static int OvlCall(OvlStateFn fn) {
     }
 }
 
+// Overlay, ktery se zavre sam ([fg] OverlayReopen=1; GitHub #3, u nas zopakovano 25. 12. 2026). S FG se renderer Steamu pri
+// kazdem otevreni pripojuje znovu a obraz ukaze az ~2,1 s po stisku. Dve cesty k zavreni bez uzivatele:
+//  a) pripojeny renderer nema od UI Steamu prvni obraz ("Forcing internal overlay disable") - zavre se presne po ~2 s;
+//  b) Steam byl pripojeny na swapchain presenteru (Vulkan pres DXGI): zrusenim presenteru overlay zmizi po ~0,1 s, mod se
+//     vratil k FG, Steam ho ukazal znovu a tak dokola po 2 s (blikani).
+// V obou pripadech zustane DXVK na okne hry (renderer uz pripojeny je) a mod pozada Steam o otevreni pres jeho API. Zavreni
+// uzivatelem to byt nemuze: dokud overlay neni videt, Steam klavesy ignoruje. Stav drzi Steam 400 ms po zavreni.
+typedef void*(__cdecl* OvlFriendsFn)(void);
+typedef void(__cdecl* OvlOpenFn)(void*, const char*);
+static bool OvlOpenCall(OvlFriendsFn friends, OvlOpenFn open) {
+    __try {
+        void* f = friends();
+        if (!f) return false;
+        open(f, "");
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+static bool OvlOpen() {
+    const HMODULE m = GetModuleHandleW(L"steam_api.dll");
+    if (!m) return false;
+    const auto friends = (OvlFriendsFn)GetProcAddress(m, "SteamAPI_SteamFriends_v017");
+    const auto open = (OvlOpenFn)GetProcAddress(m, "SteamAPI_ISteamFriends_ActivateGameOverlay");
+    return friends && open && OvlOpenCall(friends, open);
+}
+
 // Jednou za Present hlavniho zarizeni. Hystereze: otevreny aspon 100 ms -> DXVK, zavreny aspon 400 ms -> zpet FG,
 // mezi prepnutimi nejmene 1 s (rychle Shift+Tab tam a zpet presenter nestridaji).
 static void OvlHoldUpdate() {
@@ -1502,12 +1532,36 @@ static void OvlHoldUpdate() {
         Log("prezentace: Steam overlay - WARN: dotaz na stav selhal, [fg] OverlayFallback se do konce hry nepouzije");
         return;
     }
-    const bool raw = r != 0;
+    const bool raw = r != 0, hold = g_ovlHold != 0;
+    // s_first = prvni otevreni po FG (renderer se teprve pripojuje), s_waitTo = zavrel se sam, cekat na znovuotevreni
+    static ULONGLONG s_waitTo, s_askAt;
+    static unsigned s_retry;
+    static bool s_first;
     if (raw != s_raw) {
+        const ULONGLONG dur = now - s_since;
         s_raw = raw;
         s_since = now;
+        if (raw) {
+            if (s_waitTo) Log("prezentace: Steam overlay - znovu otevren (pokus %u)", s_retry);
+            else s_retry = 0;
+            s_first = !hold;
+            s_waitTo = s_askAt = 0;
+        } else if (cfg.ovlReopen && hold && g_fgMode != BMSD_FG_OFF && s_retry < 2 && dur < (s_first ? 2650u : 800u)) {
+            ++s_retry;
+            s_waitTo = now + 5000;
+            s_askAt = std::max(now + 200, s_since - dur + 2600);
+            Log("prezentace: Steam overlay se zavrel sam %llu ms po otevreni (pokus %u) - FG zatim stranou, otevru ho znovu", dur, s_retry);
+        }
     }
-    const bool hold = g_ovlHold != 0;
+    if (s_waitTo && !raw) {
+        if (s_askAt && now >= s_askAt) {
+            s_askAt = 0;
+            if (!OvlOpen()) Log("prezentace: Steam overlay - WARN: Steam API overlay neotevrelo, otevrit jde znovu klavesou");
+        }
+        if (now < s_waitTo) return;
+        s_waitTo = 0;
+        Log("prezentace: Steam overlay - znovu se neotevrel, zpet k Frame Generation");
+    }
     if (raw == hold || now - s_since < (raw ? 100u : 400u) || now - s_switched < 1000u) return;
     s_switched = now;
     InterlockedExchange(&g_ovlHold, raw ? 1 : 0);
@@ -4353,6 +4407,7 @@ void FgLimiter() {
 void Gt_MouseDiag(char* buf, size_t n) { MdPerf(buf, n); }
 
 // ---------------------------------------------------------------------------------------------------------------
+bool Present_OverlayOpen() { return g_ovlHold != 0; }
 void Present_LoadConfig(const wchar_t* ini) {
     auto num = [ini](const wchar_t* key, int def) {
         wchar_t buf[64];
@@ -4390,6 +4445,8 @@ void Present_LoadConfig(const wchar_t* ini) {
     g_ssPumpOn = g_ssOn || cfg.noFgCap != 0;
     g_minNoAct = num(L"MinimizeNoActivate", 1) != 0;  // gamethreads.inl Md_ShowWindow (hacek IAT modulu hry)
     if (g_minNoAct && !g_gtOn) g_gtOn = true;
+    g_ciActRepair = num(L"ActivateRepair", 1) != 0;  // menu.inl CiActRepair
+    g_testFakeAct = GetPrivateProfileIntW(L"debug", L"TestFakeActivate", 0, ini) != 0;
     if (!g_minNoAct)
         Log("config [present]: MinimizeNoActivate=0 - hra minimalizuje okno s aktivaci dalsiho okna (chovani do 1.2.6)");
     if (cfg.noFgCap)
@@ -4543,6 +4600,7 @@ void Present_LoadConfig(const wchar_t* ini) {
     cfg.offOwn = GetPrivateProfileIntW(L"fg", L"OffWindow", 0, ini) == 1;
     cfg.healComposed = GetPrivateProfileIntW(L"fg", L"HealComposed", 1, ini) == 1;
     cfg.ovlFallback = GetPrivateProfileIntW(L"fg", L"OverlayFallback", 1, ini) != 0;
+    cfg.ovlReopen = GetPrivateProfileIntW(L"fg", L"OverlayReopen", 1, ini) != 0;
     cfg.keepPresWnd = GetPrivateProfileIntW(L"debug", L"KeepPresentWindow", 0, ini) == 1;
     if (cfg.offOwn) cfg.offChild = true;
     // FG zapnuta za behu: swapchain presenteru jednou znovu vytvorit tolik ms po prvnim (proti zamrzlemu obrazu,
@@ -4567,6 +4625,7 @@ void Present_LoadConfig(const wchar_t* ini) {
     GetPrivateProfileStringW(L"fg", L"GamePresentDebug", L"0", fgBuf, 64, ini);
     g_gpDebug = (int)wcstol(fgBuf, nullptr, 0);
     g_gpLowLat = (int)GetPrivateProfileIntW(L"debug", L"PresentLowLat", -1, ini);
+    g_gpEngDxvk = GetPrivateProfileIntW(L"debug", L"PresentEngineDxvk", 1, ini) != 0;
     if (g_gpDebug) Log("config [fg]: GamePresentDebug=%d (ladeni zobrazeni v procesu hry)", g_gpDebug);
     cfg.gpPrio = (int)GetPrivateProfileIntW(L"fg", L"GamePresentPriority", 2, ini);
     if (cfg.gpPrio < 0 || cfg.gpPrio > 2) cfg.gpPrio = 0;
@@ -4660,6 +4719,7 @@ void Present_LoadConfig(const wchar_t* ini) {
             (int)FgLockOn(), cfg.adaptLock < 0 ? " (vychozi rezimu)" : "", cfg.adaptLockDen);
         Log("config [fg]: LimiterAdapt=%d LimiterAdaptFsr=%d ResumeGuard=%d%s", cfg.fgLimAdapt, cfg.fgLimAdaptFsr,
             cfg.fgResumeGuard, cfg.fgResumeGuard ? " s (po Alt+Tab strop / stupen z doby pred nim, nic nesrazet)" : " (vyp)");
+        Log("config [fg]: OverlayReopen=%d", (int)cfg.ovlReopen);
         Log("config [fg]: OverlayFallback=%d%s", (int)cfg.ovlFallback,
             cfg.ovlFallback ? " (Steam overlay otevreny: zobrazuje DXVK, FG docasne stranou)" : " (vyp)");
         if (cfg.keepPresWnd)

@@ -26,6 +26,7 @@
 // kresli do sub-rectu (viewport hry), most kopiruje jen render.
 
 #include "water_kill_ps.h"  // kWaterKillPs (src/shaders/water.hlsl)
+#include "water_kill_keep_ps.h"  // kWaterKillKeepPs
 #include "lasertex_ps.h"    // kLasTexPs (src/shaders/lasermask.hlsl)
 #include "water_edge_vs.h"   // kWaterEdgeVs: zuzeni hladiny u toho, co ji zakryva ([upscale] WaterEdge)
 #include "water_edge1_ps.h"  // kWaterEdge1Ps
@@ -35,20 +36,20 @@
 static IDirect3DTexture9* g_rmTex;
 static IDirect3DSurface9* g_rmRT;
 static UINT g_rmW, g_rmH;
-static bool& g_rmOn = g_cfg.reactiveMask;  // [upscale] ReactiveMask (za behu jen pres ini)
 static bool g_rmBroken;       // vytvoreni cile selhalo -> do Resetu nic
 static bool g_rmArmed;        // tento snimek: hloubka sceny smazana, replay povolen
 static bool g_rmCleared;      // od nabiti uz maska smazana (prvni replay)
 static bool g_rmDirty;        // od smazani uz byl pruhledny replay (nepruhledne draw ji pak nuluji)
 static bool g_rmPersp;        // posledni PreDraw: perspektivni draw hlavniho pohledu
 static unsigned g_rmDraws;    // pruhlednych replayu od posledniho smazani masky (0 = maska se neposila)
+static unsigned g_rmScreenDraws; // z toho zive obrazovky (RGBA = 1)
 static unsigned g_rmArcDraws; // z toho elektricke vyboje s FSR (g_lasArcPs, 248/255)
 static bool g_rmLoggedArm, g_rmLoggedFirst, g_rmLoggedGlass;
 static IDirect3DSurface9* g_rmLastDS;  // depth-stencil sceny minuleho snimku (jen identita; g_sceneDS se nuluje v Present)
 // Statistika intervalu radku "vykon" (RmPerf)
 static struct {
-    unsigned frames, masked, add, alpha, clear, decal, modulate, mrt, fail, glass, screen, water, resolve, edge, laser, laserOther,
-        scroll, beamSig, laserTex;
+    unsigned frames, masked, add, alpha, alphaOff, clear, decal, modulate, mrt, fail, glass, screen, water, resolve, edge, laser, laserOther,
+        scroll, beamSig, laserTex, arcSpr, arcSprNoUv, addFlat;
     uint64_t qpc;
 } g_rmSt;
 
@@ -156,6 +157,7 @@ static bool g_wtrZBroken;         // INTZ nejde vytvorit -> do Resetu bez vlastn
 static bool g_wtrZCleared;        // od nabiti masky uz vlastni hloubka smazana
 static unsigned g_wtrZDraws;      // draw hladiny s vlastni hloubkou od nabiti masky
 static IDirect3DPixelShader9* g_wtrKillPs;
+static IDirect3DPixelShader9* g_wtrKillKeepPs;  // nemaze castice a vyboje pred schovanou vodou (potrebuje kopii masky)
 static bool g_wtrResolveLogged;
 // Zuzeni hladiny ([upscale] WaterEdge = N px, vychozi 3, 0 = jako 1.2.6): tenka stebla travy a hrany vetvi ve vode se s jitterem
 // kazdou fazi kresli do jinych pixelu. Pixel na jejich okraji pak stridave byl a nebyl v masce (DLSS bez historie /
@@ -281,10 +283,12 @@ static std::mutex g_lasMx;            // zapis do tabulky, sledovane zamky, hack
 static bool g_lasHooked;
 static bool g_lasArcFrame;            // tento snimek jdou elektricke vyboje do masky vzdy (FSR, DLSS preset K; viz LasArc)
 static bool g_lasArcBound;            // posledni LasBound(0): textura je elektricky vyboj (sprites/lgtning)
+static bool g_lasSprBound;            // ... textura je vyboj z castic (sada 3: electrical_arc_sprites*)
 static bool g_lasFrame;               // tento snimek se lasery do masky kresli (podle beziciho upscaleru, RmOnZClear)
 static IDirect3DPixelShader9* g_lasConstPs;
 static IDirect3DPixelShader9* g_lasArcPs;  // elektricky vyboj s FSR: RGBA = 248/255 (helper: MV mimo obraz i pro FSR)
 static bool g_lasArcFsr;                   // tento snimek bezi FSR
+static bool g_lasSprFrame;                 // tento snimek jdou do masky i vyboje z castic (FSR, DLSS preset K)
 static IDirect3DPixelShader9* g_lasTexPs;  // [upscale] LaserMaskMin: maska jen svitici casti paprsku (lasermask.hlsl)
 static bool g_lasTexBroken;
 static bool g_lasLogged;
@@ -296,6 +300,7 @@ static struct {
                                                                     // slozeno / nepouzitelny obdelnik nebo zdroj
 } g_lasSt;
 static std::atomic<int> g_lasLogLines, g_lasMissLines;
+static std::atomic<uint64_t> g_lasHashQpc;  // cas otisku textur od startu
 // Sledovany zamek urovne kandidata (format a velikost jako polozka tabulky)
 struct LasLock {
     void* obj;   // textura (uroven lv) nebo povrch (lv = -1)
@@ -416,8 +421,12 @@ static PFN_SurfUnlock o_SurfUnlock;
 // K je bez masky skoro vyhladi (Blue Shift bs_c2m0a: jen utrzky), proto s nimi do masky uz pri LaserFix=1 a cely pas
 // (tenky vyboj ma jen slaby stred, LaserMaskMin by ho orizl). Presety L a M je kresli dobre: pri LaserFix=1 beze zmeny.
 static inline bool LasArc(const LaserTexEntry& e) { return !strcmp(kLaserTexName[e.name], "sprites/lgtning"); }
+// Vyboje z castic (particle/electrical/electrical_arc_*; desitky efektu v Black Mese i Blue Shiftu): jen s FSR a jen
+// svitici cast textury ([upscale] ArcMaskMin). Ctverce castic jsou velke a pruhledne: znacka pres cely ctverec by vzala
+// historii i plotu za vybojem.
+static inline bool LasSpr(const LaserTexEntry& e) { return e.set == 3; }
 static inline bool LasEntryOn(const LaserTexEntry& e) {
-    return e.set <= std::min(g_cfg.laserFix, 2) || (g_cfg.laserFix && LasArc(e));
+    return e.set <= std::min(g_cfg.laserFix, 2) || (g_cfg.laserFix && (LasArc(e) || LasSpr(e)));
 }
 
 // Format a velikost urovne odpovida nektere polozce tabulky (jen ty se hashuji)
@@ -428,9 +437,28 @@ static bool LasCandidate(uint32_t fmt, UINT w, UINT h) {
     return false;
 }
 
-// Otisk urovne DXT: radky bloku 4x4 bez vyplne (pitch) - tak, jak je uklada VTF
+// Rychle vyrazeni: otisk nejvys 64 bajtu uprostred urovne (radek bloku rows / 2) proti tabulce. Pri nacitani mapy projde
+// kandidatu tisice (velikosti vyboju z castic jsou bezne) a cely otisk kazdeho by nacitani na pomalem CPU prodlouzil.
+static bool LasMidKnown(const uint8_t* bits, int pitch, uint32_t fmt, UINT w, UINT h) {
+    const UINT rowBytes = ((w + 3) / 4) * (fmt == kLasDxt1 ? 8u : 16u), rows = (h + 3) / 4, n = std::min(64u, rowBytes);
+    const uint8_t* p = bits + (size_t)(rows / 2) * (size_t)pitch + (rowBytes - n) / 2;
+    uint32_t x = 0x811C9DC5u;
+    for (UINT i = 0; i < n; ++i) x = (x ^ p[i]) * 0x01000193u;
+    for (const LaserTexEntry& e : kLaserTex)
+        if (e.mid == x && e.fmt == fmt && e.w == w && e.h == h && LasEntryOn(e)) return true;
+    return false;
+}
+
+// Otisk urovne DXT: radky bloku 4x4 bez vyplne (pitch) - tak, jak je uklada VTF. 0 = neni v tabulce (LasMidKnown)
 static uint64_t LasHash(const uint8_t* bits, int pitch, uint32_t fmt, UINT w, UINT h) {
     const UINT rowBytes = ((w + 3) / 4) * (fmt == kLasDxt1 ? 8u : 16u), rows = (h + 3) / 4;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    struct Cas {  // cas otisku do radku "lasery:"
+        LARGE_INTEGER &a, &b;
+        ~Cas() { QueryPerformanceCounter(&b); g_lasHashQpc.fetch_add((uint64_t)(b.QuadPart - a.QuadPart), std::memory_order_relaxed); }
+    } cas{t0, t1};
+    if (!LasMidKnown(bits, pitch, fmt, w, h)) return 0;
     uint64_t x = 0xCBF29CE484222325ULL;
     for (UINT r = 0; r < rows; ++r) {
         const uint8_t* p = bits + (size_t)r * (size_t)pitch;
@@ -509,7 +537,7 @@ static void LasOnHashed(IDirect3DTexture9* t, int lv, uint64_t hash, uint32_t fm
         LasMark(t, e, how);
         return;
     }
-    if (g_lasMissLines.fetch_add(1) < 32)  // otisky dohleda gen_laser_table.py --lookup <log>
+    if (hash && g_lasMissLines.fetch_add(1) < 32)  // otisky dohleda gen_laser_table.py --lookup <log>
         Log("lasery: kandidat bez shody (%s %ux%u, uroven %d, otisk %016llX, %s) - jina textura stejne velikosti",
             fmt == kLasDxt1 ? "DXT1" : "DXT5", w, h, lv, (unsigned long long)hash, how);
     if (lv == 0 && t) {
@@ -882,7 +910,10 @@ static bool LasBound(int st = 0) {
     D3DSURFACE_DESC sd = {};
     if (b->GetType() != D3DRTYPE_TEXTURE || FAILED(((IDirect3DTexture9*)b)->GetLevelDesc(0, &sd))) return false;
     if ((uint32_t)sd.Format != g_lasSlot[i].fmt || sd.Width != g_lasSlot[i].w || sd.Height != g_lasSlot[i].h) return false;
-    if (!st) g_lasArcBound = LasArc(kLaserTex[g_lasSlot[i].entry]);
+    if (!st) {
+        g_lasArcBound = LasArc(kLaserTex[g_lasSlot[i].entry]);
+        g_lasSprBound = LasSpr(kLaserTex[g_lasSlot[i].entry]);
+    }
     return true;
 }
 
@@ -985,7 +1016,7 @@ static IDirect3DPixelShader9* LasTexPs(IDirect3DDevice9* d) {
     return g_lasTexPs;
 }
 static bool LasTexWanted() {
-    if (g_cfg.laserMaskMin <= 0.0f || !g_tex4[0]) return false;
+    if ((g_cfg.laserMaskMin <= 0.0f && !g_lasSprBound) || !g_tex4[0]) return false;
     if (g_lasArcBound && g_lasArcFrame) return false;  // elektricky vyboj s FSR / K: cely pas
     const ShaderInfo* si = g_curInfo;
     return g_beamBound || (si && si->uvOut == 0 && si->uvComp == 0);
@@ -1452,7 +1483,7 @@ static bool ScrlDraw() {
 }
 
 // Maska se kresli a posila: maska reaktivity, zive obrazovky, vodni hladina, lasery nebo posouvane textury
-static inline bool RmWanted() { return g_rmOn || g_cfg.liveScreens || WtrOn() || g_cfg.laserFix || g_cfg.scrollFix; }
+static inline bool RmWanted() { return g_cfg.reactiveMask || g_cfg.liveScreens || WtrOn() || g_cfg.laserFix || g_cfg.scrollFix; }
 
 static void RmReleaseTargets() {
     if (g_rmRT) g_rmRT->Release();
@@ -1472,7 +1503,7 @@ static void RmReleaseTargets() {
     g_rmW = g_rmH = 0;
     ScrlMvReleaseTarget();
     g_rmArmed = g_rmCleared = g_rmDirty = false;
-    g_rmDraws = g_rmArcDraws = 0;
+    g_rmDraws = g_rmArcDraws = g_rmScreenDraws = 0;
 }
 
 static bool RmEnsure(IDirect3DDevice9* d, UINT w, UINT h) {
@@ -1512,7 +1543,7 @@ static inline void RmOnZClear(IDirect3DDevice9* d) {
     }
     g_rmArmed = true;
     g_rmCleared = g_rmDirty = false;
-    g_rmDraws = g_rmArcDraws = 0;
+    g_rmDraws = g_rmArcDraws = g_rmScreenDraws = 0;
     g_wtrZCleared = false;
     g_wtrZDraws = 0;
     {
@@ -1521,6 +1552,7 @@ static inline void RmOnZClear(IDirect3DDevice9* d) {
         g_wtrTopOnly = up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss == 2;
         g_lasArcFsr = up == BMSD_UPSCALER_FSR;
         g_lasArcFrame = up == BMSD_UPSCALER_FSR || (up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss && PresetIsK());
+        g_lasSprFrame = g_lasArcFsr || (g_lasArcFrame && g_cfg.arcSpriteDlss);
         // lasery: FSR vzdy (reactive), DLSS jen s WaterDlss (helper oznaci pixely MV mimo obraz podle teze volby)
         g_lasFrame = g_cfg.laserFix && (up == BMSD_UPSCALER_FSR || (up == BMSD_UPSCALER_DLSS && g_cfg.waterDlss));
         // posouvane textury: do masky totez; ScrollFix=2 s DLSS skutecne MV pres OBJMV (MV objektu musi bezet, cast A,
@@ -1547,6 +1579,35 @@ static inline DWORD RmGetRS(IDirect3DDevice9* d, D3DRENDERSTATETYPE st) {
     return v;
 }
 
+// Pruhledne draw do masky ([upscale] ReactiveMask = 1 vzdy, ParticleFix = 2 jen s FSR: s DLSS by castice pred vodou zrusila jeji znacku)
+static inline bool RmParticles() { return g_cfg.reactiveMask == 1 || (g_cfg.reactiveMask == 2 && g_lasArcFsr); }
+
+// Vertex shader castic (spritecard): cProj nebo ViewportTransformScaled
+static inline bool RmIsParticle() {
+    if (!g_curInfo) return false;
+    if (g_curInfo->vpScaledReg >= 0) return true;
+    for (uint8_t i = 0; i < g_curInfo->nClip; ++i)
+        if (g_curInfo->clipKind[i] == CK_PROJ) return true;
+    return false;
+}
+
+// Pruhledne castice (trist vodopadu, kour, mraky) stoji ~5 us GPU za kazdy draw: opakovane kresleni + 2 prepnuti cile. Kdyz
+// jich je ve snimku moc (background18: 200 mraku = 1,1 ms), neznaci se zadna - cast snimku by delala viditelnou hranici.
+// Zpatky az po 60 snimcich pod dolni mezi, at to na hranici nepreskakuje. Svitici (aditivni) castice se znaci vzdy.
+static unsigned g_rmAlphaCand;   // pruhlednych draw castic v tomto snimku (i vynechanych)
+static bool g_rmAlphaMany;
+static unsigned g_rmAlphaCalm;   // snimku v rade pod dolni mezi
+static const unsigned kRmAlphaMax = 64, kRmAlphaMin = 48;
+static inline void RmAlphaFrameEnd() {
+    if (g_rmAlphaCand > kRmAlphaMax) {
+        g_rmAlphaMany = true;
+        g_rmAlphaCalm = 0;
+    } else if (g_rmAlphaMany && (g_rmAlphaCalm = g_rmAlphaCand < kRmAlphaMin ? g_rmAlphaCalm + 1 : 0) >= 60) {
+        g_rmAlphaMany = false;
+    }
+    g_rmAlphaCand = 0;
+}
+
 // Co s draw udelat (volat jen pro hlavni zarizeni po PreDraw, ktery draw pustil dal)
 static inline int RmClassify(IDirect3DDevice9* d) {
     if (!g_rmArmed || d != g_main || OmGuarded() || g_sceneEndDone || !g_rmPersp || !g_sceneRT || g_rt0 != g_sceneRT ||
@@ -1559,11 +1620,19 @@ static inline int RmClassify(IDirect3DDevice9* d) {
     // laserovy paprsek (textura laseru ve stage 0) - pred rozdelenim podle michani: core_beam1 kresli shader Modulate
     if (g_lasFrame) {
         bool arcOff = false;  // elektricky vyboj s DLSS L / M a LaserFix=1: neznaci se
-        g_lasArcBound = false;
+        g_lasArcBound = g_lasSprBound = false;
         if (g_lasCount.load(std::memory_order_relaxed)) {
             if (LasBound()) {
-                arcOff = g_lasArcBound && !g_lasArcFrame && g_cfg.laserFix < 2;
-                if (!arcOff) return RM_LASER;
+                if (g_lasSprBound) {
+                    arcOff = true;
+                    if (g_lasSprFrame) {
+                        if (LasTexWanted() && LasTexPs(d)) return RM_LASER;
+                        ++g_rmSt.arcSprNoUv;  // neznamy vystup souradnic textury: radsi bez znacky nez cely ctverec
+                    }
+                } else {
+                    arcOff = g_lasArcBound && !g_lasArcFrame && g_cfg.laserFix < 2;
+                    if (!arcOff) return RM_LASER;
+                }
             }
             if (LasBound(1) || LasBound(2) || LasBound(3)) ++g_rmSt.laserOther;  // diagnostika: laser v jine stage
         }
@@ -1579,17 +1648,19 @@ static inline int RmClassify(IDirect3DDevice9* d) {
     // Michana vrstva (silove pole, stit) se neznaci: je skrz ni videt a znacka by vzala
     // historii i vecem za ni (Interloper bm_c4a3b: trubky a mriz za cervenym polem se trpytily, FSR i DLSS). Proto bez
     // znacky, jako ve verzi 1.3.0. Pruhledne vrstvy s alpha testem (vlny na slizove rece) se znaci dal.
+    // Ani jen vrstvy michane podle alfy (SRCALPHA / INVSRCALPHA): zmereno, vode to nepomuze a svitici trubky a kabely
+    // na Xenu se rozblikaji.
     if (g_scrlFrame && !g_wtrBound && ScrlDraw() && !g_rsAlphaBlend && !(g_cfg.liveScreens && ScrIsLiveDraw(d)))
         return RM_SCROLL;
     if (!g_rsAlphaBlend) {
         if (g_cfg.liveScreens && ScrIsLiveDraw(d)) return RM_SCREEN;
         // Jen zive obrazovky (bez masky reaktivity): nulovat jen zbrani v ruce (viewport Z 0..0.1). Nulovani kazdym
         // nepruhlednym draw po obrazovce stalo ~15-20 % FPS (119 prepnuti cile na snimek); svet pred monitorem
-        // kresleny az po nem je vzacny a ztrati jen historii v prekryvu.
-        if (!g_rmOn && g_vpMaxZ >= 1.0f) return RM_NONE;
+        // kresleny az po nem je vzacny a ztrati jen historii v prekryvu. Totez pro castice s ParticleFix.
+        if (g_cfg.reactiveMask != 1 && g_vpMaxZ >= 1.0f) return RM_NONE;
         return g_rmDirty ? RM_CLEAR : RM_NONE;
     }
-    if (!g_rmOn) return RM_NONE;  // jen zive obrazovky: pruhledne a aditivni draw se do masky nekresli
+    if (!RmParticles()) return RM_NONE;  // jen zive obrazovky: pruhledne a aditivni draw se do masky nekresli
     // Jen bezne michani (ADD); MIN / MAX / (REV)SUBTRACT nejsou pruhlednost ani aditivni svetlo
     if (RmGetRS(d, D3DRS_BLENDOP) != D3DBLENDOP_ADD) {
         ++g_rmSt.modulate;
@@ -1600,21 +1671,29 @@ static inline int RmClassify(IDirect3DDevice9* d) {
         return RM_NONE;
     }
     const DWORD sb = RmGetRS(d, D3DRS_SRCBLEND), db = RmGetRS(d, D3DRS_DESTBLEND);
-    if (db == D3DBLEND_ONE && sb != D3DBLEND_ZERO) return RM_ADD;
+    // aditivni castice (kapky vodopadu, jiskry) ano, aditivni plochy (silova pole, zare lamp) jen s ReactiveMask=1:
+    // je skrz ne videt a znacka by rozblikala, co je za nimi
+    if (db == D3DBLEND_ONE && sb != D3DBLEND_ZERO) {
+        if (g_cfg.reactiveMask == 1 || RmIsParticle()) return RM_ADD;
+        ++g_rmSt.addFlat;
+        return RM_NONE;
+    }
     if (db == D3DBLEND_INVSRCALPHA && (sb == D3DBLEND_SRCALPHA || sb == D3DBLEND_ONE)) {
         // Pruhledne castice (kour, prach, ohen) maji VS s cProj nebo ViewportTransformScaled (spritecard). Ostatni
         // pruhledne draw (sklo oken a aut, pruhledne modely) stoji ve svete a historie jim pomaha: jen s
         // [upscale] ReactiveGlass=1.
-        bool particle = g_curInfo && g_curInfo->vpScaledReg >= 0;
-        for (uint8_t i = 0; g_curInfo && i < g_curInfo->nClip && !particle; ++i)
-            particle = g_curInfo->clipKind[i] == CK_PROJ;
-        if (!particle && !g_cfg.reactiveGlass) {
+        if (!RmIsParticle() && !(g_cfg.reactiveGlass && g_cfg.reactiveMask == 1)) {
             ++g_rmSt.glass;
             if (!g_rmLoggedGlass && g_curInfo) {
                 g_rmLoggedGlass = true;
                 Log("maska reaktivity: pruhledny draw bez castic (sklo apod.) se vynechava, napr. VS %s",
                     g_curInfo->text.c_str());
             }
+            return RM_NONE;
+        }
+        ++g_rmAlphaCand;
+        if (g_cfg.reactiveMask == 2 && g_cfg.particleFix < 2 && g_rmAlphaMany) {
+            ++g_rmSt.alphaOff;
             return RM_NONE;
         }
         return RM_ALPHA;
@@ -1742,9 +1821,10 @@ static bool RmBegin(IDirect3DDevice9* d, int kind, RmSaved& s) {
             // prah v linearnim jasu, kdyz hra cte texturu se sRGB prevodem
             DWORD srgbTex = 0;
             d->GetSamplerState(0, D3DSAMP_SRGBTEXTURE, &srgbTex);
-            const float thr = srgbTex ? powf(g_cfg.laserMaskMin, 2.2f) : g_cfg.laserMaskMin;
+            const float lim = g_lasSprBound ? g_cfg.arcMaskMin : g_cfg.laserMaskMin;
+            const float thr = srgbTex ? powf(lim, 2.2f) : lim;
             d->GetPixelShaderConstantF(0, s.pc0, 1);
-            const float c0[4] = {LasValue(), thr, 0.0f, 0.0f};
+            const float c0[4] = {g_lasSprBound ? 248.0f / 255.0f : LasValue(), thr, 0.0f, 0.0f};
             d->SetPixelShaderConstantF(0, c0, 1);
             ++g_rmSt.laserTex;
         }
@@ -2182,6 +2262,11 @@ static inline void RmReplay(IDirect3DDevice9* d, F draw) {
             if (!((kind == RM_WATER || kind == RM_SCROLL) && s.wz)) g_rmDirty = true;
             ++g_rmDraws;
             if (kind == RM_LASER && g_lasArcBound && g_lasArcFsr && g_lasArcPs) ++g_rmArcDraws;
+            if (kind == RM_SCREEN) ++g_rmScreenDraws;
+            if (kind == RM_LASER && g_lasSprBound) {
+                ++g_rmArcDraws;
+                ++g_rmSt.arcSpr;
+            }
             ++(kind == RM_ADD ? g_rmSt.add : kind == RM_SCREEN ? g_rmSt.screen : kind == RM_WATER ? g_rmSt.water
                : kind == RM_LASER ? g_rmSt.laser : kind == RM_SCROLL ? g_rmSt.scroll : g_rmSt.alpha);
             if (kind == RM_SCROLL && !g_scrlLogged) {
@@ -2308,9 +2393,27 @@ static void WtrResolve(IDirect3DDevice9* d) {
         d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
         d->SetVertexShader(nullptr);
         d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-        ScrSetPs(d, g_wtrKillPs);
+        const float iw = 1.0f / (float)g_rmW, ih = 1.0f / (float)g_rmH;
+        // hodnota hladiny tak, jak ji cil A8R8G8B8 ulozil (8 bitu)
+        const float c1[4] = {iw, ih, floorf(WtrValue() * 255.0f + 0.5f) / 255.0f, 0.0f};
+        const bool copy = WtrEdgeEnsure(d) && SUCCEEDED(o_StretchRect(d, g_rmRT, nullptr, g_wtrEdgeSurf, nullptr, D3DTEXF_POINT));
+        if (copy && !g_wtrKillKeepPs &&
+            FAILED(o_CreatePS ? o_CreatePS(d, (const DWORD*)kWaterKillKeepPs, &g_wtrKillKeepPs)
+                              : d->CreatePixelShader((const DWORD*)kWaterKillKeepPs, &g_wtrKillKeepPs)))
+            g_wtrKillKeepPs = nullptr;
+        if (copy) {
+            d->SetTexture(1, g_wtrEdgeTex);
+            d->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            d->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            d->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+            d->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+            d->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
+            d->SetPixelShaderConstantF(1, c1, 1);
+        }
+        ScrSetPs(d, copy && g_wtrKillKeepPs && g_cfg.waterKeep ? g_wtrKillKeepPs : g_wtrKillPs);
         // odstup 4 kroky D24: hloubka hladiny prectena z textury a znovu zapsana se smi lisit o zaokrouhleni
-        const float c0[4] = {4.0f / 16777215.0f, 0.0f, 0.0f, 0.0f};
+        const float c0[4] = {4.0f / 16777215.0f, floorf(LasValue() * 255.0f + 0.5f) / 255.0f, 0.0f, 0.0f};
         d->SetPixelShaderConstantF(0, c0, 1);
         const float w = (float)g_rmW - 0.5f, h = (float)g_rmH - 0.5f;
         const float v[4][6] = {{-0.5f, -0.5f, 0.5f, 1.0f, 0.0f, 0.0f}, {w, -0.5f, 0.5f, 1.0f, 1.0f, 0.0f},
@@ -2324,23 +2427,12 @@ static void WtrResolve(IDirect3DDevice9* d) {
         }
         // Zuzeni hladiny u toho, co ji zakryva (WaterEdge px): kopie masky po zakryti, pak pruchod, ktery pixel hladiny
         // s pixelem bez masky v okoli vynuluje (cil je dal maska, bez testu hloubky)
-        if (g_cfg.waterEdge > 0 && WtrEdgeEnsure(d) &&
+        if (g_cfg.waterEdge > 0 && copy &&
             SUCCEEDED(o_StretchRect(d, g_rmRT, nullptr, g_wtrEdgeSurf, nullptr, D3DTEXF_POINT))) {
             d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-            d->SetTexture(1, g_wtrEdgeTex);
-            d->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-            d->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-            d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-            d->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-            d->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-            d->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
             d->SetVertexShader(g_wtrEdgeVs);
             d->SetFVF(D3DFVF_XYZW | D3DFVF_TEX1);
             ScrSetPs(d, g_wtrEdgePs);
-            const float iw = 1.0f / (float)g_rmW, ih = 1.0f / (float)g_rmH;
-            // hodnota hladiny tak, jak ji cil A8R8G8B8 ulozil (8 bitu)
-            const float c1[4] = {iw, ih, floorf(WtrValue() * 255.0f + 0.5f) / 255.0f, 0.0f};
-            d->SetPixelShaderConstantF(1, c1, 1);
             // ctyruhelnik v prostoru orezu posunuty o pul pixelu: stred pixelu i cte texel i (D3D9)
             const float x0 = -1.0f - iw, x1 = 1.0f - iw, y0 = 1.0f + ih, y1 = -1.0f + ih;
             const float q[4][6] = {{x0, y0, 0.5f, 1.0f, 0.0f, 0.0f}, {x1, y0, 0.5f, 1.0f, 1.0f, 0.0f},
@@ -2373,6 +2465,9 @@ static void WtrResolve(IDirect3DDevice9* d) {
     g_rmSt.qpc += (uint64_t)(t1.QuadPart - t0.QuadPart);
 }
 
+// Nejnizsi hodnota, kterou maji plochy znacene do vsech slozek masky stejne (voda; laser a posouvana textura)
+static float RmMarkMin() { return g_cfg.waterReactive > 0.0f ? std::min(g_cfg.waterReactive, LasValue()) : LasValue(); }
+
 // Most (SceneBridge): cil masky pro tento snimek, nullptr = bez masky
 static IDirect3DSurface9* RmForBridge(uint32_t* draws, uint32_t* arcDraws) {
     *draws = *arcDraws = 0;
@@ -2387,10 +2482,11 @@ static void RmFrameEnd() {
     if (RmWanted()) ++g_rmSt.frames;
     if (g_sceneDS) g_rmLastDS = g_sceneDS;
     g_rmArmed = g_rmCleared = g_rmDirty = false;
-    g_rmDraws = g_rmArcDraws = 0;
+    g_rmDraws = g_rmArcDraws = g_rmScreenDraws = 0;
     g_wtrZCleared = false;
     g_wtrZDraws = 0;
     g_rmPersp = false;
+    RmAlphaFrameEnd();
 }
 
 static void RmBeforeReset() {
@@ -2410,6 +2506,8 @@ static void RmBeforeReset() {
     g_lasTexBroken = false;
     if (g_wtrKillPs) g_wtrKillPs->Release();
     g_wtrKillPs = nullptr;
+    if (g_wtrKillKeepPs) g_wtrKillKeepPs->Release();
+    g_wtrKillKeepPs = nullptr;
     if (g_wtrEdgeVs) g_wtrEdgeVs->Release();
     if (g_wtrEdgePs) g_wtrEdgePs->Release();
     g_wtrEdgeVs = nullptr;
@@ -2434,24 +2532,30 @@ void ProxyReactivePerf(char* buf, size_t n) {
         const double fr = (double)g_rmSt.frames;
         snprintf(buf, n,
                  " | maska: %.0f %% snimku, na snimek adit %.1f pruhl %.1f obrazovky %.2f voda %.2f (zakryti %.2f zuzeni %.2f) nulovani %.1f (vynech. decal "
-                 "%.1f sklo %.1f blend %.1f MRT %u chyb %u), CPU %.3f ms",
+                 "%.1f pruhl. castice %.1f sklo %.1f adit. plochy %.1f blend %.1f MRT %u chyb %u), CPU %.3f ms",
                  100.0 * g_rmSt.masked / fr, g_rmSt.add / fr, g_rmSt.alpha / fr, g_rmSt.screen / fr, g_rmSt.water / fr, g_rmSt.resolve / fr, g_rmSt.edge / fr,
                  g_rmSt.clear / fr,
                  g_rmSt.decal / fr,
-                 g_rmSt.glass / fr, g_rmSt.modulate / fr, g_rmSt.mrt, g_rmSt.fail,
+                 g_rmSt.alphaOff / fr, g_rmSt.glass / fr, g_rmSt.addFlat / fr, g_rmSt.modulate / fr, g_rmSt.mrt, g_rmSt.fail,
                  1000.0 * (double)g_rmSt.qpc / (double)f.QuadPart / fr);
         if (g_cfg.laserFix) {
             const size_t k = strlen(buf);
             if (k < n)
                 snprintf(buf + k, n - k,
                          " | lasery: draw %.2f / snimek (z toho maska podle textury %.2f, textura laseru jen v stage 1-3: %.2f, paprsky podle shaderu bez textury laseru %.2f%s), textur %d (nove DXT %u, zamky textura %u povrch %u, Update %u, "
-                         "otisky %u, shody %u, zruseno %u, zamek kandidata jen casti %u, UpdateSurface kandidata s obdelnikem %u: "
+                         "otisky %u (%.0f ms), shody %u, zruseno %u, zamek kandidata jen casti %u, UpdateSurface kandidata s obdelnikem %u: "
                          "cela uroven %u, casti %u, slozeno %u, nepouzitelne %u)",
                          g_rmSt.laser / fr, g_rmSt.laserTex / fr, g_rmSt.laserOther / fr, g_rmSt.beamSig / fr,
                          g_cfg.laserFix >= 3 ? " - v masce" : " - jen log", g_lasCount.load(), g_lasSt.created.load(), g_lasSt.lockTex.load(),
-                         g_lasSt.lockSurf.load(), g_lasSt.upd.load(), g_lasSt.hashed.load(), g_lasSt.matched.load(),
+                         g_lasSt.lockSurf.load(), g_lasSt.upd.load(), g_lasSt.hashed.load(), 1000.0 * (double)g_lasHashQpc.load() / (double)f.QuadPart, g_lasSt.matched.load(),
                          g_lasSt.unmarked.load(), g_lasSt.partial.load(), g_lasSt.updRect.load(), g_lasSt.rectWhole.load(),
                          g_lasSt.rectPart.load(), g_lasSt.rectDone.load(), g_lasSt.rectBad.load());
+        }
+        if (g_cfg.laserFix || g_cfg.scrollFix) {
+            const size_t k = strlen(buf);
+            if (k < n)
+                snprintf(buf + k, n - k, " | vyboje z castic: draw %.2f / snimek (bez souradnic %.2f)",
+                         g_rmSt.arcSpr / fr, g_rmSt.arcSprNoUv / fr);
         }
         if (g_cfg.scrollFix) {
             const size_t k = strlen(buf);

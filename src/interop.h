@@ -44,6 +44,9 @@ struct SceneEndInfo {
     IDirect3DSurface9* mask;   // cil MASKA proxy (A8R8G8B8, velikost sceny); null = v tomto snimku bez masky
     uint32_t maskDraws;        // pruhlednych / aditivnich draw v masce (0 = nekopirovat, helper masku nepouzije)
     uint32_t arcDraws;         // z toho elektrickych vyboju s FSR (hodnota 248/255)
+    uint32_t screenDraws;      // z toho zivych obrazovek (RGBA = 1)
+    float maskMark;            // nejnizsi hodnota plochy oznacene ve vsech slozkach (viz bmsd_shared.h)
+    uint32_t maskFlags;        // bit 0 = tekouci voda a posouvane textury se s FSR znaci
     // Funkce zapnute (sdilene obrazy OBJMV_IN / MASK_IN v plne velikosti; vypnute = 1x1, setri VRAM):
     bool objMvOn;              // [mv] ObjectMV / Alt+Backspace
     bool maskOn;               // [upscale] ReactiveMask

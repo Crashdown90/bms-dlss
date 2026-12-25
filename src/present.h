@@ -179,6 +179,7 @@ void Present_NoteScene();  // konec sceny v tomto snimku ([fg] PresentStartSkip)
 // Hned po nacteni d3d9_dxvk.dll: [present] DxvkFse (vychozi 1) - swapchain DXVK bez zakazu celoobrazovkoveho flipu
 // (VkSurfaceFullScreenExclusiveInfoEXT DISALLOWED -> DEFAULT), jinak FG vypnuta jde jen pres kompozici DWM.
 void Present_HookDxvkVulkan(HMODULE dxvk, const wchar_t* iniPath);
+bool Present_OverlayOpen();  // Steam overlay otevreny ([fg] OverlayFallback=1): klavesy patri jemu (menu.inl)
 // proxy (menu.inl): kumulativni otaceni kamery, snimky s kamerou, pohyb mysi (raw input vlakna hry), hacek zprav
 // nainstalovan, aktivace hry podle WM_ACTIVATEAPP (1 / 0 / -1 = zatim zadna) - samokontrola "mys neotaci kamerou"
 void Proxy_CamInputTotals(double* turnDeg, unsigned* camFrames, uint64_t* mouseDist, bool* hooked, int* appActive);

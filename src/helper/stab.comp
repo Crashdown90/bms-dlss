@@ -5,21 +5,23 @@
 // efekt, svetlo) shodu zrusi hned a pixel jde beze zmeny, dokud se obraz znovu neustali na P snimku (+ P na naplneni kruhu po pohybu kamery).
 // Pixel s MV snimku nad mvMin (a v obraze) se hybe v obraze i se stojici kamerou - posouvana textura s ScrollFix=2 (pas),
 // pohyblivy objekt: neustaluje se, i kdyz je zmena mala (tmava guma pasu by se jinak prumerovala pres P snimku = rozmazani).
-// MV mimo obraz (maska vody / laseru / posunu pro DLSS) se tu nepocita jako pohyb (chovani beze zmeny).
+// Voda, posouvane textury, vyboje a castice se poznaji z masky proxy (uMask) a take se neustaluji.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, rgba8) uniform readonly image2D uIn;
 layout(set = 0, binding = 1, rgba8) uniform image2DArray uRing;
 layout(set = 0, binding = 2, r8) uniform image2D uCnt;
 layout(set = 0, binding = 3, rgba8) uniform writeonly image2D uOut;
 layout(set = 0, binding = 4) uniform sampler2D uMV;   // MV snimku (px renderu, minula - aktualni poloha), velikost vstupu DLSS
+layout(set = 0, binding = 5) uniform sampler2D uMask;   // MASK_IN: voda, posouvane textury, vyboje, castice; plati s mask = 1
 layout(push_constant) uniform Push {
     int slot;       // vrstva kruhu pro tento snimek (snimek mod P)
     int phases;     // P
     int reset;      // 1 = historie neplati (start, strih, zmena P): jen plnit kruh
-    int pad;
+    int mask;       // 1 = maska v tomto snimku plati
     float lo, hi;   // prah shody se stejnou fazi (0..1): pod lo shoda, nad hi zmena
     float strength; // 0..1
     float mvMin;    // |MV| v px renderu nad touto mezi = pohyb v obraze
+    int rw, rh;     // platna cast MV a masky (render) od (0, 0)
 } pc;
 
 void main() {
@@ -30,10 +32,15 @@ void main() {
     float c = imageLoad(uCnt, p).r * 255.0;
     const vec3 dv = abs(x.rgb - old);
     const float d = max(dv.r, max(dv.g, dv.b));
-    const ivec2 ms = textureSize(uMV, 0);
+    const ivec2 ms = ivec2(pc.rw, pc.rh);
     const ivec2 mp = clamp(ivec2((vec2(p) + 0.5) * vec2(ms) / vec2(imageSize(uIn))), ivec2(0), ms - 1);
     const vec2 mv = texelFetch(uMV, mp, 0).rg;
-    const bool moving = dot(mv, mv) > pc.mvMin * pc.mvMin && all(lessThan(abs(mv), vec2(ms)));
+    bool moving = dot(mv, mv) > pc.mvMin * pc.mvMin && all(lessThan(abs(mv), vec2(ms)));
+    // Tekouci voda a efekty se meni porad, ale ve tme o min nez lo: prumer pres P snimku by je zpomalil a rozmazal
+    if (pc.mask != 0 && !moving) {
+        const vec4 m = texelFetch(uMask, mp, 0);
+        moving = max(max(m.r, m.g), max(m.b, m.a)) > 0.1;
+    }
     const float k = moving ? 1.0 : smoothstep(pc.lo, pc.hi, d);   // 0 = shoda, 1 = zmena
     const float P = float(pc.phases);
     c = (pc.reset != 0 || k >= 1.0) ? 0.0 : min(c + 1.0, 2.0 * P);

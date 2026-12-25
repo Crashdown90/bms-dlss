@@ -155,7 +155,10 @@ void main() {
         float hi = max(max(m.r, m.g), max(m.b, m.a));
         if ((pc.vmCheck & 8u) != 0u && lo > 0.99) mv = -2.0 * pc.size;
         else if ((pc.vmCheck & 16u) != 0u && lo > 0.02 && hi < 0.99 && hi - lo < 0.01) mv = -2.0 * pc.size;
-        else if ((pc.vmCheck & 256u) != 0u && lo > 0.955 && hi < 0.99 && hi - lo < 0.01) mv = -2.0 * pc.size;
+        else if ((pc.vmCheck & 256u) != 0u) {
+            // vyboje s FSR: castice pred vybojem zvednou jen RGB (jiskry) nebo jen A (kour), nejmensi slozka zustava
+            if (lo > 0.955 && lo < 0.99) mv = -2.0 * pc.size;
+        }
     }
     imageStore(uMV, p, vec4(mv, 0.0, 0.0));
 

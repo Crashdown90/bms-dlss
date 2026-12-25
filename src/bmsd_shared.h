@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 #define BMSD_MAGIC 0x44534D42u  // "BMSD"
-#define BMSD_VERSION 17  // 17 = arcDraws (elektricke vyboje v masce); 16 = COLOR_IN / COLOR_OUT i v R16G16B16A16_SFLOAT (linearni hodnoty, [bridge] HighPrecision); 15 = helperBusyTick (dlouha prace hlavniho vlakna helperu); 14 = maska reaktivity
+#define BMSD_VERSION 18  // 18 = screenDraws, maskMark, maskFlags; 17 = arcDraws (elektricke vyboje v masce); 16 = COLOR_IN / COLOR_OUT i v R16G16B16A16_SFLOAT (linearni hodnoty, [bridge] HighPrecision); 15 = helperBusyTick (dlouha prace hlavniho vlakna helperu); 14 = maska reaktivity
 #define BMSD_HAS_POSTQPC 1  // BmsdShared::postQpc (doplneno ve verzi 8, viz konec struktury)
 
 // Upscaler ([upscale] Upscaler=auto|dlss|fsr|xess|off, menu SetUpscaler; od verze 11, BmsdShared::upscaler). Cisla
@@ -214,12 +214,20 @@ struct BmsdShared {
     // Od verze 17: proxy kazdy snimek - kolik draw v masce (maskDraws) jsou elektricke vyboje s FSR (hodnota 248/255).
     // 0 = helper jim MV mimo obraz nepocita (s generovanim snimku by to byl druhy vypocet MV zbytecne).
     uint32_t arcDraws;
+    // Od verze 18: proxy kazdy snimek. screenDraws = kolik draw v masce jsou zive obrazovky (RGBA = 1): bez nich helper
+    // plnou jednicku necte jako obrazovku (umi ji i husty ohen s kourem). maskMark = nejnizsi hodnota, kterou v tomto snimku
+    // muze mit plocha oznacena ve vsech slozkach stejne (voda, laser, posouvana textura); pod ni jsou to jen castice.
+    // maskFlags bit 0 = tekouci voda a posouvane textury se s FSR znaci (i kdyz v tomto snimku zadna neni).
+    uint32_t screenDraws;
+    float maskMark;
+    uint32_t maskFlags;
+    uint32_t maskReserved;
 };
 #pragma pack(pop)
 
 // Stejne rozlozeni v 32bitove proxy i 64bitovem helperu (mapovani ma presne tuto velikost).
 static_assert(sizeof(BmsdImage) == 32, "BmsdImage");
-static_assert(sizeof(BmsdShared) == 904, "BmsdShared");
+static_assert(sizeof(BmsdShared) == 920, "BmsdShared");
 
 // ---------------------------------------------------------------------------------------------------------------
 // Prezentacni kanal (spike S2 a od verze 2 Frame Generation), nezavisly na mostu DLSS. DXVK prezentuje do skryteho

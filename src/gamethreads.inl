@@ -385,7 +385,12 @@ static BOOL WINAPI Md_ReleaseCapture() {
 // stoji), dokud dalsi Alt+Tab. SW_SHOWMINNOACTIVE minimalizuje stejne, jen bez zmeny aktivace.
 bool g_minNoAct = true;
 static volatile LONG g_minNoActN;
+bool g_testFakeAct;  // [debug] TestFakeActivate=1 (jen testy): po kazde minimalizaci vyvolat falesnou aktivaci (menu.inl CiActRepair)
 static BOOL WINAPI Md_ShowWindow(HWND h, int cmd) {
+    if (cmd == SW_MINIMIZE && h && h == g_gameWnd && GetForegroundWindow() == h && GetTickCount64() < g_ciActNoMin) {
+        Log("alt+tab: hra v popredi se po oprave falesne aktivace neminimalizuje");
+        return TRUE;
+    }
     if (g_minNoAct && cmd == SW_MINIMIZE && h && h == g_gameWnd && GetForegroundWindow() != h) {
         cmd = SW_SHOWMINNOACTIVE;
         if (InterlockedIncrement(&g_minNoActN) <= 200)
@@ -393,6 +398,7 @@ static BOOL WINAPI Md_ShowWindow(HWND h, int cmd) {
                 "[present] MinimizeNoActivate=1)");
     }
     const BOOL r = o_MdShowWindow(h, cmd);
+    if (g_testFakeAct && cmd == SW_SHOWMINNOACTIVE && h == g_gameWnd && GetForegroundWindow() != h) SetActiveWindow(h);
     if (MdLogOk())
         Log("mys diag: ShowWindow(%p, %d) z %s -> %d, popredi %p, minimalizovane %d", (void*)h, cmd,
             kMdName[MdCaller((uintptr_t)_ReturnAddress())], r, (void*)GetForegroundWindow(), IsIconic(h) ? 1 : 0);
