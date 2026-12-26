@@ -29,10 +29,9 @@
 // menu ovlada GetAsyncKeyState: Alt+N, I/K, J/L, O - ty ale dostane i hra.
 //
 // KRESLENI: OverlayBuild udela seznam ctyruhelniku (pozice v pixelech cile, UV do atlasu, premultiplikovana barva)
-// a na cili nezavisi; cil urcuje OverlaySink. Dnes jen SINK_BACKBUFFER: jeden draw do backbufferu na konci
-// OnFrameEnd, tedy az po vystupu DLSS (most bere barvu sceny na konci sceny, menu se do ni nikdy nekresli) a pred
-// Present i pred kopii backbufferu pro helper ([present] HelperPresent=1). S Frame Generation pribude SINK_LAYER
-// (vlastni vrstva, kterou helper slozi az po interpolaci) - proto premultiplikovana alfa uz ted.
+// a na cili nezavisi; kresli se jednim draw do backbufferu na konci OnFrameEnd, tedy az po vystupu DLSS (most bere
+// barvu sceny na konci sceny, menu se do ni nikdy nekresli) a pred Present i pred kopii backbufferu pro helper
+// ([present] HelperPresent=1).
 // Stav hry uklada state block D3DSBT_ALL a rucne RT0..3, DS, viewport a scissor (stejny vzor jako davka MV objektu);
 // behem kresleni hooky proxy volani z tohoto vlakna jen propousteji (g_ovGuardThread, OmGuarded v objmv.inl).
 //
@@ -200,7 +199,7 @@ static inline bool MkMenuActive() {
            GetTickCount() - g_menuFrameTick.load(std::memory_order_relaxed) < 2000u;
 }
 static std::atomic<bool> g_menuHookOn{false};  // hacky maji rozhodovat (jinak vse propousteji)
-static std::atomic<bool> g_rawKbdSeen{false};  // hra ma registrovany raw input klavesnice (kopie g_rawKbd pro hacek)
+static std::atomic<bool> g_rawKbdSeen{false};  // hra ma registrovany raw input klavesnice (pro hacek)
 static std::atomic<bool> g_rawNoLegacy{false}; // raw input klavesnice s RIDEV_NOLEGACY: udalosti dava hacek zprav
 static std::atomic<uint32_t> g_mkHeldKbd[8];   // klavesy spolknute pri stisku (do uvolneni), WH_KEYBOARD
 static std::atomic<uint32_t> g_mkHeldRaw[8];   // totez pro WM_INPUT
@@ -230,10 +229,9 @@ static bool MkPop(uint16_t* ev) {
 }
 
 // Modifikator klaves modu drzen (presne jeden, stejne jako v OnFrameEnd). altCtx = Alt podle priznaku zpravy,
-// mods = MKM_* sledovane z WM_INPUT (raw input), async = GetAsyncKeyState misto GetKeyState.
+// mods = MKM_* sledovane z WM_INPUT (raw input), async = GetAsyncKeyState misto GetKeyState. Jen pro modifier != 0.
 static bool MkModDown(bool altCtx, bool async, uint32_t mods) {
     auto dn = [async](int vk) { return ((async ? GetAsyncKeyState(vk) : GetKeyState(vk)) & 0x8000) != 0; };
-    if (g_cfg.modifier == 0) return true;
     const bool c = (mods & (MKM_LCTRL | MKM_RCTRL)) || dn(VK_CONTROL), a = altCtx || (mods & MKM_ALT) || dn(VK_MENU);
     const bool sh = (mods & MKM_SHIFT) || dn(VK_SHIFT);
     switch (g_cfg.modifier) {
@@ -391,7 +389,6 @@ static int g_nMhooks;
 static HWND g_menuGameWnd;     // okno hry z CreateDevice (hDeviceWindow nebo focus)
 static DWORD g_menuGameTid;    // jeho vlakno zprav
 static bool g_menuGameHooked;  // pokus o hacek pro g_menuGameTid probehl
-static bool g_rawKbd;          // hra ma registrovany raw input klavesnice
 static uint32_t g_rawSig = ~0u;
 static bool g_mhookFailLogged;
 
@@ -611,7 +608,6 @@ static void MenuRawCheck(const char* when) {
     }
     if (sig == g_rawSig) return;
     g_rawSig = sig;
-    g_rawKbd = kbd;
     g_rawKbdSeen.store(kbd, std::memory_order_relaxed);
     g_rawNoLegacy.store(noLegacy, std::memory_order_relaxed);
     if (kbd)
@@ -663,7 +659,7 @@ struct OvGlyph {
 };
 enum { OVF_REG, OVF_BOLD, OVF_TITLE, OVF_COUNT };
 struct OvFont {
-    int px, height, ascent;
+    int height, ascent;
     OvGlyph lat[0x180];                              // U+0000..U+017F (ASCII, Latin-1, Latin Extended-A)
     std::vector<std::pair<wchar_t, OvGlyph>> ext;    // ostatni (sipky, uvozovky...)
 };
@@ -856,7 +852,6 @@ static bool OvAtlasBuild(int px) {
         HGDIOBJ old = SelectObject(dc, fonts[fi]);
         TEXTMETRICW tm = {};
         GetTextMetricsW(dc, &tm);
-        F.px = sizes[fi];
         F.height = (tm.tmHeight + k - 1) / k;
         F.ascent = (tm.tmAscent + k / 2) / k;
         for (wchar_t c : chars) {
@@ -1108,11 +1103,6 @@ static int OvText(OvList& L, int font, int x, int y, const wchar_t* s, DWORD col
     }
     return (int)ceilf(pen - 0.01f);
 }
-
-// Cil kresleni. SINK_LAYER (az s Frame Generation): vlastni vrstva A8R8G8B8, kterou helper slozi po interpolaci
-// nebo preda DLSS-G jako UI - do backbufferu (vstupu interpolace) se pak menu kreslit nesmi.
-enum OverlaySink { SINK_BACKBUFFER, SINK_LAYER };
-static OverlaySink OverlayPickSink() { return SINK_BACKBUFFER; }
 
 static bool g_ovStateFailLogged;
 
@@ -1369,13 +1359,10 @@ static bool VisDlss() {  // polozky jen pro DLSS (pri FSR se skryji; u "auto" po
     if (u == UPS_AUTO) return Interop_ActiveUpscaler(nullptr) != BMSD_UPSCALER_FSR;
     return u != UPS_FSR && u != UPS_XESS;
 }
+static bool VisOutScale() { return VisDlss() && !FsrSelected(); }  // nahradni FSR za DLSS, ktere nejde, bezi vzdy 1.0x
 static bool AppNotEco(StrId* why) {  // v casti B (zmenseny render) se nepouziva
     if (!g_pathB) return true;
     *why = S_WHY_ECO;
-    return false;
-}
-static bool AppliesSoon(StrId* why) {
-    *why = S_WHY_SOON;
     return false;
 }
 static bool DlssRunning() { return Interop_GetMode() == BMSD_MODE_DLAA && Interop_DlaaReady(); }
@@ -1400,7 +1387,7 @@ static StrId UpscalerNote() {
     if (g) return g == 1 ? S_NOTE_GPU_IGPU : S_NOTE_GPU_NODLSS;
     if (Interop_FsrBroken() == 1) return S_NOTE_FSR_VCRT;  // (to jde opravit; DLSS na kartach bez RTX ne)
     const int b = Interop_DlssBroken();
-    return b == 1 ? S_NOTE_DLSS_RTX : b ? S_NOTE_DLSS_BROKEN : S_NONE;
+    return b == 1 ? S_NOTE_DLSS_RTX : b == 3 ? S_NOTE_DLSS_RETRY : b ? S_NOTE_DLSS_BROKEN : S_NONE;
 }
 
 static int ChOutScale(Choice* o, int max) {
@@ -1909,7 +1896,7 @@ static const MenuItem kItemsImage[] = {
     MI(IK_CHOICE, S_IT_UPSCALER, S_HELP_UPSCALER, GetUpscaler, SetUpscaler, ChUpscaler)
         .Ini("upscale", "Upscaler", "auto").Def(UPS_AUTO).Heavy().Osd(OSD_UPSCALER).Note(UpscalerNote),
     MI(IK_CHOICE, S_IT_OUTSCALE, S_HELP_OUTSCALE, GetOutScale, SetOutScaleId, ChOutScale)
-        .Ini("upscale", "OutputScale", "1.0").Def(100).Heavy().Vis(VisDlss).App(AppNotEco).Key("Alt+F3")
+        .Ini("upscale", "OutputScale", "1.0").Def(100).Heavy().Vis(VisOutScale).App(AppNotEco).Key("Alt+F3")
         .Osd(OSD_OUTSCALE),  // supersampling jen s DLSS (FSR bezi vzdy 1.0, SyncOutScale)
     MI(IK_CHOICE, S_IT_SHARP, S_HELP_SHARP, []() { return (int)lroundf(g_sharpness * 10.0f); },
        [](int id, Src s) { SetSharpness((float)id / 10.0f, s); }, ChSharp)
@@ -2055,18 +2042,19 @@ static const MenuItem kItemsDiag[] = {
 // Vstup DLSS a filtr zmenseni (uzivatel 2026-11-19): pevne 1 = linearni HDR a Catmull-Rom, v menu nejsou (VisNever).
 // Polozky zustavaji skryte: "Vse na vychozi" (MenuResetAdvanced, i skryte polozky stranky) je vraci na 1 a ulozi,
 // OSD ladicich klaves (DebugKeys=1: Alt+Ins, Alt+F1) z nich bere nazev a hodnotu. Klic v ini zustava pro pokrocile.
+// Skryta polozka nejde vybrat, proto nema napovedu ani klavesu.
 static const MenuItem kItemsDlss[] = {
-    MI(IK_CHOICE, S_IT_INPUT, S_HELP_INPUT, []() { return (int)EffInputMode(); },
-       [](int, Src) { ResetInputModes(); }, ChInput)  // skryta polozka: vola ji jen "Vse na vychozi"
-        .Ini("dlaa", "InputMode", "1").Def(BMSD_INPUT_HDR).Heavy().Vis(VisNever).Key("Alt+Ins").Osd(OSD_INPUT),
-    MI(IK_CHOICE, S_IT_DOWN, S_HELP_DOWN, []() { return (int)g_downFilter; },
+    MI(IK_CHOICE, S_IT_INPUT, S_NONE, []() { return (int)PresetInput(); },
+       [](int, Src) { ResetInputModes(); }, ChInput)  // vychozi vraci a uklada MenuResetAdvanced
+        .Ini("dlaa", "InputMode", "1").Heavy().Vis(VisNever).Osd(OSD_INPUT),
+    MI(IK_CHOICE, S_IT_DOWN, S_NONE, []() { return (int)g_downFilter; },
        [](int id, Src s) { SetDownFilter((unsigned)id, s); }, ChDown)
-        .Ini("upscale", "DownsampleFilter", "1").Def(BMSD_DOWN_CATMULLROM).Vis(VisNever).Key("Alt+F1").Osd(OSD_DOWN),
+        .Ini("upscale", "DownsampleFilter", "1").Def(BMSD_DOWN_CATMULLROM).Vis(VisNever).Osd(OSD_DOWN),
     MI(IK_CHOICE, S_IT_DEPTH, S_HELP_DEPTH, []() { return (int)g_depthMode; },
        [](int id, Src s) { SetDepthMode((unsigned)id, s); }, ChDepth)
         .Ini("dlaa", "DepthMode", "0").Def(BMSD_DEPTH_RAW).App(AppNotEco).Vis(VisDlss).Key("Alt+F5").Osd(OSD_DEPTH),
-    MI(IK_CHOICE, S_IT_PHASES, S_HELP_PHASES, []() { return g_phasesSetting; }, SetPhases, ChPhases)
-        .Ini("jitter", "Phases", "8").Def(8).Vis(VisNever).Key("Alt+F2").Osd(OSD_PHASES),  // 1.4.1: skryto, jine nez 8 je na plotech neklidne
+    MI(IK_CHOICE, S_IT_PHASES, S_NONE, []() { return g_phasesSetting; }, SetPhases, ChPhases)
+        .Ini("jitter", "Phases", "8").Def(8).Vis(VisNever).Osd(OSD_PHASES),  // 1.4.1: skryto, jine nez 8 je na plotech neklidne
     MI(IK_CHOICE, S_IT_PIPELINE, S_HELP_PIPELINE, []() { return Interop_GetPipeline() ? 1 : 0; },
        [](int id, Src s) { SetPipeline(id != 0, s); }, ChPipeline)
         .Ini("bridge", "Pipeline", "1").Def(1).Key("Alt+ScrollLock").Osd(OSD_PIPELINE),
@@ -2094,7 +2082,7 @@ static const MenuItem kItemsDebug[] = {
         .Def(0).Key("Alt+F11").Osd(OSD_JITTER).App(AppJitterOn),
     MI(IK_CHOICE, S_IT_BRIDGE, S_HELP_BRIDGE, []() { return (int)Interop_GetMode(); },
        [](int id, Src s) { SetBridgeMode((uint32_t)id, s); }, ChBridge)
-        .Def(BMSD_MODE_DLAA).Key("Alt+F8"),
+        .Key("Alt+F8"),  // bez vychozi: "Vse na vychozi" nesmi zapnout vypnuty mod
     MI(IK_ACTION, S_IT_CAPTURE, S_HELP_CAPTURE).Act(MenuCaptureAction).Key("Alt+F10").App(AppCapture),
 };
 static void MenuSetLang(int id, Src s) {
@@ -2207,7 +2195,6 @@ static struct MenuState {
     bool pollKeyWas;
     bool rawChecked;
     bool fallbackLogged;
-    unsigned opens;
     int drawFails;            // snimku po sobe, kdy se otevrene menu nepodarilo nakreslit
     // odklad HEAVY: zobrazena hodnota pendId, akce Set* az v pendDue (nebo Enter, zavreni, zmena jine HEAVY polozky)
     const MenuItem* pendItem;
@@ -2215,6 +2202,7 @@ static struct MenuState {
     ULONGLONG pendDue;
     // ukladani: id volby pri otevreni a priznak "menilo menu" (index = MenuItemIndex)
     int openId[kMenuMaxItems];
+    bool resetInputs;  // "Vse na vychozi" vratilo vstup DLSS vsech presetu (zapsat vsechny tri klice)
     bool touched[kMenuMaxItems];
     // FPS (vlastni mereni QPC, prumer za 0.5 s)
     LONGLONG fpsT0;
@@ -2441,6 +2429,7 @@ static void MenuCollectWrites(std::vector<IniWrite>& out, bool usePending) {
             const MenuItem& it = s.items[i];
             const int idx = MenuItemIndex(&it);
             if (idx < 0 || !M.touched[idx] || !it.get) continue;
+            if (it.iniKey && !strcmp(it.iniKey, "InputMode")) continue;  // zapisuje se nize (resetInputs)
             const int cur = usePending ? MenuCur(it) : it.get();
             if (cur == M.openId[idx]) continue;
             if (!it.iniSec || !it.iniKey) continue;  // ladici polozka: jen za behu
@@ -2454,6 +2443,13 @@ static void MenuCollectWrites(std::vector<IniWrite>& out, bool usePending) {
             }
             out.push_back({it.iniSec, it.iniKey, ChIni(ch[k]), it.iniDef ? it.iniDef : ""});
         }
+    // "Vse na vychozi": vstup DLSS vsech presetu. get() skryte polozky vraci vstup prave zvoleneho presetu (po resetu K),
+    // do InputMode by se tak zapsala hodnota jineho presetu.
+    if (M.resetInputs) {
+        out.push_back({"dlaa", "InputMode", "1", "1"});
+        out.push_back({"dlaa", "InputModeK", "0", "0"});
+        out.push_back({"dlaa", "InputModeL", "0", "0"});
+    }
     // v103f (D2): "Vlastni: generovat pod" se uklada do PreferencePct; cislo v Preference (napr. Preference=70) by ho po
     // restartu prepsalo -> s PreferencePct zapsat i Preference=custom
     bool fps = false, pref = false;
@@ -2468,6 +2464,7 @@ static void MenuSaveChanges() {
     std::vector<IniWrite> w;
     MenuCollectWrites(w, false);
     memset(g_menu.touched, 0, sizeof g_menu.touched);
+    g_menu.resetInputs = false;
     if (w.empty() || !g_saveCsInit) return;
     EnterCriticalSection(&g_saveCs);
     g_saveQueue.insert(g_saveQueue.end(), w.begin(), w.end());
@@ -2574,6 +2571,10 @@ static void MenuStep(const MenuItem* it, int dir, bool now) {
 // Del: vychozi hodnota
 static void MenuDefault(const MenuItem* it) {
     if (!it || it->def == kNoDef || !MenuEditable(*it)) return;
+    if (it->flags & MIF_NUM) {  // cislo: nabizi se jen okoli soucasne hodnoty, vychozi mezi nimi byt nemusi
+        MenuApply(*it, it->def, true);
+        return;
+    }
     Choice ch[kMenuMaxChoices];
     const int n = MenuChoices(*it, ch);
     for (int i = 0; i < n; ++i)
@@ -2590,6 +2591,8 @@ static void MenuResetAdvanced() {
                     MenuDefault(&sec.items[i]);
                     ++k;
                 }
+    ResetInputModes();
+    g_menu.resetInputs = true;
     Log("menu: pokrocile -> vychozi (%d polozek)", k);
 }
 
@@ -2601,7 +2604,6 @@ static void MenuOpen(const char* why) {
     M.pendItem = nullptr;
     M.fpsT0 = 0;
     M.fps = 0.0f;
-    ++M.opens;
     for (const MenuSection& s : kMenuSections)
         for (int i = 0; i < s.n; ++i) {
             const int idx = MenuItemIndex(&s.items[i]);
@@ -2713,7 +2715,6 @@ static void OsdNotify(int what) {
     const bool warn = what == OSD_WARN_B || what == OSD_SAVE_FAIL || what == OSD_WARN_MSAA || what == OSD_FAIL_FG ||
                       what == OSD_FG_SUBST || what == OSD_FAIL_BRIDGE || what == OSD_SAFESTART || what == OSD_DXVK || what == OSD_REPORT_FAIL ||
                       what == OSD_RESHADE_VK;
-    if (what == OSD_REPORT && !g_menuCfg.enable) return;
     // "vyzaduje restart" vysvetluje, proc Alt+F9 nic neudelal: ukazat i s [menu] Osd=0, ale jen 2 s
     if (!g_menuCfg.osd && !warn && what != OSD_BLIND && what != OSD_FG_RESTART && what != OSD_HINT && what != OSD_REPORT) return;
     g_osd.what = what;
@@ -3282,10 +3283,7 @@ static void MenuBuild(OvList& L, UINT bbW, UINT bbH, int px) {
         wchar_t ver[48];
         swprintf(ver, 48, L"bms-dlss %hs", BMSDLSS_VER_STR);  // verze vydani (BMSD_VERSION je verze rozhrani)
         OvText(L, OVF_REG, x + px * 3 / 4, ty + fTitle.ascent - fReg.ascent, ver, C.dim);
-        std::wstring mk = g_cfg.modifier == VK_MENU ? L"Alt+" : g_cfg.modifier == VK_SHIFT ? L"Shift+"
-                          : g_cfg.modifier == 0 ? L"Alt+" : L"Ctrl+";
-        const UINT ch = MapVirtualKeyW((UINT)g_menuCfg.key, MAPVK_VK_TO_CHAR) & 0x7FFF;
-        mk.push_back(ch >= 32 && ch < 127 ? (wchar_t)ch : L'?');
+        const std::wstring mk = MenuKeyLabel();
         keyHint(inR - keyHintW(mk.c_str(), Tr(S_HINT_CLOSE)) + px, y, mt.titleH, mk.c_str(), Tr(S_HINT_CLOSE));
     }
     y += mt.titleH;
@@ -3421,7 +3419,7 @@ static void MenuBuild(OvList& L, UINT bbW, UINT bbH, int px) {
             col = C.warn;
         } else if (selItem) {
             StrId why = S_NONE;
-            if (!MenuApplies(*selItem, &why) && why != S_NONE && why != S_WHY_SOON) {
+            if (!MenuApplies(*selItem, &why) && why != S_NONE) {
                 help = std::wstring(Tr(why)) + L" ";
                 col = C.warn;
             }
@@ -3789,7 +3787,6 @@ static void MenuFrameDraw(IDirect3DDevice9* d) {
     Present_DiagTick(g_menuCfg.diag && g_menuCfg.enable);             // v103g: diagnostika plynulosti (casy Present)
     const bool corner = (g_menuCfg.fpsCounter || g_menuCfg.overlayVersions || g_menuCfg.diag) && g_menuCfg.enable;
     if ((!M.open && !M.shotPending && g_osd.what < 0 && !corner) || !d) return;
-    if (OverlayPickSink() != SINK_BACKBUFFER) return;  // SINK_LAYER: az s Frame Generation
     // (originalni funkce zarizeni zna proxy az po HookDevice; bez nich se nekresli a menu se samo zavre nize)
     const bool hooksOk = o_SetRT && o_SetDS && o_SetViewport && o_SetVS && o_SetFVF && o_SetStreamSourceFreq &&
                          o_SetRenderState && o_SetTexture && o_SetSamplerState && o_DrawIdxPrimUP;

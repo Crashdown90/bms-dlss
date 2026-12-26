@@ -83,7 +83,6 @@
 #include "weapontrail_comp.h"  // kWeaponTrailCompSpv (src\helper\weapontrail.comp)
 #include "light2_sc_comp.h"
 #include "demod_comp.h"     // SPIR-V z src/helper/demod.comp ([dlaa] LightDemod)
-#include "demod_out_comp.h" // ... varianta DEM_OUT (vystup DLSS * L)
 #include "linearize_dem_comp.h"     // linearize.comp DEM: vstup DLSS rovnou / L ([dlaa] LightDemod)
 #include "linearize_sc_dem_comp.h"  // ... SC_IN + DEM
 #include "alpha_hdr_dem_comp.h"     // alpha.comp HDR_IN + DEM: vystup DLSS rovnou * L
@@ -275,8 +274,19 @@ static void Error(const char* fmt, ...) {
 // DLAA nejde pouzit: rezim DLAA bude jen kopirovat, most bezi dal.
 static bool g_dlaaBroken;
 // NGX / DLSS na tomto systemu neni (InitNgx selhal: GPU bez DLSS, stary ovladac, chybi DLL). Pro menu proxy
-// (BmsdShared::helperDlssBroken = 1 -> volba DLSS sede "jen NVIDIA RTX"; 2 = jine trvale selhani DLSS).
+// (BmsdShared::helperDlssBroken = 1 -> volba DLSS sede "jen NVIDIA RTX"; 2 = jine trvale selhani DLSS, 3 = docasne
+// selhani nebo prave bezici novy pokus -> DLSS jde v menu dal zvolit, zmena upscaleru = pokus hned).
 static bool g_ngxUnsupported;
+// Docasne selhani DLSS (nedostatek pameti, nedobehle prikazy, tri nepovedena vyhodnoceni za sebou): g_dlaaBroken plati
+// jen do dalsiho pokusu. Ten prijde sam po 15, 60 a 300 s (DlssTimedRetry) a navic pri importu obrazu a pri zmene
+// upscaleru nebo presetu (DlssRetryNow, pocita se od zacatku).
+static const int kDlssRetryS[3] = {15, 60, 300};
+static const int kDlssMaxEvalFails = 3;
+static int g_dlssFails;            // naplanovane pokusy (nuluje DlssRetryNow a 3000 dobrych snimku DLSS)
+static int g_dlssEvalFails;        // selhani vyhodnoceni DLSS za sebou (uspesny snimek a nova feature nuluji)
+static bool g_dlssTemp;            // g_dlaaBroken je jen docasne
+static bool g_dlssReviving;        // novy pokus bezi (i na pozadi): proxy dal dostava helperDlssBroken = 3
+static ULONGLONG g_dlssReviveAt;   // cas dalsiho pokusu (GetTickCount64), 0 = zadny
 static void DlaaFail(const char* fmt, ...) {
     char buf[256];
     va_list ap;
@@ -285,12 +295,57 @@ static void DlaaFail(const char* fmt, ...) {
     va_end(ap);
     Log("DLAA NEDOSTUPNE: %s - rezim DLAA bude jen kopirovat", buf);
     g_dlaaBroken = true;
+    g_dlssTemp = g_dlssReviving = false;  // trvale; docasne selhani viz DlssTempFail
+    g_dlssReviveAt = 0;
     if (g_sh) {
         SetHelperMsg(buf);
         g_sh->helperDlssBroken = g_ngxUnsupported ? 1 : 2;
         MemoryBarrier();
         g_sh->dlaaStatus = -1;
     }
+}
+
+// Docasne selhani: naplanovat dalsi pokus (nejvys tri)
+static void DlssRetryPlan() {
+    g_dlaaBroken = g_dlssTemp = true;
+    if (g_sh) g_sh->helperDlssBroken = 3;  // DlaaFail zapsal 2 (trvale) a PublishState prijde az po vytvoreni nahrady
+    g_dlssReviving = false;
+    g_dlssReviveAt = 0;
+    if (g_dlssFails < 3) {
+        const int sec = kDlssRetryS[g_dlssFails++];
+        g_dlssReviveAt = GetTickCount64() + sec * 1000ull;
+        Log("DLSS: selhani je docasne - novy pokus %d/3 za %d s", g_dlssFails, sec);
+    } else {
+        Log("DLSS: ani 3. novy pokus nepomohl - dalsi az pri novem importu obrazu nebo zmene upscaleru ci presetu");
+    }
+}
+static void DlssTempFail(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    DlaaFail("%s", buf);
+    DlssRetryPlan();
+}
+// Pozadavek proxy, pri kterem ma bezet DLSS (neplatna hodnota a XeSS se berou jako DLSS)
+static bool DlssWanted(uint32_t ups, uint32_t valid) {
+    return !valid || (ups != BMSD_UPSCALER_OFF && ups != BMSD_UPSCALER_FSR);
+}
+// Nove obrazy nebo zmena od uzivatele: po docasnem selhani DLSS zase povolit (volajici hned tvori) a pocitat znovu
+static void DlssRetryNow(const char* why, bool wanted) {
+    g_dlssFails = 0;
+    g_dlssReviveAt = 0;
+    if (!g_dlssTemp && !g_dlssReviving) return;
+    g_dlaaBroken = g_dlssTemp = false;
+    g_dlssReviving = wanted;
+    if (wanted) Log("DLSS: novy pokus po docasnem selhani (%s)", why);
+}
+// Kody NGX, u kterych opakovani nema smysl
+static bool NgxFinal(NVSDK_NGX_Result r) {
+    return r == NVSDK_NGX_Result_FAIL_FeatureNotSupported || r == NVSDK_NGX_Result_FAIL_FeatureNotFound ||
+           r == NVSDK_NGX_Result_FAIL_OutOfDate || r == NVSDK_NGX_Result_FAIL_Denied ||
+           r == NVSDK_NGX_Result_FAIL_NotImplemented;
 }
 
 static std::string Narrow(const wchar_t* w) {
@@ -373,7 +428,6 @@ static struct {
     float mvScaleX = 1.0f, mvScaleY = 1.0f;        // InMVScale pro DLSS
     float mvDebugRange = 16.0f;                    // ladeni MV: pixely pohybu pro plnou barvu
     float viewmodelDepth = 0.1f;                   // hloubka <= tato = zbran v ruce (MV 0); 0 = vypnuto
-    int vmCheck = 0;                               // [dlaa] ViewmodelCheck: mereni MV zbrane (pokryti, fotometrie)
     float cutDistance = 128.0f;                    // strih kamery: posun oka za snimek (jednotky Source)
     float cutAngle = 45.0f;                        // strih kamery: otoceni smeru pohledu za snimek (stupne)
     // Preset ([dlaa] Preset, Ctrl+F7) cte proxy a predava ho ve sdilene pameti (BmsdShared::preset).
@@ -397,38 +451,28 @@ static struct {
     float particleReactive = 2.0f;               // [upscale] ParticleReactive: nasobek toho, co do masky pridaly castice
     bool reactiveFsr = true;                       // [upscale] ReactiveFsr: maska do FSR (reactive)
     bool reactiveTC = false;                       // [upscale] ReactiveTC: tataz maska i jako transparencyAndComposition
-    bool reactiveDlss = false;                     // [upscale] ReactiveDlss: maska do DLSS (Bias Current Color Mask)
     bool liveScreens = true;                       // [upscale] LiveScreens (vychozi 1): obrazovky z masky proxy bez historie
     // Vodni hladina v masce proxy (RGBA = stejna hodnota 0.05-0.9; src/reactive.inl). FSR ji dostava jako reactive
     // ([upscale] WaterReactive cte proxy). [upscale] WaterDlss (vychozi 1): s DLSS dostanou pixely hladiny MV mimo obraz
     // (jako zive obrazovky) - DLSS na ne nepouzije historii a animovana hladina se neprumeruje. 0 = jako 1.2.5.
     bool waterDlss = true;
     // [dlaa] LightHistoryFix: s DLSS dostanou pixely, kde se meni osvetleni (svitilna pri otaceni), MV mimo obraz
-    // (light.comp). 0 = vypnuto, 1 = jen pokles svetla (stopa za kuzelem), 2 = i narust (tmavsi okraj pred kuzelem).
-    // V ini: -1 = auto (vychozi, jen s presetem K), 0 = vypnuto, 1 / 2 = vzdy; smer urcuje LightHistoryRising.
+    // (light.comp a light2.comp). 0 = vypnuto, 2 = pokles svetla (stopa za kuzelem) i narust (tmavsi okraj pred kuzelem).
+    // V ini: -1 = auto (vychozi, jen s presetem K), 0 = vypnuto, 1 / 2 = vzdy (totez).
     int lightFix = 2;
     bool lightAuto = true;                         // LightHistoryFix=-1: oprava (vcetne LightDemod) jen s presetem K
     float lightThresh = 0.15f;                     // [dlaa] LightHistoryThreshold: prah log2 rozdilu jasu
     float lightAlpha = 0.2f;                       // [dlaa] LightHistoryAlpha: vaha snimku ve stinove historii
     float lightMinMotion = 0.5f;                   // [dlaa] LightHistoryMinMotion: min. pohyb bloku v px / snimek
     float lightMaxArea = 30.0f;                    // [dlaa] LightHistoryMaxArea: % bloku v pohybu, nad tim nic
-    // [dlaa] LightHistoryMethod: 2 (vychozi) = obe, 1 = vystup DLSS proti vstupu (light2.comp), 0 = stinova historie
-    // (light.comp)
-    int lightMethod = 2;
-    bool lightMeasure = false;                     // [dlaa] LightHistoryMeasure: mereni light2.comp i bez opravy (log)
+    float lightSteady = 0.25f;                     // [dlaa] LightHistorySteady: vaha snimku v prumeru rozdilu, 1 = znacit podle jedineho snimku
     int lightHoldMs = 1000;                        // [dlaa] LightHistoryHoldMs: metoda 1 bezi jeste tolik ms po pohybu
-    float lightLatchMs = 0.0f;                     // [dlaa] LightHistoryLatchMs: drzeni oznaceni bloku (metoda 1)
-    bool lightDilate = false;                      // [dlaa] LightHistoryDilate: oznaceni i ze sousednich bloku (metoda 1)
-    int lightNbr = 0;                              // [dlaa] LightHistoryNeighborhood: 1 = okoli vstupu 3 x 3, 0 = tentyz blok
-    bool lightOldHold = true;                      // [dlaa] LightHistoryOldHold: stara metoda i ve snimcich bez pohybu (HoldMs)
     bool lightDemod = true;                        // [dlaa] LightDemod: demodulace osvetleni (vstup / L, vystup * L)
     int demodRadius = 3;                           // [dlaa] LightDemodRadius: polomer rozmazani L v blocich 8 px
     float demodStrength = 1.0f;                    // [dlaa] LightDemodStrength: exponent s (I / L^s), 0..1
     bool demodLinMean = true;                      // [dlaa] LightDemodMean: 1 = log2 prumeru jasu bloku, 0 = prumer log2
-    int demodWide = 0;                             // [dlaa] LightDemodWide: L / L sirokeho okoli (polomer v blocich), 0 = ne
     float demodGlobal = 1.0f;                      // [dlaa] LightDemodGlobal: X = I * Lsceny^g / L (g 0..1, 0 = vypnuto)
     float demodGlobalMs = 1000.0f;                 // [dlaa] LightDemodGlobalMs: casova konstanta vyhlazeni Lsceny (0 = zadne)
-    bool demodMotionOnly = false;                  // [dlaa] LightDemodMotionOnly: jen pri pohybu kamery (+ HoldMs), ve stoji ne
     int demodWeapon = 2;                           // [dlaa] LightDemodWeapon: 0 = jako 1.2.8, 1 = zbran v ruce nemeni L sceny
                                                    // kolem sebe (jinak lem kolem zbrane pri otaceni), 2 = a uvnitr zbrane L = uroven sceny
                                                    // (vychozi 0: prechod meni jas i ostrost DLSS na ~1-2 s, test sg7h)
@@ -454,7 +498,25 @@ static struct {
     int featureDelayMode = 0;                      // [debug] FeatureDelayMode: 0 = spanek pred tvorbou, 1 = uvnitr NGX / ffx
     int createSkipEval = 1;                        // [debug] CreateSkipEval: behem tvorby uvnitr NGX (bit 1) / ffx
                                                    // (bit 2) misto vyhodnoceni roztazeny vstup (0 = jako v121c)
+    int dlssFailTest = 0;                          // [debug] DlssFailTest (test): predstirane selhani DLSS, viz nize
 } g_cfg;
+
+// [debug] DlssFailTest (test; soucet bitu, 0 = vypnuto): NGX se nezavola a misto nej se vrati chyba.
+//   1 = selze prvni tvorba DLSS feature po startu (cela, vcetne nahradnich variant LDR a 1.0x),
+//   2 = po 600 snimcich DLSS selzou jednou tri vyhodnoceni za sebou,
+//   4 = selze kazda tvorba DLSS feature (strop pokusu).
+static bool DlssTestCreateFail() {
+    static volatile LONG s_used;
+    if (!(g_cfg.dlssFailTest & 4) && (!(g_cfg.dlssFailTest & 1) || InterlockedExchange(&s_used, 1))) return false;
+    Log("TEST: [debug] DlssFailTest=%d - tvorba DLSS feature vraci chybu", g_cfg.dlssFailTest);
+    return true;
+}
+static bool DlssTestEvalFail(unsigned frames) {
+    static int s_left = 3;
+    if (!(g_cfg.dlssFailTest & 2) || !s_left || frames < 600) return false;
+    Log("TEST: [debug] DlssFailTest=%d - vyhodnoceni DLSS vraci chybu (jeste %d)", g_cfg.dlssFailTest, --s_left);
+    return true;
+}
 
 static const char* FilterName(uint32_t f) {
     static const char* names[BMSD_DOWN_COUNT] = {"Lanczos-2", "Catmull-Rom", "Mitchell", "box"};
@@ -500,9 +562,6 @@ static void LoadConfig() {
     // Zbran v ruce: hra ji kresli s viewportem MinZ = 0, MaxZ = 0.1 a hybe se s kamerou -> MV = 0
     g_cfg.viewmodelDepth = IniFloat(L"ViewmodelDepth", 0.1f);
     if (g_cfg.viewmodelDepth < 0.0f) g_cfg.viewmodelDepth = 0.0f;
-    // Mereni MV zbrane v ruce (v25a): pokryti pixelu zbrane MV objektu a fotometricka chyba predchoziho snimku
-    // posunuteho o MV (s MV objektu proti MV = 0). Jen diagnostika, 2 obrazy R32F velikosti vstupu.
-    g_cfg.vmCheck = (int)wcstol(IniStr(L"dlaa", L"ViewmodelCheck", L"0").c_str(), nullptr, 0);
     // Strih kamery (teleport, kamera cutsceny, respawn): reset historie DLSS. 0 = kriterium vypnuto.
     // 128 jednotek za snimek je i pri 30 FPS vic nez padani maximalni rychlosti; 45 st za snimek je
     // rychlejsi nez bezne trhnuti mysi.
@@ -546,7 +605,6 @@ static void LoadConfig() {
     g_cfg.reactiveMax = std::min(1.0f, std::max(0.0f, IniFloat(L"ReactiveMax", 0.9f, L"upscale")));
     g_cfg.reactiveFsr = wcstol(IniStr(L"upscale", L"ReactiveFsr", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.reactiveTC = wcstol(IniStr(L"upscale", L"ReactiveTC", L"0").c_str(), nullptr, 0) != 0;
-    g_cfg.reactiveDlss = wcstol(IniStr(L"upscale", L"ReactiveDlss", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.liveScreens = wcstol(IniStr(L"upscale", L"LiveScreens", L"1").c_str(), nullptr, 0) != 0;
     if (g_cfg.liveScreens) Log("config [upscale] LiveScreens=1: obrazovky s zivym obrazem kamery dostanou MV mimo obraz");
     g_cfg.waterDlss = wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0) != 0;
@@ -558,10 +616,8 @@ static void LoadConfig() {
             Log("WARN: [dlaa] LightHistoryFix=%d neni -1 az 2 - pouzivam -1 (auto)", v);
             v = -1;
         }
-        // LightHistoryRising=0 (ladeni): jen pokles svetla (drivejsi LightHistoryFix=1); 1 a 2 jsou ted totez (zapnuto)
-        const bool rising = wcstol(IniStr(L"dlaa", L"LightHistoryRising", L"1").c_str(), nullptr, 0) != 0;
         g_cfg.lightAuto = v == -1;
-        g_cfg.lightFix = v == 0 ? 0 : rising ? 2 : 1;
+        g_cfg.lightFix = v == 0 ? 0 : 2;
     }
     g_cfg.lightThresh = std::min(4.0f, std::max(0.02f, IniFloat(L"LightHistoryThreshold", 0.15f)));
     g_cfg.lightAlpha = std::min(1.0f, std::max(0.02f, IniFloat(L"LightHistoryAlpha", 0.2f)));
@@ -570,39 +626,24 @@ static void LoadConfig() {
     Log("config [dlaa] LightHistoryFix=%d%s (%s) LightHistoryThreshold=%.3f LightHistoryAlpha=%.2f "
         "LightHistoryMinMotion=%.2f px LightHistoryMaxArea=%.0f %%",
         g_cfg.lightFix, g_cfg.lightAuto && g_cfg.lightFix ? " auto - jen s presetem K" : "",
-        g_cfg.lightFix == 0   ? "vypnuto"
-        : g_cfg.lightFix == 1 ? "DLSS bez historie, kde svetlo ubylo (stopa za kuzelem svitilny)"
-                              : "DLSS bez historie, kde svetlo ubylo i pribylo",
+        g_cfg.lightFix == 0 ? "vypnuto" : "DLSS bez historie, kde svetlo ubylo i pribylo",
         g_cfg.lightThresh, g_cfg.lightAlpha, g_cfg.lightMinMotion, g_cfg.lightMaxArea);
-    g_cfg.lightMethod = std::min(2, std::max(0, (int)wcstol(IniStr(L"dlaa", L"LightHistoryMethod", L"2").c_str(), nullptr, 0)));
-    g_cfg.lightOldHold = wcstol(IniStr(L"dlaa", L"LightHistoryOldHold", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.lightDemod = wcstol(IniStr(L"dlaa", L"LightDemod", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.demodRadius = std::min(40, std::max(1, (int)(IniFloat(L"LightDemodRadius", 24.0f) / 8.0f + 0.5f)));
     g_cfg.demodStrength = std::min(1.0f, std::max(0.0f, IniFloat(L"LightDemodStrength", 1.0f)));
     g_cfg.demodLinMean = wcstol(IniStr(L"dlaa", L"LightDemodMean", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.demodGlobal = std::min(1.0f, std::max(0.0f, IniFloat(L"LightDemodGlobal", 1.0f)));
     g_cfg.demodGlobalMs = std::min(10000.0f, std::max(0.0f, IniFloat(L"LightDemodGlobalMs", 1000.0f)));
-    g_cfg.demodMotionOnly = wcstol(IniStr(L"dlaa", L"LightDemodMotionOnly", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.demodWeapon = wcstol(IniStr(L"dlaa", L"LightDemodWeapon", L"2").c_str(), nullptr, 0);
     g_cfg.demodWeapon = std::min(2, std::max(0, g_cfg.demodWeapon));
-    {
-        const float wpx = IniFloat(L"LightDemodWide", 0.0f);
-        g_cfg.demodWide = wpx <= 0.0f ? 0 : std::min(80, std::max(g_cfg.demodRadius + 1, (int)(wpx / 8.0f + 0.5f)));
-    }
-    g_cfg.lightMeasure = wcstol(IniStr(L"dlaa", L"LightHistoryMeasure", L"0").c_str(), nullptr, 0) != 0;
+    g_cfg.lightSteady = std::min(1.0f, std::max(0.05f, IniFloat(L"LightHistorySteady", 0.25f)));
     g_cfg.lightHoldMs = std::min(60000, std::max(0, (int)IniFloat(L"LightHistoryHoldMs", 1000.0f)));
-    g_cfg.lightLatchMs = std::min(1000.0f, std::max(0.0f, IniFloat(L"LightHistoryLatchMs", 0.0f)));
-    g_cfg.lightDilate = wcstol(IniStr(L"dlaa", L"LightHistoryDilate", L"0").c_str(), nullptr, 0) != 0;
-    g_cfg.lightNbr = wcstol(IniStr(L"dlaa", L"LightHistoryNeighborhood", L"0").c_str(), nullptr, 0) != 0 ? 1 : 0;
     g_cfg.dlssDtMs = std::min(1000.0f, std::max(0.0f, IniFloat(L"DlssFrameTimeMs", 0.0f, L"debug")));
-    Log("config [dlaa] LightHistoryMethod=%d (%s) LightHistoryMeasure=%d LightHistoryHoldMs=%d LightHistoryLatchMs=%.0f LightHistoryDilate=%d LightHistoryNeighborhood=%d LightHistoryOldHold=%d",
-        g_cfg.lightMethod,
-        g_cfg.lightMethod == 2 ? "oboji: stinova historie + vystup DLSS proti vstupu" : g_cfg.lightMethod ? "vystup DLSS proti okoli vstupu" : "stinova historie (EMA po snimcich)",
-        (int)g_cfg.lightMeasure, g_cfg.lightHoldMs, g_cfg.lightLatchMs, (int)g_cfg.lightDilate, g_cfg.lightNbr, (int)g_cfg.lightOldHold);
+    Log("config [dlaa] LightHistoryMethod=2 (oboji: stinova historie + vystup DLSS proti vstupu) LightHistoryHoldMs=%d LightHistorySteady=%.2f", g_cfg.lightHoldMs, g_cfg.lightSteady);
     if (g_cfg.lightDemod && g_cfg.lightFix)
-        Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodWide=%d px LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodMotionOnly=%d LightDemodWeapon=%d (demodulace osvetleni pro DLSS s LightHistoryFix; vstup HDR - InputMode 1 / 2, s K i LDR)",
-            g_cfg.demodRadius * 8, g_cfg.demodStrength, (int)g_cfg.demodLinMean, g_cfg.demodWide * 8, g_cfg.demodGlobal, g_cfg.demodGlobalMs,
-            (int)g_cfg.demodMotionOnly, g_cfg.demodWeapon);
+        Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodWeapon=%d (demodulace osvetleni pro DLSS s LightHistoryFix; vstup HDR - InputMode 1 / 2, s K i LDR)",
+            g_cfg.demodRadius * 8, g_cfg.demodStrength, (int)g_cfg.demodLinMean, g_cfg.demodGlobal, g_cfg.demodGlobalMs,
+            g_cfg.demodWeapon);
     {
         const int v = (int)wcstol(IniStr(L"dlaa", L"WeaponTrailFix", L"-1").c_str(), nullptr, 0);
         g_cfg.weaponTrailAuto = v < 0;
@@ -640,13 +681,18 @@ static void LoadConfig() {
         Log("config [upscale] ladeni masky: ReactiveDump=%d ReactiveDumpAfter=%d ReactiveDumpEvery=%d (rmdump_NN_*.bmp)",
             g_cfg.reactiveDump, g_cfg.reactiveDumpAfter, g_cfg.reactiveDumpEvery);
     Log("config [upscale] maska reaktivity: ReactiveScale=%g ReactiveMax=%g ReactiveFsr=%d ReactiveTC=%d "
-        "ReactiveDlss=%d ParticleReactive=%g (zapina proxy: ParticleFix, ReactiveMask)",
-        g_cfg.reactiveScale, g_cfg.reactiveMax, (int)g_cfg.reactiveFsr, (int)g_cfg.reactiveTC, (int)g_cfg.reactiveDlss, g_cfg.particleReactive);
+        "ParticleReactive=%g (zapina proxy: ParticleFix, ReactiveMask)",
+        g_cfg.reactiveScale, g_cfg.reactiveMax, (int)g_cfg.reactiveFsr, (int)g_cfg.reactiveTC, g_cfg.particleReactive);
     g_cfg.asyncCreate = (int)wcstol(IniStr(L"debug", L"AsyncCreate", L"3").c_str(), nullptr, 0) & 3;
     g_cfg.featureDelayMs =
         std::max(0, std::min(600000, (int)wcstol(IniStr(L"debug", L"FeatureDelayMs", L"0").c_str(), nullptr, 0)));
     g_cfg.featureDelayStart = wcstol(IniStr(L"debug", L"FeatureDelayStart", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.featureDelayMode = wcstol(IniStr(L"debug", L"FeatureDelayMode", L"0").c_str(), nullptr, 0) == 1 ? 1 : 0;
+    g_cfg.dlssFailTest = (int)wcstol(IniStr(L"debug", L"DlssFailTest", L"0").c_str(), nullptr, 0) & 7;
+    if (g_cfg.dlssFailTest)
+        Log("config [debug]: DlssFailTest=%d - TEST: predstirane selhani DLSS (1 prvni tvorba, 2 tri vyhodnoceni, 4 kazda "
+            "tvorba)",
+            g_cfg.dlssFailTest);
     // vychozi 1 = jen NGX: ze ffxDispatch upscaleru ceka na ffxCreateContext, zatim prokazane neni (bit 2 to zapne)
     g_cfg.createSkipEval = (int)wcstol(IniStr(L"debug", L"CreateSkipEval", L"1").c_str(), nullptr, 0) & 3;
     static const char* const kAsyncNames[4] = {"vse na hlavnim vlakne (jako 1.2.0)", "DLSS na pracovnim vlakne, FSR na hlavnim",
@@ -753,9 +799,6 @@ static uint64_t g_framesDone;          // zpracovanych snimku mostu
 static bool g_bridgeFatal;             // zprava mostu zpracovana z FgOnPresentMsg selhala: helper konci
 // vkDeviceWaitIdle potrebuje vsechny fronty v klidu (zadne soubezne odeslani / present z vlakna presentu)
 static void DeviceWaitIdleLocked();
-static bool g_ptTimingExt;    // VK_EXT_present_timing + VK_KHR_present_id2 zapnuto ([fg] PresentTiming=1, jen mereni)
-static bool g_ptCalibExt;     // VK_KHR_calibrated_timestamps zapnuto (prevod casu present_timing na QPC)
-static bool g_ptCaps2Ext;     // VK_KHR_get_surface_capabilities2 na instanci (podpora present_timing povrchem)
 static bool g_memBudget;      // VK_EXT_memory_budget zapnuto (log VRAM helperu po vytvoreni feature)
 static float g_tsPeriod;      // ns na tik casovych razitek; 0 = fronta je neumi (bez mereni)
 
@@ -865,11 +908,6 @@ const VkFormat kExpFormat = VK_FORMAT_R16_SFLOAT;  // Guide 3.9: cte se jen prvn
 // (reimport, zmena rozliseni, konec). Kazdy snimek z UNDEFINED -> GENERAL (zapis) -> SHADER_READ_ONLY (DLSS).
 static OwnImg g_depthImg;  // R32F (binding 7)
 static bool g_depthImgOk;
-// Mereni MV zbrane (ViewmodelCheck): jas minuleho snimku (R32F, stridave 0 / 1; vazby 13 cteni, 14 zapis)
-static OwnImg g_vmPrev[2];
-static bool g_vmPrevOk, g_vmPrevPending, g_vmPrevValid, g_vmPrevInit;
-static uint32_t g_vmParity, g_vmPrevW, g_vmPrevH;
-static float g_vmPrevJit[2];
 static bool g_depthPending, g_reactPending;  // obraz se vytvori az pri prvnim pouziti (EnsureDepthImg / EnsureReactImg)
 // Maska reaktivity (od verze 14): R8 velikosti vstupu (binding 12) z MASK_IN (binding 11, layout GENERAL). Vytvari se
 // v CreateSized, rusi v DestroySized; kazdy snimek s maskou UNDEFINED -> GENERAL (reactive.comp) -> SHADER_READ_ONLY.
@@ -1014,18 +1052,19 @@ static float g_fsrLoggedNear = -1.0f, g_fsrLoggedFar, g_fsrLoggedFov;  // parame
 // validace odmitnuto hloubkou). Ctou se se zpozdenim, az dobehne fence slotu (CollectObjStats; v prikazech je bariera
 // SHADER_WRITE -> HOST_READ); prumery jdou do logu kazdych ~5 s, do sdilene pameti vse krome odmitnutych statickych.
 const uint32_t kObjStatBuckets = 64;
-// + (v25a) zbran v ruce: pixelu, s MV objektu, soucet |MV| (1/256 px), fotometricka chyba s MV / s MV = 0 (1/1024)
+// + (v25a) zbran v ruce: pixelu, s MV objektu, soucet |MV| (1/256 px); pole 9 a 10 jsou volna
 // + [dlaa] LightHistoryFix (light.comp): pole 11 = pixely s MV mimo obraz, pole 12 = bloky v pohybu s platnou historii,
 //   pole 13: [0] bloky v pohybu s poklesem nad prahem, [1] bloky v pohybu, [2] s narustem nad prahem (celkem za snimek;
 //   pruchod pixelu podle nich pozna plosnou zmenu svetla)
 const uint32_t kObjStatPerSlot = 14 * kObjStatBuckets;
+const uint32_t kObjStatEvery = 61;   // prvocislo: nevychazi porad na stejnou fazi jitteru
 static VkBuffer g_objStatBuf;
 static VkDeviceMemory g_objStatMem;
 static uint32_t* g_objStatPtr;
 static bool g_objSlotUsed[kSlots];               // slot ma v pocitadlech data snimku s MV objektu
 static uint64_t g_objAcc, g_objRej, g_objValN, g_objValSum, g_objValRej;
 static uint32_t g_objValMax, g_objFrames;
-static uint64_t g_vmPx, g_vmAcc, g_vmMv, g_vmE1, g_vmE0;
+static uint64_t g_vmPx, g_vmAcc, g_vmMv;
 static float g_objTolLogged;
 static uint32_t g_loggedObjMode = UINT32_MAX;    // naposledy zalogovany objMvMode od proxy
 // [dlaa] LightHistoryFix: stav bloku 8 x 8 px (RGBA16F, light.comp) stridave 0 / 1, vazby 15 (cteni) a 16 (zapis);
@@ -1042,7 +1081,7 @@ static bool g_lightSlotUsed[kSlots];
 static uint64_t g_lightPx, g_lightBlk, g_lightPxTotal, g_lightBlkTotal;
 static uint32_t g_lightFrames, g_lightFramesMarked, g_lightPxMax, g_lightPxMaxTotal, g_lightNew, g_lightOverArea;
 static uint32_t g_lightSlotPx[kSlots], g_lightSlotBlk[kSlots];  // velikost renderu a mrizky bloku snimku ve slotu
-// [dlaa] LightHistoryMethod=1 (light2.comp): stav bloku 2x (vazby 18 cteni / 19 zapis), bloky snimku (vazba 20).
+// [dlaa] LightHistoryFix metoda 1 (light2.comp): stav bloku 2x (vazby 18 cteni / 19 zapis), bloky snimku (vazba 20).
 // Pocty mezi snimky (plosna zmena) za pocitadly slotu: kLight2Tail = 2 x 4 uint podle parity (CPU je nenuluje).
 // Statistika slotu v poli 13: [4] platne bloky, [5] / [6] vystup jasnejsi / tmavsi nez okoli vstupu nad prahem,
 // [7] / [8] soucet log2 rozdilu * 1024, [9] pixely s MV mimo obraz.
@@ -1050,11 +1089,11 @@ const uint32_t kLight2Tail = 8;
 struct Light2Push {  // push konstanty light2.comp
     float rows[16];
     float size[2], jitter[2], prevJitter[2];
-    float thresh, latchStep, vmDepth;
+    float thresh, vmDepth;
     uint32_t flags, statBase, tailBase;
-    float maxArea;
+    float maxArea, steady;
 };
-static_assert(sizeof(Light2Push) <= 116, "Light2Push");
+static_assert(sizeof(Light2Push) == 116, "Light2Push");
 static VkPipeline g_light2Pipe, g_light2ScPipe;
 // [dlaa] WeaponTrailFix (weapontrail.comp): vzdalenost pixelu od zbrane v ruce, R8 velikosti vstupu, stridave 0 / 1
 // (vazba 23). Bez volby se nevytvari nic (ani vazba a pipeline). Statistika slotu: pole 13, [10] = oznacene pixely,
@@ -1072,7 +1111,7 @@ static bool g_wtSlotUsed[kSlots];
 static uint64_t g_wtPx, g_wtEdge;
 static uint32_t g_wtFrames, g_wtFramesMarked, g_wtPxMax;
 // [dlaa] LightDemod (demod.comp): mrizka bloku 8 x 8 px velikosti vstupu, RGBA16F (vazby 21 a 22)
-static VkPipeline g_demPipe, g_demOutPipe;
+static VkPipeline g_demPipe;
 static VkPipeline g_linDemPipe, g_linScDemPipe, g_alphaHdrDemPipe, g_alphaHdrScDemPipe;  // varianty DEM
 static bool g_demPipeOk, g_demPending, g_demOk, g_demInit;
 static bool g_light2PipeOk;
@@ -1080,19 +1119,16 @@ static OwnImg g_light2Img[2], g_light2BlkImg;
 static OwnImg g_demImg[2];
 struct DemPush {  // demod.comp
     uint32_t flags;
-    int32_t gw, gh, radius, rw, rh, ow, oh;
-    float pw;  // sila s (exponent L)
-    int32_t radiusWide;  // polomer sirokeho okoli v blocich (LightDemodWide), 0 = vypnuto
+    int32_t gw, gh, radius, rw, rh;
     float ga;            // pruchod 256: vaha noveho prumeru sceny (1 = bez vyhlazeni)
     float gb;            // pruchod 256: podil urovne sceny v log2 (LightDemodGlobal)
     float vmDepth;       // pruchod 1 s bitem 512: hloubka <= vmDepth = zbran v ruce (LightDemodWeapon)
 };
-static_assert(sizeof(DemPush) <= 116, "DemPush");
+static_assert(sizeof(DemPush) == 36, "DemPush");
 static bool g_light2Ok, g_light2Pending, g_light2Valid, g_light2Init;
 static uint32_t g_light2Par;
 static float g_light2PrevJit[2];
 static uint64_t g_light2MoveMs;                  // posledni snimek s pohybem kamery (GetTickCount64)
-static LARGE_INTEGER g_light2Qpc;                // cas minuleho snimku s pruchody (drzeni oznaceni)
 static bool g_light2SlotUsed[kSlots], g_light2SlotMark[kSlots];
 static uint32_t g_light2SlotPx[kSlots];
 static uint64_t g_l2Blk, g_l2Exc, g_l2Dfc, g_l2SumE, g_l2SumD, g_l2Px, g_l2PxTotal;
@@ -1296,10 +1332,7 @@ static bool InitVulkan() {
     std::vector<VkExtensionProperties> instAvail(n);
     vk.vkEnumerateInstanceExtensionProperties(nullptr, &n, instAvail.data());
     instAvail.resize(n);
-    if (g_fgPresenter && wcstol(IniStr(L"fg", L"PresentTiming", L"0").c_str(), nullptr, 0) != 0)
-        AddName(instWant, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);  // [fg] PresentTiming=1 (jen mereni)
     std::vector<const char*> instExts = FilterExts(instWant, instAvail, "instance");
-    for (const char* e : instExts) g_ptCaps2Ext = g_ptCaps2Ext || !strcmp(e, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bms_dlss_helper", 1, "bms-dlss", 1,
                              VK_API_VERSION_1_3};
@@ -1412,7 +1445,6 @@ static bool InitVulkan() {
         }
         Log("NGX chce rozsireni zarizeni:%s", list.empty() ? " (zadna)" : list.c_str());
     }
-    const bool wantPt = g_fgPresenter && wcstol(IniStr(L"fg", L"PresentTiming", L"0").c_str(), nullptr, 0) != 0;
     if (g_fgPresenter) {
         AddName(devWant, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         uint32_t m = 0;
@@ -1428,17 +1460,7 @@ static bool InitVulkan() {
         // FSR Frame Generation: 3 z 18 shaderu deklaruji SPIR-V ComputeDerivativeGroupLinearKHR (spike
         // tools/spike_ffg: NVIDIA to nevynucuje, vzorovy framework AMD rozsireni zapina). Zapnout, kdyz ho GPU ma.
         AddName(devWant, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
-        // [fg] PresentTiming=1 (jen mereni skutecneho zobrazeni, vychozi vyp): VK_EXT_present_timing + present_id2
-        if (wantPt) {
-            AddName(devWant, VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
-            AddName(devWant, VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
-            AddName(devWant, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
-        }
     }
-    // [fg] HelperQueuePriority (ladeni, vychozi 0): globalni priorita front helperu 1 = HIGH, 2 = REALTIME (kopie pro
-    // zobrazeni v procesu hry nema na GPU cekat za renderem hry)
-    const int qPrio = (int)wcstol(IniStr(L"fg", L"HelperQueuePriority", L"0").c_str(), nullptr, 0);
-    if (qPrio > 0) AddName(devWant, "VK_KHR_global_priority");
     n = 0;
     vk.vkEnumerateDeviceExtensionProperties(g_pd, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> devAvail(n);
@@ -1457,15 +1479,8 @@ static bool InitVulkan() {
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
     vk.vkGetPhysicalDeviceFeatures2(g_pd, &f2);
     if (!f12.timelineSemaphore) return Error("GPU neumi timeline semafory"), false;
-    // [fg] HelperRobust=1 (ladeni, vychozi 0): robustnost bufferu a obrazu podle GPU nechat zapnutou - hledani pristupu
-    // mimo rozsah (TDR "MMU Fault" pri startu s FG, docs/kontrolni-seznam.md)
-    if (wcstol(IniStr(L"fg", L"HelperRobust", L"0").c_str(), nullptr, 0) != 0) {
-        Log("ladeni: robustnost zarizeni helperu zapnuta (robustBufferAccess %u, robustImageAccess %u)",
-            f2.features.robustBufferAccess, f13.robustImageAccess);
-    } else {
-        f2.features.robustBufferAccess = VK_FALSE;
-        f13.robustImageAccess = VK_FALSE;
-    }
+    f2.features.robustBufferAccess = VK_FALSE;
+    f13.robustImageAccess = VK_FALSE;
     // VK_EXT_buffer_device_address se nesmi kombinovat s jadrovym bufferDeviceAddress (Vulkan 1.2):
     // kdyby ho NGX chtelo, zapne se jeho vlastni struktura misto jadrove.
     VkPhysicalDeviceBufferDeviceAddressFeaturesEXT bdaExt = {
@@ -1496,47 +1511,6 @@ static bool InitVulkan() {
             bdaExt.pNext = &f2;
             chain = &bdaExt;
         }
-    // present_timing (jen s [fg] PresentTiming=1): obe rozsireni a vlastnosti presentTiming + presentId2
-    VkPhysicalDevicePresentTimingFeaturesEXT ptf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT};
-    VkPhysicalDevicePresentId2FeaturesKHR pid2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &ptf};
-    {
-        bool hasPt = false, hasId2 = false, hasCal = false;
-        for (const char* e : devExts) {
-            hasPt = hasPt || !strcmp(e, VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
-            hasId2 = hasId2 || !strcmp(e, VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
-            hasCal = hasCal || !strcmp(e, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
-        }
-        if (hasPt || hasId2) {
-            VkPhysicalDeviceFeatures2 q2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &pid2};
-            vk.vkGetPhysicalDeviceFeatures2(g_pd, &q2);
-            const bool ok = hasPt && hasId2 && ptf.presentTiming && pid2.presentId2;
-            Log("present_timing: rozsireni %d, present_id2 %d, vlastnosti presentTiming %u (absolutni %u, relativni %u), "
-                "presentId2 %u, calibrated_timestamps %d -> %s",
-                hasPt, hasId2, ptf.presentTiming, ptf.presentAtAbsoluteTime, ptf.presentAtRelativeTime, pid2.presentId2,
-                hasCal, ok ? "zapnuto (jen mereni)" : "NE");
-            if (ok) {
-                ptf.presentAtAbsoluteTime = ptf.presentAtRelativeTime = VK_FALSE;  // jen zpetna vazba casu
-                ptf.pNext = chain;
-                chain = &pid2;
-                g_ptTimingExt = true;
-                g_ptCalibExt = hasCal;
-            } else {
-                // rozsireni bez vlastnosti se nesmi zapnout bez struktury: vyradit ze seznamu
-                devExts.erase(std::remove_if(devExts.begin(), devExts.end(),
-                                             [](const char* e) {
-                                                 return !strcmp(e, VK_EXT_PRESENT_TIMING_EXTENSION_NAME) ||
-                                                        !strcmp(e, VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
-                                             }),
-                              devExts.end());
-            }
-        } else if (wantPt) {
-            Log("present_timing: ovladac rozsireni VK_EXT_present_timing / VK_KHR_present_id2 nenabizi - bez mereni");
-        }
-        if (hasCal && !g_ptTimingExt)
-            devExts.erase(std::remove_if(devExts.begin(), devExts.end(),
-                                         [](const char* e) { return !strcmp(e, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME); }),
-                          devExts.end());
-    }
     std::string extList;
     for (const char* e : devExts) extList += std::string(" ") + e;
     Log("rozsireni zarizeni:%s", extList.c_str());
@@ -1553,22 +1527,7 @@ static bool InitVulkan() {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = (uint32_t)devExts.size();
     dci.ppEnabledExtensionNames = devExts.data();
-    VkDeviceQueueGlobalPriorityCreateInfoKHR gpri = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
-    bool hasPrio = false;
-    for (const char* e : devExts) hasPrio = hasPrio || !strcmp(e, "VK_KHR_global_priority");
-    if (qPrio > 0 && hasPrio) {
-        gpri.globalPriority = qPrio >= 2 ? VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR : VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
-        qci.pNext = &gpri;
-    }
     r = vk.vkCreateDevice(g_pd, &dci, nullptr, &g_dev);
-    if (qci.pNext && r != VK_SUCCESS) {
-        Log("ladeni: vkCreateDevice s globalni prioritou front %d selhal (%d) - bez ni", qPrio, r);
-        qci.pNext = nullptr;
-        r = vk.vkCreateDevice(g_pd, &dci, nullptr, &g_dev);
-    } else if (qPrio > 0) {
-        Log("ladeni: globalni priorita front helperu %s %s", qPrio >= 2 ? "REALTIME" : "HIGH",
-            qci.pNext ? "zapnuta" : "NEJDE (rozsireni neni)");
-    }
     if (r != VK_SUCCESS) return Error("vkCreateDevice selhal %d", r), false;
 #define LOADD(n)                                                   \
     vk.n = (PFN_##n)vk.vkGetDeviceProcAddr(g_dev, #n);             \
@@ -1664,14 +1623,12 @@ static bool InitCompute() {
     // velikosti vystupu pri S > 1, zapisuje EnsureBig; cte ji jen downsample.comp bez HDR_IN).
     // Vazby 9 (OBJMV_IN, zapisuje CreateSized) a 10 (pocitadla MV objektu, zapsana niz) cte jen mv.comp.
     // Vazby 11 (MASK_IN) a 12 (maska R8) zapisuje CreateSized, cte / pise jen reactive.comp.
-    // Vazby 13 a 14 (pole 2, jas minuleho snimku pro ViewmodelCheck) zapisuje EnsureVmPrev, pouziva jen mv.comp.
     // Vazby 15 a 16 (pole 2, stav bloku pro LightHistoryFix) a 17 (jas bloku) zapisuje EnsureLightImg, pouziva jen
     // light.comp.
     // Vazba 23 (pole 2, WeaponTrailFix) jen se zapnutou volbou: zapisuje EnsureWeaponTrailImg, pouziva weapontrail.comp.
-    VkDescriptorSetLayoutBinding b[24] = {
+    VkDescriptorSetLayoutBinding b[21] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1682,8 +1639,6 @@ static bool InitCompute() {
         {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {16, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1694,7 +1649,7 @@ static bool InitCompute() {
         {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
-                                            g_cfg.weaponTrail ? 24u : 23u, b};
+                                            g_cfg.weaponTrail ? 21u : 20u, b};
     if (vk.vkCreateDescriptorSetLayout(g_dev, &dlci, nullptr, &g_dsl) != VK_SUCCESS) return false;
     const VkDescriptorSetLayoutBinding bMv = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     const VkDescriptorSetLayoutCreateInfo dlciMv = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1,
@@ -1702,7 +1657,7 @@ static bool InitCompute() {
     if (vk.vkCreateDescriptorSetLayout(g_dev, &dlciMv, nullptr, &g_dslMv) != VK_SUCCESS) return false;
     const VkDescriptorSetLayout dsls[2] = {g_dsl, g_dslMv};
 
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 116};  // sizeof(MvPush) (static_assert u MvPush)
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 120};  // nejvic potrebuje light.comp (static_assert u struktur)
     VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, dsls, 1, &pcr};
     if (vk.vkCreatePipelineLayout(g_dev, &plci, nullptr, &g_pipeLayout) != VK_SUCCESS) return false;
 
@@ -1766,16 +1721,15 @@ static bool InitCompute() {
     // [dlaa] LightHistoryFix: stav bloku RGBA16F storage + sampled; bez podpory nebo shaderu volba nepobezi
     g_lightPipeOk = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
                     makePipe(kLightCompSpv, sizeof kLightCompSpv, &g_lightPipe);
-    if (!g_lightPipeOk && g_cfg.lightFix && g_cfg.lightMethod != 1)
+    if (!g_lightPipeOk && g_cfg.lightFix)
         Log("WARN: shader light.comp nebo obraz RGBA16F nejde - LightHistoryFix nepobezi");
     g_light2PipeOk = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
                      makePipe(kLight2CompSpv, sizeof kLight2CompSpv, &g_light2Pipe) &&
                      makePipe(kLight2ScCompSpv, sizeof kLight2ScCompSpv, &g_light2ScPipe);
-    if (!g_light2PipeOk && ((g_cfg.lightFix && g_cfg.lightMethod != 0) || g_cfg.lightMeasure))
+    if (!g_light2PipeOk && g_cfg.lightFix)
         Log("WARN: shader light2.comp nebo obraz RGBA16F nejde - LightHistoryFix (metoda 1) nepobezi");
     g_demPipeOk = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
                   makePipe(kDemodCompSpv, sizeof kDemodCompSpv, &g_demPipe) &&
-                  makePipe(kDemodOutCompSpv, sizeof kDemodOutCompSpv, &g_demOutPipe) &&
                   makePipe(kLinearizeDemCompSpv, sizeof kLinearizeDemCompSpv, &g_linDemPipe) &&
                   makePipe(kLinearizeScDemCompSpv, sizeof kLinearizeScDemCompSpv, &g_linScDemPipe) &&
                   makePipe(kAlphaHdrDemCompSpv, sizeof kAlphaHdrDemCompSpv, &g_alphaHdrDemPipe) &&
@@ -1794,8 +1748,8 @@ static bool InitCompute() {
     }
 
     // (+ 2 a 2 + 1: vazby 15, 16 a 17, LightHistoryFix; + 2 a 2 + 1: vazby 18, 19 a 20, metoda 1)
-    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + 2 + 2 + 2},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8 + 4 + 2 + 2 + 1 + 2 + 1 + 2 + (g_cfg.weaponTrail ? 2u : 0u)},
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + 2 + 2},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 7 + 4 + 2 + 1 + 2 + 1 + 2 + (g_cfg.weaponTrail ? 2u : 0u)},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     // 1 hlavni set + set 1 (MV) pro g_mvImg a 3 snapshoty FG
     VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 5, 3, ps};
@@ -2070,13 +2024,28 @@ static void DestroyHdr() {
 // na zruseny pohled, cte ji jen downsample.comp (LDR), a ten bez g_bigImg.img nebezi.
 static void DestroyBig() { DestroyOwn(g_bigImg); }
 
-// Jednorazove prikazy nedobehly (SubmitInitCmd -> VK_TIMEOUT): GPU obrazy mozna jeste pouziva - neuvolnit, jen
-// zapomenout (zustanou alokovane do konce helperu; nastava jen po minute stojici GPU).
-static void ForgetHdr() {
-    for (OwnImg* o : {&g_linImg, &g_hdrOutImg, &g_expImg}) *o = OwnImg();
+// Prikazy vytvoreni nedobehly do 60 s: GPU feature a obrazy mozna jeste pouziva. Odlozi se sem a uvolni je
+// ReleaseAbandoned, az fence techto prikazu dobehne (kdyz nedobehne, zustanou do konce helperu).
+struct Abandoned {
+    VkFence fence = VK_NULL_HANDLE;
+    NVSDK_NGX_Handle* dlss = nullptr;
+    OwnImg img[4];
+};
+static std::vector<Abandoned> g_abandoned;
+static VkFence g_initLostFence;  // fence posledniho SubmitInitCmd, ktery skoncil VK_TIMEOUT
+static void AbandonInit(NVSDK_NGX_Handle* dlss) {
+    Abandoned a;
+    a.fence = g_initLostFence;
+    a.dlss = dlss;
+    int n = 0;
+    for (OwnImg* o : {&g_linImg, &g_hdrOutImg, &g_expImg, &g_bigImg}) {
+        a.img[n++] = *o;
+        *o = OwnImg();
+    }
     g_hdrImgOk = false;
+    g_abandoned.push_back(a);
+    Log("DLSS / FSR: feature a obrazy nedobehlych prikazu zustavaji v pameti, uvolni se, az je GPU dokonci");
 }
-static ULONGLONG g_dlssRetryAt;  // DLSS feature nedobehla na GPU (pomale PC): novy pokus (BridgeMessage), 0 = zadny
 
 // Obrazy a pohledy zavisle na rozliseni + DLSS feature. Volat jen kdyz GPU nic nezpracovava.
 // Poradi: nejdriv feature (muze odkazovat na pameti obrazu jen behem vyhodnoceni, ale uvolnit ji pred nimi),
@@ -2088,14 +2057,13 @@ static void DestroySized() {
     ReleaseFsr();
     DestroyHdr();
     DestroyBig();
-    for (OwnImg* o : {&g_mvImg, &g_outImg, &g_sharpImg, &g_depthImg, &g_reactImg, &g_vmPrev[0], &g_vmPrev[1],
+    for (OwnImg* o : {&g_mvImg, &g_outImg, &g_sharpImg, &g_depthImg, &g_reactImg,
                       &g_lightImg[0], &g_lightImg[1], &g_lightBlkImg, &g_light2Img[0], &g_light2Img[1], &g_light2BlkImg,
                       &g_demImg[0], &g_demImg[1], &g_wtImg[0], &g_wtImg[1]})
         DestroyOwn(*o);
     if (g_demOk) g_demPending = true;  // vazby 21 a 22: obrazy znovu pri dalsim pouziti (nova velikost)
     g_demOk = false;
-    g_vmPrevOk = g_vmPrevValid = false;  // vazby 13 a 14 ted ukazuji na zrusene pohledy
-    g_lightOk = g_lightValid = false;    // vazby 15 az 17 taky
+    g_lightOk = g_lightValid = false;    // vazby 15 az 17 ted ukazuji na zrusene pohledy
     g_light2Ok = g_light2Valid = false;  // vazby 18 az 20 taky
     g_wtOk = g_wtValid = false;          // vazba 23 taky
     StabViewsGone();
@@ -2205,12 +2173,14 @@ static bool CreateSized() {
                                    {VK_NULL_HANDLE, g_mvImg.view, VK_IMAGE_LAYOUT_GENERAL},
                                    {VK_NULL_HANDLE, g_outImg.view, VK_IMAGE_LAYOUT_GENERAL},
                                    {VK_NULL_HANDLE, g_sharpImg.view, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet wr[5];
+    VkWriteDescriptorSet wr[4];
+    uint32_t nWr = 0;
     for (uint32_t i = 0; i < 5; ++i) {
-        wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, i, 0, 1,
-                 i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i]};
+        if (i == 2) continue;  // MV jsou v samostatne sade (niz)
+        wr[nWr++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, i, 0, 1,
+                     i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i]};
     }
-    vk.vkUpdateDescriptorSets(g_dev, 5, wr, 0, nullptr);
+    vk.vkUpdateDescriptorSets(g_dev, nWr, wr, 0, nullptr);
     {
         VkWriteDescriptorSet mw = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_mvSet, 0, 0, 1,
                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[2]};
@@ -2227,9 +2197,8 @@ static bool CreateSized() {
     // v ProcessFrame) - vychozi nastaveni je nepouziva (1440p: ~18 MB VRAM)
     g_depthPending = g_depthFmtOk;
     g_reactPending = g_reactFmtOk;
-    g_vmPrevPending = g_depthFmtOk && g_cfg.vmCheck != 0;
-    g_lightPending = g_lightPipeOk && g_cfg.lightFix != 0 && g_cfg.lightMethod != 1;
-    g_light2Pending = g_light2PipeOk && ((g_cfg.lightFix != 0 && g_cfg.lightMethod != 0) || g_cfg.lightMeasure);
+    g_lightPending = g_lightPipeOk && g_cfg.lightFix != 0;
+    g_light2Pending = g_light2PipeOk && g_cfg.lightFix != 0;
     g_demPending = g_demPipeOk && g_cfg.lightDemod && g_cfg.lightFix != 0;
     g_wtPending = g_wtPipeOk && g_cfg.weaponTrail != 0;
     return true;
@@ -2281,7 +2250,7 @@ static void EnsureDemImg() {
         g_cfg.demodRadius * 8);
 }
 
-// [dlaa] LightHistoryMethod=1: 3 obrazy RGBA16F po bloku 8 x 8 px velikosti vstupu (2x stav light2.comp, bloky
+// [dlaa] LightHistoryFix metoda 1: 3 obrazy RGBA16F po bloku 8 x 8 px velikosti vstupu (2x stav light2.comp, bloky
 // snimku). GPU v klidu.
 static void EnsureLight2Img() {
     g_light2Pending = false;
@@ -2345,32 +2314,6 @@ static void EnsureLightImg() {
     Log("LightHistoryFix: 3 obrazy RGBA16F %ux%u (bloky 8x8 px: 2x stav, jas bloku) vytvoreny", gw, gh);
 }
 
-// Mereni MV zbrane (ViewmodelCheck): 2 obrazy R32F velikosti vstupu (jas minuleho snimku). GPU v klidu.
-static void EnsureVmPrev() {
-    g_vmPrevPending = false;
-    bool ok = true;
-    for (OwnImg& o : g_vmPrev)
-        ok = ok && MakeOwnImage(o, kDepthFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, g_inW, g_inH);
-    if (!ok) {
-        for (OwnImg& o : g_vmPrev) DestroyOwn(o);
-        Log("WARN: obrazy pro mereni MV zbrane nejdou vytvorit - ViewmodelCheck nepobezi");
-        return;
-    }
-    VkDescriptorImageInfo si[2] = {{g_sampler, g_vmPrev[0].view, VK_IMAGE_LAYOUT_GENERAL},
-                                   {g_sampler, g_vmPrev[1].view, VK_IMAGE_LAYOUT_GENERAL}};
-    VkDescriptorImageInfo wi[2] = {{VK_NULL_HANDLE, g_vmPrev[0].view, VK_IMAGE_LAYOUT_GENERAL},
-                                   {VK_NULL_HANDLE, g_vmPrev[1].view, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 13, 0, 2,
-                                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, si},
-                                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 14, 0, 2,
-                                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, wi}};
-    vk.vkUpdateDescriptorSets(g_dev, 2, w, 0, nullptr);
-    g_vmPrevOk = true;
-    g_vmPrevValid = false;
-    g_vmPrevInit = true;  // prvni snimek: prechod z UNDEFINED
-    Log("mereni MV zbrane (ViewmodelCheck): 2 obrazy R32F %ux%u vytvoreny", g_inW, g_inH);
-}
-
 // Hloubka pro DLSS (DepthMode 1, 2), R32F velikosti vstupu; nefatalni - bez ni jen DepthMode 0. Volat jen s GPU
 // v klidu (meni descriptor set).
 static void EnsureDepthImg() {
@@ -2415,7 +2358,7 @@ static void EnsureReactImg() {
 // na pomalem PC pri nacitani muze GPU stat dlouho, skutecne zaseknuti konci ztratou zarizeni). VK_TIMEOUT = GPU
 // prikazy mozna jeste zpracovava: g_initCmd a g_initFence se uz nikdy znovu nepouziji (reset bufferu v behu je
 // neplatne pouziti Vulkanu) - nahradi je nove a stare zustanou alokovane do konce helperu. Volajici pak nesmi rusit
-// nic, na co prikazy odkazuji (SubmitInitAbandoned), a selhani neni trvale.
+// nic, na co prikazy odkazuji (odlozi to AbandonInit), a selhani neni trvale.
 static VkResult SubmitInitCmd() {
     BusyScope busy("(odeslani jednorazovych prikazu)");
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -2439,7 +2382,8 @@ static VkResult SubmitInitCmd() {
         VkFence nf = VK_NULL_HANDLE;
         const bool ok = vk.vkAllocateCommandBuffers(g_dev, &cai, &nc) == VK_SUCCESS &&
                         vk.vkCreateFence(g_dev, &fci, nullptr, &nf) == VK_SUCCESS;
-        // Stary buffer a fence se nikdy neuvolni ani nepouziji (GPU je mozna jeste zpracovava)
+        // Stary buffer a fence se nikdy neuvolni ani nepouziji (GPU je mozna jeste zpracovava), jen se ceka na fence
+        g_initLostFence = g_initFence;
         if (ok) {
             g_initCmd = nc;
             g_initFence = nf;
@@ -2507,7 +2451,7 @@ static bool EnsureHdr(uint32_t outW, uint32_t outH) {
     vk.vkEndCommandBuffer(g_initCmd);
     VkResult vr = SubmitInitCmd();
     if (vr != VK_SUCCESS) {
-        if (vr == VK_TIMEOUT) ForgetHdr();  // GPU je mozna jeste pouziva
+        if (vr == VK_TIMEOUT) AbandonInit(nullptr);  // GPU je mozna jeste pouziva
         else DestroyHdr();
         return Log("vstup HDR: priprava obrazu expozice selhala (%d)", vr), false;
     }
@@ -2617,8 +2561,6 @@ static void CollectObjStats(int s) {
         g_vmPx += v[6 * kObjStatBuckets + i];
         g_vmAcc += v[7 * kObjStatBuckets + i];
         g_vmMv += v[8 * kObjStatBuckets + i];
-        g_vmE1 += v[9 * kObjStatBuckets + i];
-        g_vmE0 += v[10 * kObjStatBuckets + i];
     }
     ++g_objFrames;
 }
@@ -2696,13 +2638,13 @@ static void CollectLight2Stats(int s) {
     }
 }
 
-// Statistika light2.comp za interval (~5 s): zastaralost vystupu DLSS (i bez opravy s LightHistoryMeasure=1).
+// Statistika light2.comp za interval (~5 s): zastaralost vystupu DLSS.
 static void Light2StatsFlush() {
     if (g_l2Frames)
-        Log("zastarala historie (LightHistoryFix=%d, metoda %d): snimku %u, vystup jasnejsi nez okoli vstupu %.2f %% bloku "
+        Log("zastarala historie (LightHistoryFix=%d, metoda 2): snimku %u, vystup jasnejsi nez okoli vstupu %.2f %% bloku "
             "(max snimku %.1f %%), prumer +%.4f log2, tmavsi %.2f %% bloku, prumer -%.4f log2; oznaceno snimku %u, MV mimo "
             "obraz prumer %.2f %% pixelu, max %.2f %%, snimku s oznacenim %.1f %%, plosna zmena %u snimku",
-            g_cfg.lightFix, g_cfg.lightMethod, g_l2Frames, g_l2Blk ? 100.0 * (double)g_l2Exc / (double)g_l2Blk : 0.0,
+            g_cfg.lightFix, g_l2Frames, g_l2Blk ? 100.0 * (double)g_l2Exc / (double)g_l2Blk : 0.0,
             g_l2ExcMaxPm * 0.1, g_l2Blk ? (double)g_l2SumE / 1024.0 / (double)g_l2Blk : 0.0,
             g_l2Blk ? 100.0 * (double)g_l2Dfc / (double)g_l2Blk : 0.0,
             g_l2Blk ? (double)g_l2SumD / 1024.0 / (double)g_l2Blk : 0.0, g_l2MarkFrames,
@@ -2758,7 +2700,7 @@ static void ObjStatsFlush() {
                      (double)g_objValRej / f);
         else if (g_sh->objMvMode & BMSD_OBJMV_VALIDATE)
             snprintf(val, sizeof val, "; validace: zadny pixel statickeho objektu");
-        Log("MV objektu: snimku %u, prijato %.0f px/snimek, odmitnuto hloubkou %.0f px/snimek (tolerance %g)%s",
+        Log("MV objektu: merenych snimku %u, prijato %.0f px/snimek, odmitnuto hloubkou %.0f px/snimek (tolerance %g)%s",
             g_objFrames, (double)g_objAcc / f, (double)g_objRej / f, g_objTolLogged, val);
         g_sh->objMvStatFrames = g_objFrames;
         g_sh->objMvStatAccepted = (float)((double)g_objAcc / f);
@@ -2771,15 +2713,10 @@ static void ObjStatsFlush() {
     }
     if (g_objFrames && g_vmPx) {
         const double f = (double)g_objFrames;
-        char ph[160] = "";
-        if (g_vmPrevOk && g_vmAcc)
-            snprintf(ph, sizeof ph, "; fotometricka chyba minuleho snimku: s MV zbrane %.4f, s MV 0 %.4f (pomer %.2f)",
-                     (double)g_vmE1 / 1024.0 / (double)g_vmAcc, (double)g_vmE0 / 1024.0 / (double)g_vmAcc,
-                     g_vmE0 ? (double)g_vmE1 / (double)g_vmE0 : 0.0);
-        Log("MV zbrane: %.0f px/snimek, z toho s MV objektu %.1f %%, |MV| prumer %.3f px%s", (double)g_vmPx / f,
-            100.0 * (double)g_vmAcc / (double)g_vmPx, g_vmAcc ? (double)g_vmMv / 256.0 / (double)g_vmAcc : 0.0, ph);
+        Log("MV zbrane: %.0f px/snimek, z toho s MV objektu %.1f %%, |MV| prumer %.3f px", (double)g_vmPx / f,
+            100.0 * (double)g_vmAcc / (double)g_vmPx, g_vmAcc ? (double)g_vmMv / 256.0 / (double)g_vmAcc : 0.0);
     }
-    g_vmPx = g_vmAcc = g_vmMv = g_vmE1 = g_vmE0 = 0;
+    g_vmPx = g_vmAcc = g_vmMv = 0;
     g_objAcc = g_objRej = g_objValN = g_objValSum = g_objValRej = 0;
     g_objValMax = g_objFrames = 0;
 }
@@ -2805,7 +2742,7 @@ static void TimingFlush(bool force) {
     }
     if (g_profN) {
         const double f = 1.0 / g_profN;
-        Log("profil GPU helperu: predzprac %.2f, %s %.2f, zmenseni %.2f, dozprac %.2f, snapshot FG %.2f, kopie %.2f, "
+        Log("profil GPU helperu: predzprac %.2f, %s %.2f, zmenseni %.2f, dozprac %.2f, stabilizator + snapshot FG %.2f, kopie %.2f, "
             "celkem %.2f ms (max %.2f, snimku %u)",
             g_profMs[0] * f, g_upActive == BMSD_UPSCALER_FSR ? "fsr" : "dlss", g_profMs[1] * f, g_profMs[2] * f,
             g_profMs[3] * f, g_profMs[4] * f, g_profMs[5] * f, g_profMs[6] * f, g_profMax, g_profN);
@@ -3159,8 +3096,8 @@ static void AsyncDrop(const char* why) {
 // tak jde vetvi DLAA (alfa / RCAS) bez zmenseni. V casti B se nesupersampluje (S se bere jako 1).
 // Vola se pri importu, zmene presetu, vstupu, S nebo renderu (proxy ceka, frameValue = 0) a pri fallbacku po selhanem
 // vyhodnoceni; GPU nic nezpracovava. Obrazy velikosti vystupu (g_hdrOutImg, g_bigImg) si prizpusobi samo. Kdyz S > 1
-// nejde (zadny rezim, obraz, vytvoreni), bezi S = 1: DLSS trvale nedostupne (g_dlaaBroken) je jen kdyz selze S = 1
-// s plnym vstupem. Selhani v casti B trvale neni (SubFail).
+// nejde (zadny rezim, obraz, vytvoreni), bezi S = 1: DLSS nedostupne (g_dlaaBroken; docasne DlssTempFail, trvale
+// DlaaFail) je jen kdyz selze S = 1 s plnym vstupem. Selhani v casti B se resi zvlast (SubFail).
 static void CreateDlss(float tryScale) {
     // g_dlssPreset a g_dlssInputMode (pozadavek) nastavil CreateUpscaler
     g_hdrMode = BMSD_INPUT_LDR;
@@ -3173,11 +3110,15 @@ static void CreateDlss(float tryScale) {
     const bool sub = g_rW != g_w || g_rH != g_h;  // cast B
     if (!g_ownOk) {
         if (sub) return SubFail("chybi compute shader nebo vlastni obrazy (viz vyse)");  // netrvale, viz SubFail
-        return DlaaFail("chybi compute shader nebo vlastni obrazy (viz vyse)");
+        if (!g_computeOk || !FormatHas(g_depthFmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            return DlaaFail("chybi compute shader nebo vlastni obrazy (viz vyse)");
+        return DlssTempFail("chybi vlastni obrazy (viz vyse)");
     }
     if (g_rW < 32 || g_rH < 32) {
         if (sub) return SubFail("vstup je pro DLSS moc maly");
-        return DlaaFail("rozliseni %ux%u je pro DLSS moc male", g_rW, g_rH);
+        DlaaFail("rozliseni %ux%u je pro DLSS moc male", g_rW, g_rH);
+        g_dlssTemp = true;  // bez casovace: znovu az pri importu (jine rozliseni) nebo zmene v menu
+        return;
     }
 
     const uint32_t wantMode =
@@ -3208,6 +3149,7 @@ static void CreateDlss(float tryScale) {
     NVSDK_NGX_Result r = NVSDK_NGX_Result_Fail;
     uint32_t mode = wantMode, outW = g_w, outH = g_h;
     int32_t perf = NVSDK_NGX_PerfQuality_Value_DLAA;
+    const bool testFail = !g_job.dlss && DlssTestCreateFail();
     for (;;) {
         const bool up = scale > 1.0f;   // vystup DLSS != finalni obraz: obrazy velikosti vystupu + zmenseni
         const bool modeUp = up || sub;  // vstup != vystup: rezim podle pomeru misto DLAA
@@ -3286,6 +3228,8 @@ static void CreateDlss(float tryScale) {
                 g_dlss = pre;
                 r = NVSDK_NGX_Result_Success;
                 adoptMs = preMs;
+            } else if (testFail) {
+                r = NVSDK_NGX_Result_FAIL_OutOfGPUMemory;
             } else {
                 const bool fd = FeatureDelayBegin("DLSS feature");
                 r = NGX_VULKAN_CREATE_DLSS_EXT1(g_dev, g_initCmd, 1, 1, &g_dlss, g_ngxParams, &cp);
@@ -3308,7 +3252,8 @@ static void CreateDlss(float tryScale) {
             if (sub)  // cast B: netrvale (zadne DlaaFail), viz SubFail
                 return SubFail("vytvoreni DLSS feature (%s) -> %ux%u selhalo: %s", PerfName(perf), outW, outH,
                                NgxStr(r).c_str());
-            return DlaaFail("vytvoreni DLSS feature %ux%u selhalo: %s", g_rW, g_rH, NgxStr(r).c_str());
+            if (NgxFinal(r)) return DlaaFail("vytvoreni DLSS feature %ux%u selhalo: %s", g_rW, g_rH, NgxStr(r).c_str());
+            return DlssTempFail("vytvoreni DLSS feature %ux%u selhalo: %s", g_rW, g_rH, NgxStr(r).c_str());
         }
         upWhy = std::string("vytvoreni DLSS feature (") + PerfName(perf) + ") " + std::to_string(g_rW) + "x" +
                 std::to_string(g_rH) + " -> " + std::to_string(outW) + "x" + std::to_string(outH) +
@@ -3320,23 +3265,19 @@ static void CreateDlss(float tryScale) {
     QueryPerformanceCounter(&t1);
     if (vr == VK_TIMEOUT) {
         // Pomale GPU (napr. strankovani VRAM pri nacitani): prikazy pro vytvoreni mozna jeste bezi - feature ani obrazy
-        // nerusit (zustanou alokovane), nic neni trvale nedostupne. Novy pokus za 15 s (BridgeMessage -> RecreateDlss).
+        // nerusit (AbandonInit), nic neni trvale nedostupne: nahradni upscaler a novy pokus jako po jine docasne chybe.
+        AbandonInit(g_dlss);
         g_dlss = nullptr;
-        g_bigImg = OwnImg();
-        ForgetHdr();
-        g_dlssRetryAt = GetTickCount64() + 15000;
-        char msg[200];
-        snprintf(msg, sizeof msg, "vytvoreni DLSS nedobehlo na GPU do 60 s (pomale PC?) - novy pokus za 15 s");
-        Log("%s", msg);
-        SetHelperMsg(msg);
-        return;
+        if (g_fatal) return;  // novy prikazovy buffer nejde vytvorit: helper konci
+        return DlssTempFail("vytvoreni DLSS nedobehlo na GPU do 60 s (pomale PC?)");
     }
     if (vr != VK_SUCCESS) {
         ReleaseDlss();
         DestroyBig();
         DestroyHdr();
         if (sub) return SubFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);  // netrvale, viz SubFail
-        return DlaaFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);
+        if (vr == VK_ERROR_DEVICE_LOST) return DlaaFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);
+        return DlssTempFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);
     }
     // Obrazy, ktere tato konfigurace nepotrebuje (GPU stoji): RGBA16F pri LDR, RGBA8 vystupu mimo S > 1 s LDR
     if (!FpPath(mode) && !enc) DestroyHdr();
@@ -3349,6 +3290,7 @@ static void CreateDlss(float tryScale) {
     g_perfQuality = perf;
     g_dlssFresh = true;
     g_dlaaFrames = 0;
+    g_dlssEvalFails = 0;
     const double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpf.QuadPart;
     char adoptNote[80] = "";  // feature z pracovniho vlakna: cas = jen prevzeti, tvorba zvlast
     if (adoptMs >= 0.0) snprintf(adoptNote, sizeof adoptNote, " (prevzata z tvorby na pozadi, tvorba %.0f ms)", adoptMs);
@@ -3859,8 +3801,9 @@ static void NoUpscaler(const char* msg) {
 }
 
 // Upscaler podle pozadavku proxy (BmsdShared::upscaler): vytvori DLSS feature nebo FSR kontext. Poradi pri selhani:
-// pozadovany -> DLSS -> FSR. Z DLSS se na FSR prechazi jen kdyz je DLSS trvale nedostupne (g_dlaaBroken, napr. GPU
-// bez DLSS); netrvale selhani DLSS (cast B, SubFail) zustava jako dosud (proxy nic nedela, roztahuje engine).
+// pozadovany -> DLSS -> FSR. Z DLSS se na FSR prechazi jen kdyz je DLSS nedostupne (g_dlaaBroken: trvale, napr. GPU
+// bez DLSS, nebo do dalsiho pokusu); netrvale selhani DLSS (cast B, SubFail) zustava jako dosud (proxy nic nedela,
+// roztahuje engine).
 // XeSS zatim neni (bere se jako nedostupny). Vola se misto CreateDlss: import, zmena presetu / vstupu / S / renderu /
 // upscaleru, fallback po selhanem vyhodnoceni. GPU nic nezpracovava, zadna feature ani kontext neexistuje.
 // fixed = pozadavek prijaty drive (vymena po tvorbe na pozadi); nullptr = aktualni pozadavek ze sdilene pameti.
@@ -3920,7 +3863,9 @@ static void CreateUpscalerImpl(float tryScale, const UpReq* fixed) {
         if (s_loggedAuto != g_upActive) {
             s_loggedAuto = g_upActive;
             Log("upscaler: auto -> %s%s", g_upActive == BMSD_UPSCALER_FSR ? g_fsrVersionName.c_str() : "DLSS",
-                g_upActive == BMSD_UPSCALER_FSR ? " (DLSS na tomto systemu neni k dispozici)" : "");
+                g_upActive != BMSD_UPSCALER_FSR ? ""
+                : g_dlssTemp                    ? " (DLSS docasne nejde, viz vyse)"
+                                                : " (DLSS na tomto systemu neni k dispozici)");
         }
         if (!strncmp(g_sh->helperMsg, "upscaler ", 9)) SetHelperMsg("");  // hlaska z drivejsi vyslovne volby uz neplati
         return;
@@ -3948,6 +3893,14 @@ static void CreateUpscalerImpl(float tryScale, const UpReq* fixed) {
 static void CreateUpscaler(float tryScale, const UpReq* fixed = nullptr) {
     CreateUpscalerImpl(tryScale, fixed);
     AsyncDrop("pri tvorbe se nepouzil");
+    if (g_dlssReviving) {  // (neuspech uz zapsal a priznak shodil DlssTempFail)
+        g_dlssReviving = false;
+        if (g_upActive == BMSD_UPSCALER_DLSS) {
+            Log("DLSS: novy pokus vysel - DLSS zase bezi");
+            // duvod selhani uz neplati (krome "vystup DLSS ... nejde - bezi 1.0x" z teto tvorby)
+            if (strncmp(g_sh->helperMsg, "vystup DLSS ", 12)) SetHelperMsg("");
+        }
+    }
 }
 
 // Pred zmenou feature nebo obrazu: dobehnout vlastni praci na GPU s limitem (kGpuTimeoutNs), vkDeviceWaitIdle pak
@@ -3988,6 +3941,22 @@ static bool DrainGpu(const char* why) {
     return true;
 }
 
+// Uvolnit, co zbylo po prikazech nedobehlych do 60 s (AbandonInit), jakmile je GPU dokoncila. Ne behem tvorby na pozadi:
+// uvolneni feature by cekalo na zamek NGX.
+static void ReleaseAbandoned() {
+    if (g_job.state == ASYNC_RUNNING) return;
+    for (const Abandoned& a : g_abandoned)
+        if (vk.vkWaitForFences(g_dev, 1, &a.fence, VK_TRUE, 0) != VK_SUCCESS) return;
+    BusyScope busy;
+    if (!DrainGpu("uklid po nedobehle tvorbe DLSS")) return;
+    for (Abandoned& a : g_abandoned) {
+        if (a.dlss) NVSDK_NGX_VULKAN_ReleaseFeature(a.dlss);
+        for (OwnImg& o : a.img) DestroyOwn(o);
+    }
+    Log("DLSS / FSR: GPU nedobehle prikazy dokoncila - ponechane feature a obrazy uvolneny (%u)", (unsigned)g_abandoned.size());
+    g_abandoned.clear();
+}
+
 // ---------------------------------------------------------------------------
 // Tvorba na pozadi: pracovni vlakno, planovani, vymena (popis u UpReq / AsyncJob vyse)
 // ---------------------------------------------------------------------------
@@ -4017,7 +3986,9 @@ static DWORD WINAPI AsyncProc(void*) {
         NVSDK_NGX_Handle* h = nullptr;
         LARGE_INTEGER n0, n1;
         QueryPerformanceCounter(&n0);
-        g_job.ngxRes = NGX_VULKAN_CREATE_DLSS_EXT1(g_dev, g_asyncCmd, 1, 1, &h, g_asyncParams, &g_job.cp);
+        g_job.ngxRes = DlssTestCreateFail()
+                           ? NVSDK_NGX_Result_FAIL_OutOfGPUMemory
+                           : NGX_VULKAN_CREATE_DLSS_EXT1(g_dev, g_asyncCmd, 1, 1, &h, g_asyncParams, &g_job.cp);
         CreateWindowLeave(0);
         if (fd) FeatureDelayEnd("DLSS feature");
         QueryPerformanceCounter(&n1);
@@ -4268,9 +4239,16 @@ static void AsyncCollect() {
     g_job.state = ASYNC_READY;
     if (g_job.kind == BMSD_UPSCALER_DLSS) {
         if (g_job.lost) {
-            g_asyncBroken = true;  // jeho command buffer a fence se uz nesmi znovu pouzit
+            // Command buffer a fence se uz nesmi znovu pouzit (AsyncPrepare vytvori nove); feature uvolni ReleaseAbandoned
+            Abandoned a;
+            a.fence = g_asyncFence;
+            a.dlss = g_job.dlss;
+            g_abandoned.push_back(a);
+            g_job.dlss = nullptr;
+            g_asyncFence = VK_NULL_HANDLE;
+            g_asyncCmd = VK_NULL_HANDLE;
             Log("WARN: tvorba na pozadi: prikazy vytvoreni DLSS nedobehly na GPU do 60 s (pomale PC?) - feature se "
-                "nepouzije, dalsi zmeny feature na hlavnim vlakne");
+                "nepouzije a uvolni se, az je GPU dokonci");
         } else if (g_job.dlss && g_job.vkRes == VK_SUCCESS) {
             Log("tvorba na pozadi: DLSS feature hotova za %.0f ms (pracovni vlakno; volani NGX %.1f ms, prikazy "
                 "vytvoreni na GPU %.1f ms)",
@@ -4279,12 +4257,12 @@ static void AsyncCollect() {
             // Behem tvorby existovala i dosavadni feature / kontext (dve soucasne): nedostatek VRAM tu muze nastat, i kdyz
             // obvykla tvorba (nejdriv uvolnit dosavadni, pak vytvorit) projde
             Log("tvorba na pozadi: vytvoreni DLSS feature selhalo za %.0f ms (%s, VkResult %d)%s - behem tvorby "
-                "existovaly dve feature / kontexty soucasne (dosavadni i nova); pri vymene nasleduje obvykla tvorba "
-                "(nejdriv se uvolni dosavadni)",
+                "existovaly dve feature / kontexty soucasne (dosavadni i nova)%s",
                 g_job.ms, NgxStr(g_job.ngxRes).c_str(), (int)g_job.vkRes,
                 g_job.ngxRes == NVSDK_NGX_Result_FAIL_OutOfGPUMemory || g_job.vkRes == VK_ERROR_OUT_OF_DEVICE_MEMORY
                     ? " - nedostatek VRAM"
-                    : "");
+                    : "",
+                g_dlssReviving ? "" : "; pri vymene nasleduje obvykla tvorba (nejdriv se uvolni dosavadni)");
         }
     } else if (g_job.fsr) {
         Log("tvorba na pozadi: FSR kontext hotov za %.0f ms (pracovni vlakno%s; volani ffx %.1f ms)", g_job.ms,
@@ -4354,7 +4332,7 @@ static int AsyncExit(int code, DWORD ms) {
 static bool AsyncStart(const UpReq& rq) {
     if (!g_cfg.asyncCreate || g_asyncBroken || g_job.state != ASYNC_IDLE) return false;
     const bool running = (g_dlss && !g_dlaaBroken) || (g_fsr && !g_fsrBroken);
-    if (!running || !g_ownOk || g_dlssRetryAt || rq.renderW != g_rReqW || rq.renderH != g_rReqH) return false;
+    if (!running || !g_ownOk || rq.renderW != g_rReqW || rq.renderH != g_rReqH) return false;
     AsyncJob j;
     j.req = rq;
     if (!AsyncPlan(rq, j)) return false;
@@ -4462,6 +4440,21 @@ static bool AsyncApply() {
         return true;
     }
     const bool have = (g_job.dlss && g_job.vkRes == VK_SUCCESS && !g_job.lost) || g_job.fsr;
+    if (!have && g_dlssReviving && g_job.kind == BMSD_UPSCALER_DLSS && SanitizeScale(cur.outScale) == 1.0f) {
+        // Novy pokus po docasnem selhani nevysel: nahradni upscaler nechat bezet, obvykla tvorba na hlavnim vlakne by ho
+        // jen zbytecne prerusila. (S > 1 jde dal obvykle, jen tak muze prejit na 1.0x.)
+        const bool forever = g_job.vkRes == VK_ERROR_DEVICE_LOST || (!g_job.dlss && NgxFinal(g_job.ngxRes));
+        if (g_job.dlss && !DrainGpu("zruseni nepovedene DLSS feature")) return true;
+        AsyncDrop("novy pokus nevysel");
+        if (forever) {  // (ne DlaaFail: dlaaStatus = -1 by u beziciho FSR vypnul jitter)
+            g_dlaaBroken = true;
+            g_dlssReviving = false;
+            Log("DLSS: selhani je trvale - dalsi pokusy nebudou");
+        } else {
+            DlssRetryPlan();
+        }
+        return true;
+    }
     const unsigned takes = g_asyncTakes;
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
@@ -4496,6 +4489,8 @@ static void RecreateDlss() {
         g_fsrSuspended = false;
         Log("FSR: po selhani vyhodnoceni (%d/%d) zkousim znovu pri teto zmene", g_fsrEvalFails, kFsrMaxEvalFails);
     }
+    if (ups != g_upReqRaw || upv != g_upReqValid || p != g_dlssPreset)
+        DlssRetryNow("zmena upscaleru nebo presetu", DlssWanted(ups, upv));
     if (g_sh->upscaler != g_upReqRaw || g_sh->upscalerValid != g_upReqValid)
         Log("zmena upscaleru: %s -> %s (bezel %s)", g_upReqValid ? UpscalerName(g_upReqRaw) : "DLSS (bez volby)",
             g_sh->upscalerValid ? UpscalerName(g_sh->upscaler) : "DLSS (bez volby)", UpscalerName(g_upActive));
@@ -4543,6 +4538,21 @@ static void RecreateDlss() {
     ReleaseDlss();
     ReleaseFsr();
     CreateUpscaler(g_outScaleReq);
+}
+
+// Casovany pokus po docasnem selhani DLSS (BridgeMessage, g_dlssReviveAt). S bezicim FSR se tvori na pozadi. Chybi-li
+// vlastni obrazy (CreateSized pri importu selhalo), nebezi nic: nejdriv je zkusit vytvorit, pak pozadovany upscaler.
+static void DlssTimedRetry() {
+    g_dlssReviveAt = 0;
+    g_dlaaBroken = g_dlssTemp = false;
+    g_dlssReviving = DlssWanted(g_upReqRaw, g_upReqValid);
+    Log("%s: novy pokus %d/3 po docasnem selhani", g_dlssReviving ? "DLSS" : "obrazy upscaleru", g_dlssFails);
+    if (!g_ownOk && g_computeOk) {
+        BusyScope busy;
+        if (!DrainGpu("novy pokus o obrazy upscaleru")) return;
+        if (!CreateSized()) DestroySized();
+    }
+    RecreateDlss();
 }
 
 // Vyhodnoceni DLSS pri S > 1 selhalo (ProcessFrame, snimek uz odeslan jako kopie): bez supersamplingu dal.
@@ -4612,8 +4622,9 @@ static void FsrEvalFail() {
     CreateUpscaler(g_outScaleReq);
 }
 
-// Vyhodnoceni DLSS selhalo (S = 1, cast A; snimek uz odesel jako kopie, DlaaFail uz DLSS trvale vypnulo): feature
-// uvolnit (nedrzet VRAM) a zkusit FSR, symetricky s FsrEvalFail (D1). CreateUpscaler pri g_dlaaBroken DLSS preskoci.
+// Vyhodnoceni DLSS selhalo trikrat za sebou (S = 1, cast A; snimek uz odesel jako kopie, DlssTempFail uz DLSS vypnul
+// a naplanoval novy pokus): feature uvolnit (nedrzet VRAM) a zkusit FSR, symetricky s FsrEvalFail (D1). CreateUpscaler
+// pri g_dlaaBroken DLSS preskoci.
 static void DlssEvalFail() {
     BusyScope busy;
     AsyncSettle("DLSS selhalo");
@@ -4627,16 +4638,9 @@ static bool ImportResources() {
     BusyScope busy;
     AsyncSettle("reimport zdroju");  // CreateUpscaler nize vysledek prevezme (stejne rozmery) nebo zahodi
     if (!DrainGpu("reimport zdroju")) return false;
-    {  // test pomaleho importu (proxy na nej nesmi blokovat hru ani most vypnout): BMS_DLSS_TEST_SLOWIMPORT=ms
-        static int s_slow = -1;
-        if (s_slow < 0) {
-            wchar_t t[16] = L"";
-            s_slow = GetEnvironmentVariableW(L"BMS_DLSS_TEST_SLOWIMPORT", t, 16) ? _wtoi(t) : 0;
-        }
-        if (s_slow > 0) {
-            Log("test: BMS_DLSS_TEST_SLOWIMPORT - import pozdrzen o %d ms", s_slow);
-            Sleep((DWORD)s_slow);
-        }
+    if (!g_abandoned.empty()) {  // pamet nedobehle tvorby vratit driv, nez vzniknou nove obrazy
+        ReleaseAbandoned();
+        if (g_fatal) return false;
     }
     TimingCollectAll();  // casy dosavadni feature (pred vynulovanim fence)
     // Po vkDeviceWaitIdle jsou pouzite fence signalizovane: vynulovat, jinak by je dalsi
@@ -4733,6 +4737,8 @@ static bool ImportResources() {
         Log("zmena vystupu DLSS: pozadovano %sx -> %sx", ScaleStr(SanitizeScale(g_outScaleReq)).c_str(),
             ScaleStr(SanitizeScale(g_sh->outScale)).c_str());
     g_outScaleReq = g_sh->outScale;
+    DlssRetryNow("import obrazu", DlssWanted(g_sh->upscaler, g_sh->upscalerValid));
+    g_fsrSuspended = false;  // i FSR po docasnem selhani zkusit znovu
     CreateUpscaler(g_outScaleReq);
     return true;
 }
@@ -4842,10 +4848,9 @@ struct MvPush {  // musi odpovidat bloku push_constant v mv.comp (std430)
     uint32_t objMode;   // BMSD_OBJMV_* (0 = OBJMV_IN necist)
     float objTol;
     uint32_t statBase;  // zacatek pocitadel slotu v bufferu (pocet uint)
-    float prevJitter[2];  // jitter minuleho snimku (ViewmodelCheck)
-    uint32_t vmCheck;     // bit 0 = zapsat jas do vazby 14[bit 2], bit 1 = cist minuly z 13[bit 2 ^ 1]
+    uint32_t vmCheck;   // priznaky (bity 3 az 8), viz mv.comp
 };
-static_assert(sizeof(MvPush) == 116, "MvPush");
+static_assert(sizeof(MvPush) == 108, "MvPush");
 
 struct DownPush {  // musi odpovidat bloku push_constant v downsample.comp (std430)
     float ratio[2];    // velikost vystupu DLSS / finalni velikost po osach
@@ -5338,6 +5343,8 @@ static VkImage StabPass(VkCommandBuffer cmd, VkImage finalImg, uint64_t N, bool 
     }
     if (reset || N != g_stab.lastN + 1) g_stab.sinceReset = 0;   // strih / vynechany snimek mostu: historie neplati
     g_stab.lastN = N;
+    // Pohyb kamery: pruchod by obraz jen zkopiroval. Kruh se plni az od prvniho snimku ve stoje (sinceReset = 0).
+    if (reset) return finalImg;
     const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL, from = g_stab.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : GEN;
     VkImageMemoryBarrier b[4] = {
@@ -5583,14 +5590,13 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         const bool wantDepth = g_depthPending && dlaa && !sub && depthReq != BMSD_DEPTH_RAW;
         // LiveScreens: mv.comp cte MASK_IN z vazby 11, kterou zapisuje EnsureReactImg
         const bool wantReact = g_reactPending && dlaa && g_sh->maskDraws > 0 &&
-                               ((fsrOn ? g_cfg.reactiveFsr : g_cfg.reactiveDlss) || g_cfg.liveScreens ||
+                               ((fsrOn && g_cfg.reactiveFsr) || g_cfg.liveScreens ||
                                 g_cfg.waterDlss || g_stab.on != 0) &&
                                FullInput(BMSD_IMG_MASK_IN);
         if ((wantDepth || wantReact) && DrainGpu("novy obraz hloubky / masky")) {
             if (wantDepth) EnsureDepthImg();
             if (wantReact) EnsureReactImg();
         }
-        if (g_vmPrevPending && dlaa && DrainGpu("obrazy mereni MV zbrane")) EnsureVmPrev();
         if (g_lightPending && dlaa && !fsrOn && DrainGpu("obrazy LightHistoryFix")) EnsureLightImg();
         if (g_light2Pending && dlaa && DrainGpu("obrazy LightHistoryFix (metoda 1)")) EnsureLight2Img();
         if (g_demPending && dlaa && !fsrOn && DrainGpu("obrazy LightDemod")) EnsureDemImg();
@@ -5621,16 +5627,14 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             Log("hloubka DLSS: %s (pozadovano %s, obraz R32F neni - viz vyse)", DepthName(depthMode),
                 DepthName(depthReq));
     }
-    // Maska reaktivity (od verze 14): proxy ji v tomto snimku poslala (maskDraws > 0) a upscaler ji ma dostat
-    // ([upscale] ReactiveFsr / ReactiveDlss). Jinak presne cesta verze 13 (zadny obraz, zadny pruchod).
-    const bool maskFsr = fsrOn && g_cfg.reactiveFsr, maskDlss = !fsrOn && g_cfg.reactiveDlss;
-    const bool maskPass = dlaa && g_reactImgOk && g_sh->maskDraws > 0 && (maskFsr || maskDlss) &&
+    // Maska reaktivity (od verze 14): proxy ji v tomto snimku poslala (maskDraws > 0) a FSR ji ma dostat
+    // ([upscale] ReactiveFsr). Jinak presne cesta verze 13 (zadny obraz, zadny pruchod).
+    const bool maskPass = dlaa && fsrOn && g_cfg.reactiveFsr && g_reactImgOk && g_sh->maskDraws > 0 &&
                           FullInput(BMSD_IMG_MASK_IN);
     {
-        const int key = !dlaa || !g_sh->maskDraws ? 0 : maskPass ? (fsrOn ? 1 : 2) : (fsrOn ? 3 : 4);
+        const int key = !dlaa || !g_sh->maskDraws ? 0 : maskPass ? 1 : fsrOn ? 2 : 3;
         if (key && key != g_loggedMask) {
-            static const char* why[5] = {"", "FSR reactive%s", "DLSS Bias Current Color Mask", "FSR: vypnuto v ini (ReactiveFsr=0)",
-                                         "DLSS: vypnuto v ini (ReactiveDlss=0) nebo obraz R8 chybi"};
+            static const char* why[4] = {"", "FSR reactive%s", "FSR: vypnuto v ini (ReactiveFsr=0)", "DLSS masku nepouziva"};
             char buf[96];
             snprintf(buf, sizeof buf, why[key], g_cfg.reactiveTC ? " + transparencyAndComposition" : "");
             Log("maska reaktivity od proxy: %s (scale %g, max %g)", buf, g_cfg.reactiveScale, g_cfg.reactiveMax);
@@ -5827,9 +5831,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 lightFixNow ? "zapnuta" : "vypnuta (jen preset K)");
         }
         const bool lightAct = lightFixNow && g_lightOk && dlaa && !fsrOn && camOk && !fgCopiesMv;
-        // [dlaa] LightHistoryOldHold=1: stara metoda bezi i ve snimcich bez pohybu kamery do LightHistoryHoldMs po pohybu
+        // Stinova historie bezi i ve snimcich bez pohybu kamery do LightHistoryHoldMs po pohybu
         // (mys s nizsi frekvenci nez FPS dava snimky bez pohybu i uprostred otaceni a stav by se po 100 ms zahodil)
-        const bool lightOn = lightAct && (camMoved || (g_cfg.lightOldHold && lightInHold));
+        const bool lightOn = lightAct && (camMoved || lightInHold);
         if (lightAct && !lightOn) {
             const uint64_t nowMs = GetTickCount64();
             if (!g_lightStillMs) g_lightStillMs = nowMs;
@@ -5838,15 +5842,13 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             g_lightStillMs = 0;
         }
         if (g_lightOk && !lightAct) g_lightValid = false;  // stav minuleho snimku pak neplati
-        // [dlaa] LightHistoryMethod=1 (light2.comp): mereni po DLSS (vystup proti okoli vstupu) bezi pri pohybu kamery
+        // [dlaa] LightHistoryFix metoda 1 (light2.comp): mereni po DLSS (vystup proti vstupu) bezi pri pohybu kamery
         // a jeste LightHistoryHoldMs po nem (svetlo svitilny se za kamerou zpozduje a stopa v historii dohasina i po
         // zastaveni; mys s nizsi frekvenci nez FPS dava snimky bez pohybu i uprostred otaceni). Oznaceni (MV mimo obraz)
         // pred DLSS podle mereni minuleho snimku - jen DLSS, ne pri resetu a ne kdyz si generator snimku MV kopiruje
         // z g_mvImg. Bez pohybu a po LightHistoryHoldMs nic nebezi (zadna cena).
-        const bool light2Act = g_light2Ok && dlaa && camOk && !mvDebug && (!fsrOn || g_cfg.lightMeasure) && lightInHold &&
-                               (lightFixNow || g_cfg.lightMeasure);
-        const bool light2Mark = light2Act && lightFixNow && g_cfg.lightMethod != 0 && !fsrOn && !fgCopiesMv &&
-                                g_light2Valid && !reset;
+        const bool light2Act = g_light2Ok && dlaa && camOk && !mvDebug && !fsrOn && lightInHold && lightFixNow;
+        const bool light2Mark = light2Act && !fgCopiesMv && g_light2Valid && !reset;
         if (!light2Act) g_light2Valid = false;
         // [dlaa] WeaponTrailFix (weapontrail.comp): pozadi odkryte zpod zbrane v ruce dostane v MV pro DLSS MV mimo obraz.
         // Generator snimku znacku dostat nesmi (stejne jako u hladiny a svetla): MV se pocitaji dvakrat (waterSplit), se
@@ -5882,12 +5884,6 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         if (up && !hdr)
             pre[nPre++] = IB(g_bigImg.img, COLOR, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                              VK_IMAGE_LAYOUT_UNDEFINED, GEN);
-        const bool vmOn = g_vmPrevOk && dlaa;
-        if (vmOn)
-            for (OwnImg& o : g_vmPrev)
-                pre[nPre++] = IB(o.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT,
-                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                                 g_vmPrevInit ? VK_IMAGE_LAYOUT_UNDEFINED : GEN, GEN);
         PB(cmd, ALL, ALL, nPre, pre);
 
         // MV a linearizace jen v renderu (cast A: cely obraz; cast B: sub-rect od (0, 0) - viewport hry zacina
@@ -5903,20 +5899,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         pc.objMode = objOn ? objReq : 0u;
         pc.objTol = objTol;
         pc.statBase = (uint32_t)s * kObjStatPerSlot;
-        pc.prevJitter[0] = g_vmPrevJit[0];
-        pc.prevJitter[1] = g_vmPrevJit[1];
         pc.vmCheck = waterSplit ? 0u : thinBits;
-        if (vmOn) {
-            if (g_vmPrevW != g_rW || g_vmPrevH != g_rH) g_vmPrevValid = false;
-            pc.vmCheck |= 1u | (g_vmPrevValid && objOn ? 2u : 0u) | (g_vmParity ? 4u : 0u);
-            g_vmPrevJit[0] = g_sh->jitterX;
-            g_vmPrevJit[1] = g_sh->jitterY;
-            g_vmPrevW = g_rW;
-            g_vmPrevH = g_rH;
-            g_vmParity ^= 1u;
-            g_vmPrevValid = true;
-            g_vmPrevInit = false;
-        }
         // Zive obrazovky: maska proxy v tomto snimku prisla a nejaka v ni je (screenDraws > 0) - mv.comp ji cte z vazby 11
         if (g_cfg.liveScreens && dlaa && g_reactImgOk && g_sh->screenDraws > 0 && FullInput(BMSD_IMG_MASK_IN)) {
             pc.vmCheck |= 8u;
@@ -5936,7 +5919,11 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                     waterSplit ? " (generator snimku MV kamery: MV se pocitaji dvakrat)" : "");
             }
         }
-        if (objOn) {
+        // Pocitadla MV objektu a zbrane jsou jen pro log a zapis do pameti sdilene s CPU stoji cas (ve 4K az ~0,25 ms):
+        // staci kazdy kObjStatEvery-ty snimek, pri validaci a ladicim obrazu kazdy.
+        const bool objStatNow = objOn && (mvDebug || (objReq & BMSD_OBJMV_VALIDATE) || N % kObjStatEvery == 0);
+        if (!objStatNow) pc.vmCheck |= 32u;
+        if (objStatNow) {
             // pocitadla slotu: minula prace slotu dobehla (cekani na fence vyse) a je sectena
             memset(g_objStatPtr + (size_t)s * kObjStatPerSlot, 0, kObjStatPerSlot * sizeof(uint32_t));
             g_objSlotUsed[s] = true;
@@ -5978,9 +5965,10 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 float size[2], jitter[2], prevJitter[2];
                 float alpha, thresh, minMotion, vmDepth;
                 uint32_t flags, statBase;
-                float maxArea;
+                float maxArea, steady;
             } lp = {};
-            static_assert(sizeof lp <= 116, "LightPush");
+            lp.steady = g_cfg.lightSteady;
+            static_assert(sizeof lp <= 120, "LightPush");
             memcpy(lp.rows, pc.rows, sizeof lp.rows);
             lp.size[0] = (float)g_rW;
             lp.size[1] = (float)g_rH;
@@ -5992,8 +5980,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             lp.thresh = g_cfg.lightThresh;
             lp.minMotion = g_cfg.lightMinMotion;
             lp.vmDepth = g_cfg.viewmodelDepth;
-            lp.flags = (fresh ? 2u : 0u) | (g_lightPar ? 4u : 0u) | (g_scIn ? 8u : 0u) | 16u |
-                       (g_cfg.lightFix == 2 ? 32u : 0u);
+            lp.flags = (fresh ? 2u : 0u) | (g_lightPar ? 4u : 0u) | (g_scIn ? 8u : 0u) | 16u | 32u;
             lp.statBase = (uint32_t)s * kObjStatPerSlot;
             lp.maxArea = g_cfg.lightMaxArea * 0.01f;
             memset(g_objStatPtr + (size_t)s * kObjStatPerSlot + 11 * kObjStatBuckets, 0,
@@ -6034,7 +6021,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             static int s_loggedLight = -1;
             if (s_loggedLight != (int)waterSplit) {
                 s_loggedLight = (int)waterSplit;
-                Log("LightHistoryFix: bezi (%s)%s", g_cfg.lightFix == 2 ? "pokles i narust svetla" : "pokles svetla",
+                Log("LightHistoryFix: bezi (pokles i narust svetla)%s",
                     waterSplit ? ", generator snimku MV kamery: MV se pocitaji dvakrat" : "");
             }
         }
@@ -6048,19 +6035,13 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             l2p.prevJitter[0] = g_light2PrevJit[0];
             l2p.prevJitter[1] = g_light2PrevJit[1];
             l2p.thresh = g_cfg.lightThresh;
-            LARGE_INTEGER q;
-            QueryPerformanceCounter(&q);
-            const float dt = g_light2Qpc.QuadPart && g_light2Valid
-                                 ? (float)((q.QuadPart - g_light2Qpc.QuadPart) * 1000.0 / g_qpf.QuadPart)
-                                 : 0.0f;
-            g_light2Qpc = q;
-            l2p.latchStep = g_cfg.lightLatchMs > 0.0f && dt > 0.0f ? std::min(1.0f, dt / g_cfg.lightLatchMs) : 1.0f;
             l2p.vmDepth = g_cfg.viewmodelDepth;
-            l2p.flags = (g_light2Par ? 8u : 0u) | 16u | (g_cfg.lightFix == 2 ? 32u : 0u) | (g_scIn ? 64u : 0u) |
-                        (g_light2Valid && !reset ? 128u : 0u) | (g_cfg.lightDilate ? 256u : 0u) | (g_cfg.lightNbr == 0 ? 512u : 0u);
+            l2p.flags = (g_light2Par ? 8u : 0u) | 16u | 32u | (g_scIn ? 64u : 0u) | (light2Mark ? 128u : 0u) |
+                        (!g_light2Valid || reset ? 256u : 0u);
             l2p.statBase = (uint32_t)s * kObjStatPerSlot;
             l2p.tailBase = kSlots * kObjStatPerSlot;
             l2p.maxArea = g_cfg.lightMaxArea * 0.01f;
+            l2p.steady = g_cfg.lightSteady;
             // statistika slotu (pole 13, [4] az [9]); pocitadla mezi snimky (tailBase) CPU nenuluje
             memset(g_objStatPtr + (size_t)s * kObjStatPerSlot + 13 * kObjStatBuckets + 4, 0, 6 * sizeof(uint32_t));
             g_light2SlotMark[s] = light2Mark;
@@ -6088,8 +6069,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             static int s_loggedL2 = -1;
             if (s_loggedL2 != (int)waterSplit) {
                 s_loggedL2 = (int)waterSplit;
-                Log("LightHistoryFix (metoda 1): oznacuje (%s)%s",
-                    g_cfg.lightFix == 2 ? "vystup jasnejsi i tmavsi nez okoli vstupu" : "vystup jasnejsi nez okoli vstupu",
+                Log("LightHistoryFix (metoda 1): oznacuje (vystup jasnejsi i tmavsi nez okoli vstupu)%s",
                     waterSplit ? ", generator snimku MV kamery: MV se pocitaji dvakrat" : "");
             }
         }
@@ -6156,22 +6136,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                                     &hostRead, 0, nullptr, 0, nullptr);
         }
-        // [dlaa] LightDemodMotionOnly=1: demodulace jen pri pohybu kamery a LightHistoryHoldMs po nem. Vaha (podil
-        // exponentu) roste za 150 ms a po skonceni drzeni klesa k 0 za 500 ms (DLSS si historii prevede plynule),
-        // pak demodulace nebezi - ve stoji zadna cena (svetlo svitilny se ve stoji v historii ustali i bez ni).
-        static float s_demW = 0.0f;
-        static LARGE_INTEGER s_demWQpc;
-        {
-            LARGE_INTEGER q;
-            QueryPerformanceCounter(&q);
-            float dt = s_demWQpc.QuadPart ? (float)((q.QuadPart - s_demWQpc.QuadPart) * 1000.0 / g_qpf.QuadPart) : 0.0f;
-            s_demWQpc = q;
-            dt = std::min(dt, 100.0f);
-            if (g_cfg.dlssDtMs > 0.0f) dt = g_cfg.dlssDtMs;  // [debug] DlssFrameTimeMs (test se startmovie)
-            const bool want = !g_cfg.demodMotionOnly || lightInHold;
-            s_demW = want ? std::min(1.0f, s_demW + dt / 150.0f) : std::max(0.0f, s_demW - dt / 500.0f);
-        }
-        const float demPw = g_cfg.demodStrength * s_demW;
+        const float demPw = g_cfg.demodStrength;
         // [dlaa] LightDemod: vstup HDR (linearni, IsHDR) nebo K se vstupem LDR (encPath), DLAA v casti A bez zmenseni a FSR
         const bool demodOn = g_demOk && lightFixNow && demPw > 0.0f && hdr && !up && !sub && !fsrOn && !mvDebug &&
                              (g_hdrMode == BMSD_INPUT_HDR || g_hdrMode == BMSD_INPUT_HDR_AUTO || encPath);
@@ -6199,12 +6164,11 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 g_demInit = false;
                 vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_demPipe);
                 DemPush dmp = {1u, (int32_t)dgw, (int32_t)dgh, g_cfg.demodRadius, (int32_t)g_rW, (int32_t)g_rH,
-                               (int32_t)g_outW, (int32_t)g_outH, demPw, g_cfg.demodWide, demGa,
-                               g_cfg.demodGlobal, g_cfg.viewmodelDepth};
+                               demGa, g_cfg.demodGlobal, g_cfg.viewmodelDepth};
                 const VkMemoryBarrier dmb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
                 // bit 512: pixely zbrane v ruce (DEPTH_IN, v SHADER_READ_ONLY od bariery "pre") mimo jas bloku
-                const uint32_t blk = 1u | 32u | (g_scIn ? 64u : 0u) | (g_cfg.demodLinMean ? 128u : 0u) |
+                const uint32_t blk = 1u | (g_scIn ? 64u : 0u) | (g_cfg.demodLinMean ? 128u : 0u) |
                                      (g_cfg.demodWeapon ? 512u : 0u);
                 // bloky z COLOR_IN, 2x (vodorovne + svisle), prumer pres cely obraz (LightDemodGlobal)
                 const uint32_t last = 4u | (g_cfg.demodWeapon == 2 ? 1024u : 0u);  // bit 1024: vnitrek zbrane temer X = I
@@ -6280,7 +6244,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             vk.vkCmdDispatch(cmd, (g_inW + 7) / 8, (g_inH + 7) / 8, 1);
         }
         if (maskPass) {
-            // MASK_IN (GENERAL, prevzaty od DXVK) -> R8 maska pro FSR / DLSS, jen render. Push konstanty jako u depthmin.
+            // MASK_IN (GENERAL, prevzaty od DXVK) -> R8 maska pro FSR, jen render. Push konstanty jako u depthmin.
             struct {
                 uint32_t w, h;
                 float scale, maxValue, particleScale, mark;
@@ -6334,8 +6298,6 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 dlssOut.view, dlssOut.img, colorRange, hdr ? kHdrFormat : kOutFormat, g_outW, g_outH, true);
             NVSDK_NGX_Resource_VK rExp = NVSDK_NGX_Create_ImageView_Resource_VK(g_expImg.view, g_expImg.img,
                                                                                 colorRange, kExpFormat, 1, 1, false);
-            NVSDK_NGX_Resource_VK rBias = NVSDK_NGX_Create_ImageView_Resource_VK(
-                g_reactImg.view, g_reactImg.img, colorRange, kReactFormat, g_inW, g_inH, false);
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             float dtMs = g_lastEvalTime.QuadPart ? (float)((now.QuadPart - g_lastEvalTime.QuadPart) * 1000.0 /
@@ -6358,7 +6320,6 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             ep.InMVScaleX = g_cfg.mvScaleX;
             ep.InMVScaleY = g_cfg.mvScaleY;
             ep.InFrameTimeDeltaInMsec = dtMs > 0.0f && dtMs < 1000.0f ? dtMs : 0.0f;
-            if (maskPass && maskDlss) ep.pInBiasCurrentColorMask = &rBias;  // jinak nullptr = jako verze 13
             if (hdr && g_hdrMode != BMSD_INPUT_LDR) {
                 // Guide 3.9: expozice z textury (jen presety J, K; L a M ji ignoruji), 3.9.2: bez pre-expozice.
                 if (g_hdrMode == BMSD_INPUT_HDR) ep.pInExposureTexture = &rExp;
@@ -6371,6 +6332,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             // minula - aktualni pozice v pixelech renderu; viz docs\fsr-upscaling.md)
             const char* upName = fsrOn ? "FSR" : "DLSS";
             bool evalOk;
+            bool keepDlss = false;  // vyhodnoceni DLSS selhalo, ale jeste ne kDlssMaxEvalFails krat za sebou
             std::string evalErr;
             LARGE_INTEGER ev0 = {};  // prvni vyhodnoceni po vymene z pozadi: CPU cas do logu (AsyncSwapLog)
             if (g_swapLog.pending) QueryPerformanceCounter(&ev0);
@@ -6453,16 +6415,24 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                     DispatchFsr(cmd, hdr ? g_linImg.img : in.img, hdr ? kHdrFormat : VK_FORMAT_B8G8R8A8_UNORM,
                                 depthPass ? g_depthImg.img : depth.img, depthPass, dlssOut.img,
                                 hdr ? kHdrFormat : kOutFormat, ep.InJitterOffsetX, ep.InJitterOffsetY, reset, dtMs,
-                                maskPass && maskFsr ? g_reactImg.img : VK_NULL_HANDLE, mvUp->img);
+                                maskPass ? g_reactImg.img : VK_NULL_HANDLE, mvUp->img);
                 if (guard) g_upInEval[gk].store(0);
                 evalOk = fr == FFX_API_RETURN_OK;
                 if (evalOk) g_fsrEvalFails = 0;  // S5: pocitaji se jen selhani za sebou
                 evalErr = "ffxDispatch kod " + std::to_string(fr);
             } else {
-                NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, g_dlss, g_ngxParams, &ep);
+                NVSDK_NGX_Result r = DlssTestEvalFail(g_dlaaFrames)
+                                         ? NVSDK_NGX_Result_FAIL_PlatformError
+                                         : NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, g_dlss, g_ngxParams, &ep);
                 if (guard) g_upInEval[gk].store(0);
                 evalOk = NVSDK_NGX_SUCCEED(r);
-                if (!evalOk) evalErr = NgxStr(r);
+                if (evalOk) {
+                    g_dlssEvalFails = 0;
+                    if (g_dlaaFrames >= 3000) g_dlssFails = 0;  // DLSS bezi v poradku: dalsi selhani pocitat od zacatku
+                } else {
+                    evalErr = NgxStr(r);
+                    keepDlss = ++g_dlssEvalFails < kDlssMaxEvalFails;
+                }
             }
             if (!skipEval) {
                 g_evalSkipped = false;
@@ -6475,7 +6445,14 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 g_swapEvalMs = (ev1.QuadPart - ev0.QuadPart) * 1000.0 / g_qpf.QuadPart;
             }
             ts(kTsDlss);
-            if (!evalOk && up) {
+            if (keepDlss) {
+                // 1. a 2. selhani DLSS za sebou: snimek jde bez DLSS, feature zustava (dalsi vyhodnoceni s resetem historie)
+                static unsigned s_n;
+                if (++s_n <= 20 || s_n % 1000 == 0)
+                    Log("vyhodnoceni DLSS selhalo (%d/%d za sebou, celkem %u): %s - snimek jde bez DLSS, feature zustava",
+                        g_dlssEvalFails, kDlssMaxEvalFails, s_n, evalErr.c_str());
+                g_dlssFresh = true;
+            } else if (!evalOk && up) {
                 // S > 1 nesmi DLSS vypnout natrvalo: tento snimek jde jako kopie, po nem FallbackToNative (S = 1)
                 Log("vyhodnoceni %s (vystup %ux%u, %s) selhalo: %s - prechazim na 1.0x", upName, g_outW, g_outH,
                     PerfName(g_perfQuality), evalErr.c_str());
@@ -6490,7 +6467,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 Log("vyhodnoceni FSR selhalo: %s - snimek jde jako kopie", evalErr.c_str());
                 g_fsrFailPending = true;
             } else if (!evalOk) {
-                DlaaFail("vyhodnoceni DLSS selhalo: %s", evalErr.c_str());
+                DlssTempFail("vyhodnoceni DLSS selhalo %dx za sebou: %s", g_dlssEvalFails, evalErr.c_str());
                 g_dlssFailPending = true;  // po snimku DlssEvalFail: uvolnit feature, zkusit FSR (D1)
             } else if (up) {
                 // S > 1: vystup DLSS -> downsample.comp (HDR: prevod do sRGB pro kazdy tap, alfa z COLOR_IN) do
@@ -6672,8 +6649,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             static bool s_loggedMeas;
             if (!s_loggedMeas) {
                 s_loggedMeas = true;
-                Log("LightHistoryFix (metoda 1): mereni vystupu proti vstupu bezi (%s)",
-                    g_cfg.lightFix && g_cfg.lightMethod != 0 ? "s oznacovanim" : "jen mereni, LightHistoryMeasure");
+                Log("LightHistoryFix (metoda 1): mereni vystupu proti vstupu bezi (s oznacovanim)");
             }
         } else if (light2Act) {
             g_light2Valid = false;
@@ -6791,7 +6767,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
 // posledni - proxy po shode potvrzeni hned cte stav, nesmi videt potvrzeni presetu se starym stavem.
 static void PublishState() {
     const bool on = g_dlss != nullptr || g_fsr != nullptr;
-    // bezici upscaler: DLSS feature (ne po trvalem selhani vyhodnoceni) nebo FSR kontext
+    // bezici upscaler: DLSS feature (ne po selhani vyhodnoceni) nebo FSR kontext
     const bool running = (g_dlss && !g_dlaaBroken) || (g_fsr && !g_fsrBroken);
     g_sh->helperOutScale = on ? g_outScale : 1.0f;
     g_sh->helperOutWidth = on ? g_outW : g_w;
@@ -6803,7 +6779,11 @@ static void PublishState() {
     const char* name = !running ? "" : g_upActive == BMSD_UPSCALER_FSR ? g_fsrVersionName.c_str() : dlssName.c_str();
     strncpy(g_sh->helperUpscalerName, name, sizeof g_sh->helperUpscalerName - 1);
     g_sh->helperUpscalerName[sizeof g_sh->helperUpscalerName - 1] = 0;
-    g_sh->helperDlssBroken = g_dlaaBroken ? (g_ngxUnsupported ? 1 : 2) : 0;
+    // (3 i behem noveho pokusu, dokud DLSS opravdu nebezi: v rezimu auto by proxy jinak hned poslala S > 1)
+    g_sh->helperDlssBroken = !g_dlaaBroken && !g_dlssReviving ? 0
+                             : g_ngxUnsupported                 ? 1
+                             : g_dlssTemp || g_dlssReviving     ? 3
+                                                                : 2;
     MemoryBarrier();
     g_sh->helperPreset = g_dlssPreset;        // potvrzeni zmeny presetu pro proxy
     g_sh->helperInputMode = g_dlssInputMode;  // potvrzeni zmeny vstupu (i kdyz HDR neslo a bezi LDR)
@@ -6909,15 +6889,19 @@ static bool BridgeMessage() {
         if (g_fatal) return false;
         PublishState();
     }
-    if (g_dlssRetryAt && GetTickCount64() >= g_dlssRetryAt) {
-        // Vytvoreni DLSS predtim nedobehlo na GPU (pomale PC): zkusit znovu
-        g_dlssRetryAt = 0;
-        if (!g_dlss && !g_dlaaBroken) {
-            Log("DLSS: novy pokus o vytvoreni po predchozim pomalem GPU");
-            RecreateDlss();
-            if (g_fatal) return false;
-            PublishState();
-        }
+    if (!g_abandoned.empty()) {
+        ReleaseAbandoned();
+        if (g_fatal) return false;
+    }
+    // Novy pokus po docasnem selhani DLSS. Jen kdyz ho uzivatel chce (ne s vybranym FSR nebo vypnutym modem; bez vlastnich
+    // obrazu ale nebezi ani FSR), kdyz GPU dokoncila predchozi nedobehlou tvorbu a mimo cast B (tam by neuspech - SubFail -
+    // vzal i bezici FSR); jinak pocka.
+    if (g_dlssReviveAt && GetTickCount64() >= g_dlssReviveAt && g_job.state == ASYNC_IDLE && g_abandoned.empty() &&
+        g_sh->generation == g_gen && g_sh->mode == BMSD_MODE_DLAA && g_rW == g_w && g_rH == g_h &&
+        (DlssWanted(g_upReqRaw, g_upReqValid) || !g_ownOk)) {
+        DlssTimedRetry();
+        if (g_fatal) return false;
+        PublishState();
     }
     return true;
 }

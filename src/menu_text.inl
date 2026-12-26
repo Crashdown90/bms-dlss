@@ -23,7 +23,6 @@
     X(S_ST_PRESET, L"preset", L"preset")                                                                             \
     X(S_ST_DEFAULT, L"výchozí", L"default")                                                                          \
     X(S_ST_DEFAULT_K, L"výchozí (K)", L"default (K)")                                                                \
-    X(S_ST_OUTPUT, L"výstup", L"output")                                                                             \
     X(S_ST_RENDER, L"render", L"render")                                                                             \
     X(S_ST_ECO, L"úsporný režim (exp.)", L"power saving (exp.)")                                                     \
     X(S_ST_RUNNING, L"Upscaler běží", L"Upscaler running")                                                           \
@@ -178,9 +177,7 @@
     X(S_LANG_EN, L"English", L"English")                                                                             \
     X(S_ACT_RUN, L"spustit", L"start")                                                                               \
     /* proc polozka neplati (sede) */                                                                                \
-    X(S_WHY_SOON, L"připravuje se", L"coming later")                                                                 \
     X(S_WHY_ECO, L"V úsporném režimu (F4) se nepoužívá.", L"Not used in power saving mode (F4).")                    \
-    X(S_WHY_S1, L"Jen při výstupu nad 1×.", L"Only with output above 1×.")                                           \
     X(S_WHY_DLAA, L"Jen když DLSS běží.", L"Only while DLSS is running.")                                            \
     X(S_WHY_FORCED, L"Když DLSS běží, je jitter vždy zapnutý.", L"Always on while DLSS is running.")                  \
     X(S_WHY_CAPBUSY, L"Záchyt právě běží.", L"A capture is in progress.")                                            \
@@ -190,6 +187,8 @@
     X(S_NOTE_DLSS_RTX, L"DLSS: jen NVIDIA RTX.", L"DLSS: NVIDIA RTX only.")                                          \
     X(S_NOTE_DLSS_BROKEN, L"DLSS se nepodařilo spustit (viz bms_dlss_helper.log).",                                 \
       L"DLSS could not be started (see bms_dlss_helper.log).")                                                       \
+    X(S_NOTE_DLSS_RETRY, L"DLSS se teď nepodařilo spustit. Změna upscaleru to zkusí znovu.",                     \
+      L"DLSS could not be started right now. Change the upscaler to retry.")                                         \
     X(S_NOTE_FSR_VCRT, L"FSR nedostupné: chybí Microsoft Visual C++ Redistributable x64 – nainstaluj ho.",          \
       L"FSR unavailable: Microsoft Visual C++ Redistributable x64 is missing – install it.")                         \
     X(S_NOTE_GPU_IGPU, L"Hra běží na integrované grafice – v Nastavení Windows → Grafika nastav bms.exe na Vysoký výkon.", \
@@ -240,10 +239,6 @@
                     L"i zrno a šum.",                                                                                \
       L"Sharpening after DLSS / FSR (AMD RCAS). Off (default), 0.1–1.0 = strength. Higher values also bring out "    \
       L"grain and noise.")                                                                                           \
-    X(S_HELP_DOWN, L"Zmenšení výstupu nad 1×: Catmull-Rom (výchozí) a Lanczos-2 ostré, Mitchell měkčí, box jen pro " \
-                   L"porovnání.",                                                                                    \
-      L"Downscaling of output above 1×: Catmull-Rom (default) and Lanczos-2 sharp, Mitchell softer, box for "        \
-      L"comparison.")                                                                                                \
     X(S_HELP_MIPBIAS, L"Ostřejší textury scény (HUD a menu ne). Výchozí −0,5; −1 už dělá moaré na mřížích, vypnuto " \
                       L"= měkčí textury.",                                                                           \
       L"Sharper scene textures (not the HUD or menus). Default −0.5; −1 already causes moiré on grates, off = "      \
@@ -335,18 +330,10 @@
                          L"hry.",                                                                                    \
       L"With Frame Generation the mouse is read right before the game renders a frame: typically 11–14 ms lower "    \
       L"latency, more at low FPS. No effect without FG. Off by default. Takes effect after a game restart.")         \
-    X(S_HELP_INPUT, L"Jak DLSS dostává barvu: LDR (8 bit), lineární HDR (výchozí), s auto expozicí, nebo s inverzním " \
-                    L"TM.",                                                                                          \
-      L"How DLSS receives color: LDR (8 bit), linear HDR (default), with auto exposure, or with inverse tone "       \
-      L"mapping.")                                                                                                   \
     X(S_HELP_DEPTH, L"Hloubka scény pro DLSS. Původní (výchozí). Min 3×3 tlumí chvění tenkého pletiva. Konstantní je " \
                     L"jen pro test (neukládá se).",                                                                  \
       L"Scene depth for DLSS. Original (default). Min 3×3 reduces shimmer on thin wire mesh. Constant is for "       \
       L"testing only (not saved).")                                                                                  \
-    X(S_HELP_PHASES, L"Délka sekvence jemného posunu obrazu (jitter) pro DLSS / FSR. 8 (výchozí) je na plotech v BMS " \
-                     L"nejklidnější; auto = 8·S² podle supersamplingu.",                                             \
-      L"Length of the sub-pixel jitter sequence for DLSS / FSR. 8 (default) is the calmest on fences in BMS; auto "  \
-      L"= 8·S² by supersampling.")                                                                                   \
     X(S_HELP_PIPELINE, L"Spolupráce hry s bms_dlss_helper.exe. Pipeline (výchozí): hra na helper nečeká, vyšší FPS. " \
                        L"Synchronní: hra čeká, až helper snímek převezme – jen pro porovnání.",                      \
       L"How the game works with bms_dlss_helper.exe. Pipeline (default): the game does not wait for the helper, "    \
@@ -406,7 +393,6 @@
       L"The last session ended with an error – Frame Generation is off for now (it can be turned on in the menu)")  \
     X(S_OSD_RENDER, L"Render (úsporný režim)", L"Render (power saving)")                                             \
     X(S_OSD_RENDER_NATIVE, L"nativní", L"native")                                                                    \
-    X(S_OSD_F4_OFF, L"Úsporný režim (F4) byl odstraněn", L"Power saving mode (F4) was removed")                      \
     X(S_OSD_LOWRES_OFF, L"Nižší rozlišení renderu bylo odstraněno – v konzoli zadej mat_viewportscale 1",            \
       L"Lower render resolution was removed – type mat_viewportscale 1 in the console")                              \
     X(S_OSD_REPORT, L"Hlášení chyby uloženo vedle d3d9.dll: ", L"Bug report saved next to d3d9.dll: ")              \

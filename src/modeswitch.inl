@@ -36,7 +36,6 @@ void* g_msTok;                  // CreateDevice: token Present_PrepareCreate s t
 volatile bool g_msActive;       // rezim modu je nastaven
 DEVMODEW g_msOrig;              // puvodni rezim monitoru (plocha) pred prvnim prepnutim
 bool g_msOrigOk;
-DWORD g_msHz;                   // frekvence nastaveneho rezimu
 RECT g_msMonRc;                 // monitor v nastavenem rezimu (souradnice plochy)
 unsigned g_msFails, g_msRestFails;  // nepovedena prepnuti / navraty po sobe
 unsigned g_msExt;               // rezim zmeneny mimo mod, kdyz byla hra v popredi (za jeden pozadavek)
@@ -260,7 +259,6 @@ bool MsApplyL(const char* why) {
             Log("rezim monitoru: %ls uz je %lux%lu %lu Hz (%s) - beze zmeny", g_msDev, (unsigned long)cur.dmPelsWidth,
                 (unsigned long)cur.dmPelsHeight, (unsigned long)cur.dmDisplayFrequency, why);
         g_msActive = true;
-        g_msHz = hz;
         g_msFails = 0;
         g_msLostRestore = g_msLostSeen = false;
     } else {
@@ -285,7 +283,6 @@ bool MsApplyL(const char* why) {
             return false;
         }
         g_msActive = true;
-        g_msHz = hz;
         g_msFails = 0;
         g_msLostRestore = g_msLostSeen = false;
         changed = true;
@@ -444,7 +441,7 @@ void MsOnRelease(IDirect3DDevice9* dev) {
 // plati (hra ho pri ztrate popredi vraci sama) a ze okno hry monitor pokryva (hra ho po navratu znovu centruje).
 void MsOnPresent() {
     if (!g_msOn) return;
-    if (InterlockedExchange(&g_msHzDirty, 0) && cfg.inMain && g_sh) UpdateFgTarget();
+    if (InterlockedExchange(&g_msHzDirty, 0) && cfg.inMain && (g_sh || cfg.noFgCap < 0)) UpdateFgTarget();
     if (!g_msReq && !g_msActive) return;
     const ULONGLONG now = GetTickCount64();
     if (now < g_msNextChk) return;

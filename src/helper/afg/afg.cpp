@@ -319,15 +319,9 @@ void AfgDestroy() {
     g = nullptr;
 }
 
-bool AfgReady() { return g != nullptr; }
 size_t AfgVramBytes() { return g ? g->vram : 0; }
 const char* AfgVersionName() { return "FSR 3.1.4 AFG"; }
 const char* AfgLastError() { return g ? g->err.c_str() : "AFG neni vytvoreny"; }
-
-void AfgReleaseViews() {
-    if (!g) return;
-    for (int i = 0; i < FFX_MAX_QUEUED_FRAMES; ++i) ffxVkAfgAdvanceFrame(&g->beFi, g->fiCtx);
-}
 
 bool AfgRecordPair(VkCommandBuffer cmd, const AfgPairInfo& p) {
     if (!g) return false;
@@ -356,12 +350,14 @@ bool AfgRecordPair(VkCommandBuffer cmd, const AfgPairInfo& p) {
                             TS = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, TD = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         const bool keepL = L == VK_IMAGE_LAYOUT_GENERAL || L == TS;  // kopirovat primo z layoutu volajiciho
         const VkImageLayout srcL = keepL ? L : TS;
+        // Bez platneho snimku bez HUD je hudless == color: prechod layoutu jednou, kopie do obou cilu
+        const bool two = hl && p.hudless != p.color;
         VkImageMemoryBarrier pre[5];
         uint32_t n = 0;
         pre[n++] = Ib(hl ? p.hudless : p.color, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, L, srcL);
         pre[n++] = Ib(dst.img, 0, VK_ACCESS_TRANSFER_WRITE_BIT, dst.init ? SRO : VK_IMAGE_LAYOUT_UNDEFINED, TD);
         if (hl) {
-            pre[n++] = Ib(p.color, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, L, srcL);
+            if (two) pre[n++] = Ib(p.color, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, L, srcL);
             pre[n++] = Ib(s.pres.img, 0, VK_ACCESS_TRANSFER_WRITE_BIT, s.pres.init ? SRO : VK_IMAGE_LAYOUT_UNDEFINED, TD);
         }
         if (!other.init)  // prvni snimek: druhy obraz jen do platneho layoutu (obsah se pri resetu necte)
@@ -379,7 +375,7 @@ bool AfgRecordPair(VkCommandBuffer cmd, const AfgPairInfo& p) {
         post[n++] = Ib(hl ? p.hudless : p.color, VK_ACCESS_TRANSFER_READ_BIT, 0, srcL, L);
         post[n++] = Ib(dst.img, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, TD, SRO);
         if (hl) {
-            post[n++] = Ib(p.color, VK_ACCESS_TRANSFER_READ_BIT, 0, srcL, L);
+            if (two) post[n++] = Ib(p.color, VK_ACCESS_TRANSFER_READ_BIT, 0, srcL, L);
             post[n++] = Ib(s.pres.img, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, TD, SRO);
         }
         s.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,

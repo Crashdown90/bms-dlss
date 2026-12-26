@@ -896,15 +896,6 @@ int CreateSharedImages(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, VkForma
     return StartReq(REQ_GEN) ? 1 : 2;
 }
 
-static bool BridgeEarlyFlush() {
-    static int s_v = -1;
-    if (s_v < 0) {
-        const std::wstring ini = std::wstring(ProxyDir()) + L"\\bms_dlss.ini";
-        s_v = GetPrivateProfileIntW(L"fg", L"EarlyFlush", 1, ini.c_str()) != 0 ? 1 : 0;
-    }
-    return s_v != 0;
-}
-
 // [bridge] HighPrecision (vychozi 1): barva sceny, kterou DXVK s upgradem formatu povysilo na R16G16B16A16_SFLOAT, jde
 // helperu a zpet ve stejnem formatu (prima kopie); jine povysene formaty se do nej prevadeji blitem (BridgeBlitF16). 0 = prevod pres 8bitove sRGB jako do verze 1.2.5 (v tmavych tonech
 // pak scena ztraci presnost povyseneho formatu). Bez povysene sceny se nepouzije.
@@ -1034,6 +1025,7 @@ void Fail(const char* why) {
 // Helper ukoncit, pockat (s limitem) na signaly, ktere uz odeslal (hodnota semaforu nesmi klesat), a zbytek
 // dosignalizovat z CPU. Most se pak vypne. Vola strazce nebo hra (helper skoncil, pred Resetem).
 void AbortPending(const char* why) {
+    // Zapis pred kazdym krokem: kdyby nektery uvazl (ovladac, system), posledni radek logu rekne ktery
     AcquireSRWLockExclusive(&g_pendLock);
     const uint64_t pend = g_pendingN;
     MemoryBarrier();
@@ -1042,6 +1034,8 @@ void AbortPending(const char* why) {
         return;
     }
     const bool wasDead = WaitForSingleObject(g_helperProc, 0) == WAIT_OBJECT_0;
+    Log("most: zasah - %s (GPU ceka na snimek %llu)%s", why, (unsigned long long)pend,
+        wasDead ? "" : ", ukoncuji helper");
     if (!wasDead) {
         TerminateProcess(g_helperProc, 3);
         WaitForSingleObject(g_helperProc, 5000);
@@ -1055,10 +1049,13 @@ void AbortPending(const char* why) {
         if (acked) {
             const uint64_t target = acked < pend ? acked : pend;
             VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &g_semH, &target};
+            Log("most: zasah - cekam na odeslane signaly helperu (do %llu)", (unsigned long long)target);
             waitedOk = vk.vkWaitSemaphores(g_dev, &wi, kFenceTimeoutNs) == VK_SUCCESS;
         }
+        Log("most: zasah - ctu semafor helperu");
         vk.vkGetSemaphoreCounterValue(g_dev, g_semH, &cur);
         if (cur < pend) {
+            Log("most: zasah - semafor %llu -> %llu z CPU", (unsigned long long)cur, (unsigned long long)pend);
             VkSemaphoreSignalInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, g_semH, pend};
             r = vk.vkSignalSemaphore(g_dev, &si);
             signaled = true;
@@ -1119,6 +1116,29 @@ bool AckPending(DWORD timeoutMs) {
     }
     if (!g_aborted && WaitForSingleObject(g_helperProc, 0) == WAIT_OBJECT_0) AbortPending("helper skoncil");
     return false;
+}
+
+// Pred Resetem zarizeni: GPU nesmi cekat na snimek, ktery helper neodeslal (Reset v DXVK by cekal na necinnost GPU).
+// Pravidla jako strazce: ohlasena dlouha prace helperu (pomale PC, nacitani) neni chyba, limit kPendingTimeoutMs se
+// pocita az od jejiho konce. Bez odeslaneho B (jen zverejneny snimek) GPU neceka a staci kratke cekani.
+void SettlePending() {
+    if (!g_sh || AckPending(2000) || g_aborted) return;
+    AcquireSRWLockExclusive(&g_pendLock);
+    const bool gpuWaits = g_pendingN != 0;
+    ReleaseSRWLockExclusive(&g_pendLock);
+    if (!gpuWaits) return;
+    Log("most: pred Reset - helper jeste nepotvrdil snimek, cekam nejvys %lu s (pomale PC?)", kPendingTimeoutMs / 1000);
+    const ULONGLONG t0 = GetTickCount64();
+    ULONGLONG since = t0;
+    while (GetTickCount64() - since < kPendingTimeoutMs) {
+        if (AckPending(500)) {
+            Log("most: pred Reset - helper potvrdil po %.1f s", (GetTickCount64() - t0) / 1000.0 + 2.0);
+            return;
+        }
+        if (g_aborted || g_failed) return;
+        if (HelperBusy()) since = GetTickCount64();
+    }
+    AbortPending("helper nepotvrdil snimek pred Reset");
 }
 
 // Most je trvale vypnuty (g_failed): helper ukoncit a sdilene obrazy uvolnit, jinak by do konce hry drzely VRAM (DLSS
@@ -1291,49 +1311,40 @@ void Interop_OnPresent() {
     if (!g_statStartQpc) g_statStartQpc = now;
     const double el = QpcMs(g_statStartQpc, now);
     if (el < 5000.0) return;
-    if (g_stFrame.n) {
-        char bridge[760];
-        if (g_stTotal.n || g_stSkipped)
-            snprintf(bridge, sizeof bridge,
-                     "most %s: snimku %u (vynechano %u), konec sceny prum %.3f / max %.2f ms, z toho cekani na helper "
-                     "%.3f / %.2f, flush DXVK %.3f / %.2f, odeslani A+B %.3f / %.2f (z toho zamek fronty %.3f / %.2f), slot GPU "
-                     "%.3f / %.2f, zaznam kopii %.3f / %.2f ms; GPU: kopie A %.3f / %.2f, B %.3f / %.2f, A->B (helper) "
-                     "%.2f / %.2f ms",
-                     SyncName(g_pipeline && g_pipeOk), g_stTotal.n, g_stSkipped, g_stTotal.avg(), g_stTotal.max,
-                     g_stWait.avg(), g_stWait.max, g_stFlush.avg(), g_stFlush.max, g_stSubmit.avg(), g_stSubmit.max,
-                     g_stLock.avg(), g_stLock.max,
-                     g_stSlot.avg(), g_stSlot.max, g_stRec.avg(), g_stRec.max, g_stGpuA.avg(), g_stGpuA.max,
-                     g_stGpuB.avg(), g_stGpuB.max, g_stGpuAB.avg(), g_stGpuAB.max);
-        else
-            snprintf(bridge, sizeof bridge, "most vypnuty");
-        // MV pohyblivych objektu: pocty a CPU casy z proxy, statistika prijatych pixelu a validace z helperu
-        char obj[640], objHelper[256] = "";
-        ProxyObjMvPerf(obj, sizeof obj);
-        if (g_sh && !g_failed && g_sh->objMvStatSeq != g_objStatSeq) {
-            g_objStatSeq = g_sh->objMvStatSeq;
-            int k = snprintf(objHelper, sizeof objHelper, "; helper (%u snimku): prijato %.0f px/snimek, odmitnuto hloubkou %.0f",
-                             g_sh->objMvStatFrames, g_sh->objMvStatAccepted, g_sh->objMvStatRejected);
-            if (g_sh->objMvStatValPixels > 0.0f && k > 0 && k < (int)sizeof objHelper)
-                snprintf(objHelper + k, sizeof objHelper - k, ", validace %.0f px/snimek: prumer %.4f / max %.2f px (%s)",
-                         g_sh->objMvStatValPixels, g_sh->objMvStatValMean, g_sh->objMvStatValMax,
-                         g_sh->objMvStatValMean < 0.05f ? "OK" : "CHYBA, cil < 0.05");
-        }
-        char partB[720], lat[512], rm[1600];  // rm: maska, lasery, posouvane textury (640 B orezavalo)  // partB: cast B vcetne pocitadel LightsB (400 B radek orezavalo)
-        ProxyPartBPerf(partB, sizeof partB);  // cast B: prazdne, kdyz se v intervalu neobjevila
-        ProxyLatencyPerf(lat, sizeof lat);    // regulator latence: prazdne pri [latency] Mode=0
-        ProxyReactivePerf(rm, sizeof rm);     // maska reaktivity: prazdne pri [upscale] ReactiveMask=0
-        char cam[640];
-        ProxyCamInputPerf(cam, sizeof cam);   // otaceni kamery a vstup mysi za interval (+ diagnostika kurzoru hry)
-        Log("vykon %.1f s: %.1f FPS, snimek prum %.2f / max %.2f ms | %s | %s%s%s%s%s%s", el / 1000.0,
-            g_stFrame.n * 1000.0 / el, g_stFrame.avg(), g_stFrame.max, bridge, obj, objHelper, partB, lat, rm, cam);
-    } else {
-        char obj[640];
-        ProxyObjMvPerf(obj, sizeof obj);  // jen vynulovat pocitadla intervalu
-        ProxyPartBPerf(obj, sizeof obj);
-        ProxyLatencyPerf(obj, sizeof obj);
-        ProxyReactivePerf(obj, sizeof obj);
-        ProxyCamInputPerf(obj, sizeof obj);
+    char bridge[760];
+    if (g_stTotal.n || g_stSkipped)
+        snprintf(bridge, sizeof bridge,
+                 "most %s: snimku %u (vynechano %u), konec sceny prum %.3f / max %.2f ms, z toho cekani na helper "
+                 "%.3f / %.2f, flush DXVK %.3f / %.2f, odeslani A+B %.3f / %.2f (z toho zamek fronty %.3f / %.2f), slot GPU "
+                 "%.3f / %.2f, zaznam kopii %.3f / %.2f ms; GPU: kopie A %.3f / %.2f, B %.3f / %.2f, A->B (helper) "
+                 "%.2f / %.2f ms",
+                 SyncName(g_pipeline && g_pipeOk), g_stTotal.n, g_stSkipped, g_stTotal.avg(), g_stTotal.max,
+                 g_stWait.avg(), g_stWait.max, g_stFlush.avg(), g_stFlush.max, g_stSubmit.avg(), g_stSubmit.max,
+                 g_stLock.avg(), g_stLock.max,
+                 g_stSlot.avg(), g_stSlot.max, g_stRec.avg(), g_stRec.max, g_stGpuA.avg(), g_stGpuA.max,
+                 g_stGpuB.avg(), g_stGpuB.max, g_stGpuAB.avg(), g_stGpuAB.max);
+    else
+        snprintf(bridge, sizeof bridge, "most vypnuty");
+    // MV pohyblivych objektu: pocty a CPU casy z proxy, statistika prijatych pixelu a validace z helperu
+    char obj[640], objHelper[256] = "";
+    ProxyObjMvPerf(obj, sizeof obj);
+    if (g_sh && !g_failed && g_sh->objMvStatSeq != g_objStatSeq) {
+        g_objStatSeq = g_sh->objMvStatSeq;
+        int k = snprintf(objHelper, sizeof objHelper, "; helper (%u snimku): prijato %.0f px/snimek, odmitnuto hloubkou %.0f",
+                         g_sh->objMvStatFrames, g_sh->objMvStatAccepted, g_sh->objMvStatRejected);
+        if (g_sh->objMvStatValPixels > 0.0f && k > 0 && k < (int)sizeof objHelper)
+            snprintf(objHelper + k, sizeof objHelper - k, ", validace %.0f px/snimek: prumer %.4f / max %.2f px (%s)",
+                     g_sh->objMvStatValPixels, g_sh->objMvStatValMean, g_sh->objMvStatValMax,
+                     g_sh->objMvStatValMean < 0.05f ? "OK" : "CHYBA, cil < 0.05");
     }
+    char partB[720], lat[512], rm[1600];  // rm: maska, lasery, posouvane textury (640 B orezavalo)  // partB: cast B vcetne pocitadel LightsB (400 B radek orezavalo)
+    ProxyPartBPerf(partB, sizeof partB);  // cast B: prazdne, kdyz se v intervalu neobjevila
+    ProxyLatencyPerf(lat, sizeof lat);    // regulator latence: prazdne pri [latency] Mode=0
+    ProxyReactivePerf(rm, sizeof rm);     // maska reaktivity: prazdne pri [upscale] ReactiveMask=0
+    char cam[640];
+    ProxyCamInputPerf(cam, sizeof cam);   // otaceni kamery a vstup mysi za interval (+ diagnostika kurzoru hry)
+    Log("vykon %.1f s: %.1f FPS, snimek prum %.2f / max %.2f ms | %s | %s%s%s%s%s%s", el / 1000.0,
+        g_stFrame.n * 1000.0 / el, g_stFrame.avg(), g_stFrame.max, bridge, obj, objHelper, partB, lat, rm, cam);
     g_stFrame = g_stTotal = g_stWait = g_stFlush = g_stSubmit = g_stLock = g_stSlot = g_stRec = g_stGpuA = g_stGpuB = g_stGpuAB = Acc();
     g_stSkipped = 0;
     g_statStartQpc = now;
@@ -1354,10 +1365,16 @@ void Interop_BeforeReset() {
     // povrchy hry je nutne pustit (u zarizeni bez Ex by s nimi Reset selhal). Bez cekani na semafory po Resetu.
     const unsigned held = HeldRefs();
     const ULONGLONG t0 = GetTickCount64();
-    // Pipeline: B posledniho snimku muze na GPU cekat na helper. Kdyz ho helper do 2 s neodesle, GPU uvolnit
-    // (helper ukoncit, signal z CPU) - jinak by Reset v DXVK cekal na necinnost GPU navzdy.
-    if (g_sh && !AckPending(2000) && !g_aborted) AbortPending("helper nepotvrdil snimek pred Reset");
-    const bool ok = FinishAllSlots();
+    SettlePending();
+    // Pomale GPU: kopie mostu smi dobihat az kPendingTimeoutMs (jeden pokus trva nejvys 2 s na slot). Limit bezi az od
+    // konce cekani na helper: to samo muze na pomalem PC trvat pres 30 s.
+    const ULONGLONG tGpu = GetTickCount64();
+    bool ok = FinishAllSlots();
+    while (!ok && !g_devLost && !g_failed && GetTickCount64() - tGpu < kPendingTimeoutMs) {
+        const ULONGLONG t1 = GetTickCount64();
+        ok = FinishAllSlots();
+        if (!ok && GetTickCount64() - t1 < 100) break;  // chyba, ne pomale GPU: opakovani nepomuze
+    }
     Log("most: pred Reset zarizeni hry - rozpracovane snimky mostu %s (%llu ms), uvolneno povrchu hry %u/%u%s",
         ok ? "dobehly" : "NEDOBEHLY", (unsigned long long)(GetTickCount64() - t0), held - HeldRefs(), held,
         g_devLost ? ", zarizeni Vulkan je ztracene" : "");
@@ -1530,8 +1547,7 @@ static bool SceneEnd(const SceneEndInfo& in) {
     // Handle VkImage obrazu DXVK se cte az po FlushRenderingCommands: CS vlakno DXVK ma pak prikazy snimku zpracovane,
     // takze pripadna vymena uloziste obrazu (premisteni pameti DXVK) uz probehla a nase kopie nepracuji se starym
     // VkImage (podezreni na vzacny MMU fault na fronte DXVK pri startu FG). Pozdejsi flush pred odeslanim zustava.
-    // [fg] EarlyFlush=0 = puvodni poradi (jen pro srovnani).
-    if (BridgeEarlyFlush()) g_idev->FlushRenderingCommands();
+    g_idev->FlushRenderingCommands();
     VkImageLayout dsL = VK_IMAGE_LAYOUT_GENERAL;
     VkImage dsImg = VK_NULL_HANDLE;
     D3DSURFACE_DESC dd = {};

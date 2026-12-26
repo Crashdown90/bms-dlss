@@ -87,8 +87,9 @@ float Interop_ActiveOutScale();
 // s verzi ("DLSS 310.9.16", "FSR 3.1.6") pro menu / OSD.
 void Interop_SetUpscaler(uint32_t upscaler);
 int Interop_ActiveUpscaler(const char** name);
-// DLSS je podle helperu trvale nedostupne (od verze 13, BmsdShared::helperDlssBroken): 0 = jde / helper se jeste
-// nevyjadril, 1 = NGX / DLSS na tomto systemu neni (jen NVIDIA RTX), 2 = jine trvale selhani (viz log helperu).
+// DLSS podle helperu nejde (od verze 13, BmsdShared::helperDlssBroken): 0 = jde / helper se jeste
+// nevyjadril, 1 = NGX / DLSS na tomto systemu neni (jen NVIDIA RTX), 2 = jine trvale selhani (viz log helperu),
+// 3 = docasne selhani: helper to zkusi znovu, zmena upscaleru v menu = pokus hned.
 int Interop_DlssBroken();
 // Most se za behu vypnul chybou (jednou true, pak false): proxy ukaze OSD
 bool Interop_TakeFailNote();

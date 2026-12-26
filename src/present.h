@@ -103,9 +103,6 @@ void Present_DiagTick(bool on);  // on = prekryv zapnuty (jinak jen vypne sber)
 bool Present_DiagGet(PresentDiag* o);
 // Limiter FG v poslednich 64 snimcich spal aspon v 8: strop drzi mod, regulator latence (latency.inl) ma jen merit.
 bool Present_FgLimiting();
-// v103g ([debug] PrefBpReg): cekani zpetneho tlaku v tomto Present (ms, 0 = bez nej) - regulator latence ho pocita jako
-// cekani na GPU, takze spi pred dalsim snimkem (pred odberem vstupu) misto aby hotovy snimek cekal pred predanim
-double Present_BpWaitMs();
 // Konec Present hry na vlakne renderu (po vsech spancich proxy): hlavni vlakno hry muze pokracovat (src/gamethreads.inl).
 void Present_FrameReleased();
 // Stav pro menu (stavovy radek) a log. Retezce jsou ASCII (cesky bez diakritiky, jako log); plati do dalsiho volani.
@@ -127,9 +124,7 @@ struct PresentFgInfo {
     const char* name;            // nazev a verze generatoru od helperu ("DLSS-G 310.9.16", "FSR FG 3.1.6"; "" = zadny)
     // Posledni interval statistiky, ve kterem pozadovany rezim generoval (menu je pri otevreni pozastavi): 0 = zatim nic
     float lastRealFps, lastOutFps, lastEvalMs;
-    int refreshHz;               // obnovovaci frekvence monitoru okna hry (0 = nezjistena)
-    float adaptTarget;           // adaptivni FSR: cil vystupu (FPS, po rezerve) a hranice doplnovani A (auto 90 %)
-    float adaptFill;
+    float adaptFill;             // adaptivni FSR: hranice doplnovani A (FPS; auto = 90 % cile vystupu po rezerve)
     bool adaptEngaged;           // adaptivni FSR prave generuje (jinak jen skutecne snimky: nad cilem / mrtva zona)
 };
 void Present_FgInfo(PresentFgInfo* out);
@@ -147,15 +142,12 @@ enum {
 // Duvod pro menu: BMSD_PFW_* (bmsd_shared.h) a navic tyto (preference nerozhoduje)
 enum { PFI_ALWAYS = 16, PFI_NOEST = 17, PFI_WAIT = 18, PFI_OFF = 19 };
 struct PresentFgPref {
-    int pref;         // PREF_* (z ini / menu)
-    int prof;         // profil, ktery opravdu plati (steady mimo DLSS-G adaptivni -> vyvazene)
     int why;          // BMSD_PFW_* nebo PFI_*
     bool gen;         // helper prave generuje
     float base;       // FPS hry bez generovani (zmereno, nebo odhad pri generovani; 0 = nezname)
     float nOn, nOff;  // prah zapnuti / vypnuti (FPS hry)
     float gain;       // zisk zobrazenych FPS v % (predpoved bez generovani, namereno pri generovani)
     float gainMin;    // nejmensi zisk profilu v % (< 0 = profil zisk nepouziva)
-    float target;     // cil vystupu
     bool rough;       // v103f (S10): base pri generovani je hruby odhad (omezeno GPU, < 2 vzorky kG -> spis nizko)
 };
 void Present_FgPrefInfo(PresentFgPref* out);

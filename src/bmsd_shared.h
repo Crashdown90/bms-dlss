@@ -195,7 +195,8 @@ struct BmsdShared {
                                   // nactene nvngx_dlss - i z NVIDIA App override, "FSR 3.1.6", ...; "" = zadny)
     // Od verze 13:
     int32_t helperDlssBroken;     // helper: 1 = DLSS je na tomto systemu trvale nedostupne (NGX init selhal, GPU bez
-                                  // DLSS, chybi DLL) -> menu volbu DLSS sedi ("jen NVIDIA RTX"); 0 = jde / zatim nevi
+                                  // DLSS, chybi DLL) -> menu volbu DLSS sedi ("jen NVIDIA RTX"); 2 = jine trvale
+                                  // selhani (sedi taky); 3 = docasne, helper to zkusi znovu (jde zvolit); 0 = jde / zatim nevi
     int32_t helperFsrBroken;      // helper (od v17, driv rezerva = 0): 1 = FSR a FSR FG 2x trvale nedostupne, protoze
                                   // chybi x64 Microsoft Visual C++ Redistributable (DLL AMD ho potrebuji); 0 = jde / nevi
     // Od verze 14: maska reaktivity (BMSD_IMG_MASK_IN). Proxy kazdy snimek: pocet pruhlednych / aditivnich draw

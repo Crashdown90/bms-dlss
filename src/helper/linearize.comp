@@ -50,14 +50,14 @@ float GridL(vec2 g) {  // L^s bilinearne z mrizky (stredy bloku na (i + 0.5) * 8
     ivec2 i0 = ivec2(floor(f));
     vec2 t = f - vec2(i0);
     ivec2 mx = ivec2(pc.gw - 1, pc.gh - 1);
-    // R = log2 L, G = log2 L sirokeho okoli (LightDemodWide; bez nej G = 0): L / L_siroke drzi uroven jasu sceny
-    vec2 a = imageLoad(uA, clamp(i0, ivec2(0), mx)).rg;
-    vec2 b = imageLoad(uA, clamp(i0 + ivec2(1, 0), ivec2(0), mx)).rg;
-    vec2 c = imageLoad(uA, clamp(i0 + ivec2(0, 1), ivec2(0), mx)).rg;
-    vec2 d = imageLoad(uA, clamp(i0 + ivec2(1, 1), ivec2(0), mx)).rg;
-    const vec2 v = mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+    // R = log2 L
+    float a = imageLoad(uA, clamp(i0, ivec2(0), mx)).r;
+    float b = imageLoad(uA, clamp(i0 + ivec2(1, 0), ivec2(0), mx)).r;
+    float c = imageLoad(uA, clamp(i0 + ivec2(0, 1), ivec2(0), mx)).r;
+    float d = imageLoad(uA, clamp(i0 + ivec2(1, 1), ivec2(0), mx)).r;
+    const float v = mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
     // B bloku (0, 0) = prumer log2 L pres cely obraz (LightDemodGlobal, pruchod 256; jinak 0): X = I * Lsceny / L
-    return exp2(pc.pw * (v.x - v.y - imageLoad(uA, ivec2(0)).b));
+    return exp2(pc.pw * (v - imageLoad(uA, ivec2(0)).b));
 }
 #endif
 

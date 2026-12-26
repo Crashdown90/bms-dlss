@@ -96,12 +96,11 @@ static struct {
     double capFps;           // strop skutecnych FPS ve stavu jen skutecne (capK x moznosti GPU; 0 = jen cil)
     double capK = 1.0;       // podil moznosti GPU pro strop (1 = bez stropu; snizuje se az po namerenem preskakovani)
     double capCeil = 1.0;    // kam se k vraci (k pri poslednim preskakovani - 0,01; po 30 s bez preskakovani +0,01)
-    LONGLONG skQ, kFreezeUntil, engLostQ;
+    LONGLONG skQ, engLostQ;
     uint32_t sk0, pr0;
     unsigned skBadRun;       // cistych 2s oken po sobe s preskocenymi > 1 %
     double skOkS, skCeilS;   // sekund cistych oken bez preskakovani (navrat k / stropu navratu)
     bool skDirty;            // v okne byl zaskub nebo neplatne okno -> do ladeni k se nepocita
-    double serK0, serSh0;    // serie snizovani: k pred prvnim snizenim a podil preskocenych tehdy
     LONGLONG capGiveQ;       // v103g: strop na dolni mezi nepomohl -> generovat (0 = ne)
     double capGiveS = 120.0; // ... a pak tak dlouho nevypinat podle odhadu (dalsi x2, nejvys 600 s)
     uint64_t skIntS, skIntP; // interval radku: preskoceno / celkem ve stavu jen skutecne
@@ -119,7 +118,7 @@ static struct {
     const char* bad = "zatim zadne okno";
     const char* profNote;
     // interval radku
-    unsigned nEval, nBad, nSw, nSwPref, nOnReq, nOffReq;
+    unsigned nEval, nBad, nSw, nOnReq, nOffReq;
     const char* badLast;
     // zobrazeno celkem (presCount*) po ~100 ms - vystup za posledni ~1 s
     LONGLONG pq[24];
@@ -140,20 +139,16 @@ static void PfPublish(uint32_t w) {
     MemoryBarrier();
 }
 
-// v103g: zakladni k ([debug] PrefCapK, 1 = bez stropu)
-static double PfKBase() { return cfg.prefCap ? std::min(1.0, std::max(0.85, cfg.prefCapK)) : 1.0; }
-// Strop "jen skutecne" znovu od zakladniho k (PrefCapK; 1 = bez stropu): prepnuti stavu, nacitani / zmena sceny, start rozhodovani
+// Strop "jen skutecne" znovu od k = 1 (bez stropu): prepnuti stavu, nacitani / zmena sceny, start rozhodovani
 static void PfCapReset(const char* why) {
     auto& P = g_pf;
-    const double kb = PfKBase();
-    if (why && (fabs(P.capK - kb) > 0.001 || fabs(P.capCeil - kb) > 0.001))
-        Log("FG kdy generovat: strop jen skutecne k %.2f -> %.2f (%s) - %s", P.capK, kb, kb < 0.999 ? "zakladni" : "bez stropu", why);
-    P.capK = P.capCeil = kb;
+    if (why && (fabs(P.capK - 1.0) > 0.001 || fabs(P.capCeil - 1.0) > 0.001))
+        Log("FG kdy generovat: strop jen skutecne k %.2f -> 1.00 (bez stropu) - %s", P.capK, why);
+    P.capK = P.capCeil = 1.0;
     P.capFps = 0.0;
     P.skBadRun = 0;
     P.skOkS = P.skCeilS = 0.0;
-    P.serK0 = 0.0;
-    P.skQ = P.kFreezeUntil = 0;
+    P.skQ = 0;
 }
 
 // Historie podminek (K3): podil vyhodnoceni s podminkou za poslednich sec s; span = jak daleko historie saha
@@ -264,8 +259,6 @@ static const char* PfWhyTxt(int why) {
 //  - preskoceno > 1 % a GPU na hrane (1000 / G < 1,2 x cil) ve 2 oknech po sobe (> 5 % v jednom) -> k - 0,02
 //    (pri > 5 % nejvys 0,95: t1 bez stropu 10-15 % pri GPU 100 %, t1c 94-97 % -> 0,01-0,8 %); strop navratu =
 //    k pred snizenim - 0,01;
-//  - snizeni o 0,04 v jedne serii nezlepsilo podil (>= 0,7 x puvodniho): preskakovani ma jinou pricinu -> k zpet
-//    a ladeni na 60 s stoji;
 //  - okno s < 0,5 % preskocenych: po 5 s k + 0,01 (nejvys strop navratu), po 30 s na stropu navratu strop + 0,01;
 //  - nacitani (snimek > 1 s), prepnuti stavu a start rozhodovani: k = 1 (PfCapReset).
 static void PfCapTune(LONGLONG now, int act, const PfWin& w, double G, double F) {
@@ -296,7 +289,7 @@ static void PfCapTune(LONGLONG now, int act, const PfWin& w, double G, double F)
         if (sh > 0.01 && edge) {
             P.skOkS = P.skCeilS = 0.0;
             ++P.skBadRun;
-            if (now >= P.kFreezeUntil && (P.skBadRun >= 2 || sh > 0.05)) {
+            if (P.skBadRun >= 2 || sh > 0.05) {
                 P.skBadRun = 0;
                 // v103g (pozadavek uzivatele): pri trvalem preskakovani se k nevraci na 1 (v103f "snizeni nepomohlo" ->
                 // 60 s ~10 % preskocenych), ale klesa dal az na 0,85; kdyz ani dolni mez nepomuze, radeji generovat
@@ -308,11 +301,7 @@ static void PfCapTune(LONGLONG now, int act, const PfWin& w, double G, double F)
                             "radeji generovat (120 s bez vypnuti podle odhadu)",
                             P.capK, sh * 100.0, win);
                     }
-                } else if (P.capK > 0.851) {
-                    if (P.serK0 <= 0.0) {
-                        P.serK0 = P.capK;
-                        P.serSh0 = sh;
-                    }
+                } else {
                     const double k0 = P.capK;
                     P.capCeil = std::min(P.capCeil, k0 - 0.01);
                     P.capK = std::max(0.85, sh > 0.05 ? std::min(k0 - 0.05, 0.95) : k0 - 0.02);
@@ -323,7 +312,6 @@ static void PfCapTune(LONGLONG now, int act, const PfWin& w, double G, double F)
             }
         } else if (sh < 0.005) {
             P.skBadRun = 0;
-            P.serK0 = 0.0;
             P.skOkS += win;
             if (P.capK < P.capCeil - 1e-6) {
                 P.skCeilS = 0.0;
@@ -333,15 +321,14 @@ static void PfCapTune(LONGLONG now, int act, const PfWin& w, double G, double F)
                     if (P.capK >= P.capCeil - 1e-6)
                         Log("FG kdy generovat: strop jen skutecne k zpet na %.2f (bez preskakovani)", P.capK);
                 }
-            } else if (P.capCeil < PfKBase() - 0.001) {
+            } else if (P.capCeil < 0.999) {
                 P.skCeilS += win;
                 if (P.skCeilS >= 30.0) {
-                    P.capCeil = std::min(PfKBase(), P.capCeil + 0.01);
+                    P.capCeil = std::min(1.0, P.capCeil + 0.01);
                     P.capK = P.capCeil;
                     P.skCeilS = 0.0;
-                    if (P.capK >= PfKBase() - 0.001)
-                        Log("FG kdy generovat: strop jen skutecne k %.2f (%s) - 30 s bez preskakovani", P.capK,
-                            P.capK >= 0.999 ? "bez stropu" : "zakladni");
+                    if (P.capK >= 0.999)
+                        Log("FG kdy generovat: strop jen skutecne k %.2f (bez stropu) - 30 s bez preskakovani", P.capK);
                 }
             }
         } else {

@@ -8,7 +8,7 @@ Requirements
   bin\thirdparty\dxvk-windows-x86\d3d9.dll; it comes with the game).
 - Graphics card with Vulkan. DLSS / DLAA / DLSS Frame Generation: NVIDIA GeForce RTX
   (DLSS-G is RTX 40+, more than 2x up to 6x: RTX 50 series). FSR upscaling and FSR frame
-  generation (2x, 3x-5x with the mod's own generator): any card with Vulkan.
+  generation (2x, 3x-6x with the mod's own generator): any card with Vulkan.
 - In the game options: anti-aliasing (MSAA) off. The mod replaces it.
 
 Install
@@ -63,7 +63,7 @@ Pozadavky
   bin\thirdparty\dxvk-windows-x86\d3d9.dll; je soucasti hry).
 - Graficka karta s Vulkanem. DLSS / DLAA / DLSS Frame Generation: NVIDIA GeForce RTX
   (DLSS-G od RTX 40, vic nez 2x az 6x: rada RTX 50). FSR upscaling a FSR Frame Generation
-  (2x, 3x-5x vlastnim generatorem modu): libovolna karta s Vulkanem.
+  (2x, 3x-6x vlastnim generatorem modu): libovolna karta s Vulkanem.
 - V nastaveni hry vypni vyhlazovani (MSAA), mod ho nahrazuje.
 
 Instalace

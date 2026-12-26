@@ -97,7 +97,6 @@ foreach ($sh in @(@('mv', 'kMvCompSpv', 'mv', ''), @('alpha', 'kAlphaCompSpv', '
                   @('light2', 'kLight2ScCompSpv', 'light2_sc', '-DSC_OUT'),
                   @('weapontrail', 'kWeaponTrailCompSpv', 'weapontrail', ''),
                   @('demod', 'kDemodCompSpv', 'demod', ''),
-                  @('demod', 'kDemodOutCompSpv', 'demod_out', '-DDEM_OUT'),
                   @('linearize', 'kLinearizeDemCompSpv', 'linearize_dem', '-DDEM'),
                   @('linearize', 'kLinearizeScDemCompSpv', 'linearize_sc_dem', '-DSC_IN -DDEM'),
                   @('alpha', 'kAlphaHdrDemCompSpv', 'alpha_hdr_dem', '-DHDR_IN -DDEM'),

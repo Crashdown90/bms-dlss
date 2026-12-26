@@ -16,7 +16,7 @@
 //    deskriptoru se recykluji po 40 pouzitich pruchodu). Tj. nejvys 3 pary v letu a nejvys AFG_MAX_INTERP_PER_PAIR
 //    mezisnimku na par.
 //  - Obrazy volajiciho (MV, hloubka, vystup mezisnimku) musi zit, dokud muze GPU provadet prikazy, ktere na ne
-//    odkazuji. Pred zrusenim / znovuvytvorenim techto obrazu: GPU v klidu + AfgReleaseViews (nebo AfgDestroy).
+//    odkazuji. Pred zrusenim / znovuvytvorenim techto obrazu: GPU v klidu + AfgDestroy.
 #pragma once
 
 #include <vulkan/vulkan.h>
@@ -79,7 +79,6 @@ struct AfgPairInfo {
 bool AfgCreate(const AfgDevice& dev, const AfgCreateInfo& ci, std::string* err);
 // Zruseni. GPU musi byt v klidu (zadne rozpracovane prikazy AFG).
 void AfgDestroy();
-bool AfgReady();
 // VRAM kontextu (vnitrni obrazy FFX + sdilene obrazy + vlastni obrazy AFG + buffer konstant), 0 = neni kontext.
 size_t AfgVramBytes();
 // Nazev pro log / menu, napr. "FSR 3.1.4 AFG".
@@ -100,7 +99,3 @@ bool AfgRecordPair(VkCommandBuffer cmd, const AfgPairInfo& p);
 // snimek se mezi volanimi neposouva. Po resetu (AfgPairInfo::reset, mezera ve frameId, prvni snimek, zmena sceny
 // podle optical flow) je vystup kopie aktualniho snimku.
 bool AfgRecordInterp(VkCommandBuffer cmd, float t, VkImage out, VkImageView outView);
-
-// Zrusi vsechny pohledy FFX na obrazy volajiciho (MV, hloubka, vystupy). GPU musi byt v klidu. Potom smi volajici
-// sve obrazy zrusit; dalsi AfgRecordPair funguje normalne.
-void AfgReleaseViews();

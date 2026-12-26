@@ -77,9 +77,9 @@ struct OmRec {
     uint8_t ibDyn;                 // dynamicky IB: IB a StartIndex nejsou v klici
     uint8_t cull;                  // D3DRS_CULLMODE hry
     uint8_t flags;                 // OMF_*
-    uint8_t vm;                    // zbran v ruce ([mv] Viewmodel): viewport Z minZ..maxZ (0..0.1), vlastni FOV
+    uint8_t vm;                    // zbran v ruce ([mv] Viewmodel): viewport Z 0..maxZ (0.1), vlastni FOV
     UINT vpW, vpH;                 // viewport draw pri zaznamu (od (0, 0); cast B: mensi nez cil)
-    float minZ, maxZ;              // viewport Z pri zaznamu (svet 0..1, zbran 0..0.1)
+    float maxZ;                    // viewport Z 0..maxZ pri zaznamu (svet 1, zbran 0.1)
     float clip[16];                // brush: c4..c7 (cModelViewProj), jinak c8..c11 (cViewProj); stin, bez jitteru
     float vp[16];                  // c8..c11 (cViewProj) pri zaznamu, bez jitteru: kontrola kamery (u brushe engine
                                    // c8 nastavuje taky, krok0: c4 = c8 * c58..c60 u 64/64 draw)
@@ -115,7 +115,6 @@ static DWORD g_omGuardThread;  // vlakno, ktere prave dela davku (0 = zadne): je
 static unsigned g_omGuardHits;
 // Totez pro kresleni menu / OSD pred Present (src\menu.inl, OverlayRender): vlakno, ktere prave kresli prekryv
 static DWORD g_ovGuardThread;
-static unsigned g_ovGuardHits;
 static bool g_omGuardLogged, g_omFailLogged, g_omTargetLogged, g_omDeclFullLogged;
 
 static IDirect3DDevice9* g_omDev;          // zarizeni, na kterem vznikly objekty nize
@@ -179,10 +178,7 @@ static inline bool OmGuarded() {
         ++g_omGuardHits;
         return true;
     }
-    if (g_ovGuardThread == tid) {
-        ++g_ovGuardHits;
-        return true;
-    }
+    if (g_ovGuardThread == tid) return true;
     return false;
 }
 
@@ -598,7 +594,6 @@ static void OmRecord(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, INT base, UINT 
         r.vm = vm ? 1 : 0;
         r.vpW = g_vp.Width;
         r.vpH = g_vp.Height;
-        r.minZ = g_vp.MinZ;
         r.maxZ = g_vp.MaxZ;
         memcpy(r.clip, clip, sizeof r.clip);
         memcpy(r.vp, &g_vsConst[8 * 4], sizeof r.vp);
@@ -821,10 +816,10 @@ static unsigned OmDrawList(IDirect3DDevice9* d, bool skinOk, OmStat& st, bool* d
     JitterForViewport(rw, rh, &jx, &jy);
     d->SetPixelShader(g_omPS);
     d->SetPixelShaderConstantF(0, psC, 1);
-    // c1: hloubka do B = MinZ + z/w * (MaxZ - MinZ) jako viewport hry (svet 0..1, zbran v ruce 0..0.1)
+    // c1: hloubka do B = z/w * MaxZ jako viewport hry (svet 0..1, zbran v ruce 0..0.1)
     float psZ[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     d->SetPixelShaderConstantF(1, psZ, 1);
-    float curMinZ = 0.0f, curMaxZ = 1.0f;
+    float curMaxZ = 1.0f;
     if (skinOk) {
         o_SetTexture(d, D3DVERTEXTEXTURESAMPLER0, g_omPalTex);
         static const struct {
@@ -900,13 +895,11 @@ static unsigned OmDrawList(IDirect3DDevice9* d, bool skinOk, OmStat& st, bool* d
             o_SetRenderState(d, D3DRS_CULLMODE, r.cull);
             lastCull = r.cull;
         }
-        if (r.minZ != curMinZ || r.maxZ != curMaxZ) {  // zbran v ruce: Z rozsah viewportu jako hra
-            curMinZ = r.minZ;
+        if (r.maxZ != curMaxZ) {  // zbran v ruce: Z rozsah viewportu jako hra
             curMaxZ = r.maxZ;
-            const D3DVIEWPORT9 vz = {0, 0, rw, rh, curMinZ, curMaxZ};
+            const D3DVIEWPORT9 vz = {0, 0, rw, rh, 0.0f, curMaxZ};
             o_SetViewport(d, &vz);
-            psZ[0] = curMaxZ - curMinZ;
-            psZ[1] = curMinZ;
+            psZ[0] = curMaxZ;
             d->SetPixelShaderConstantF(1, psZ, 1);
         }
         const float alpha = (r.flags & OMF_STATIC) ? 2.0f : 1.0f;

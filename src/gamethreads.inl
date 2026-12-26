@@ -13,8 +13,7 @@
 //    limiteru a regulatoru latence, Present_FrameReleased) a skoncilo nejvys 2 ms po nem. Spanek (Sleep > 0 ms, napr.
 //    host_sleep) a ostatni cekani se pocitaji zvlast jako cas hlavniho vlakna.
 //    M (cas hlavniho vlakna na snimek) = interval snimku - cekani na render.
-//  - Vsechna vlakna procesu (CPU % jadra, jmeno vlakna) a nove nactene moduly k hakovani: vlastni vlakno jednou za
-//    ~5 s, na vlakne renderu se nic z toho nedela.
+//  - Nove nactene moduly k hakovani: vlastni vlakno jednou za ~5 s, na vlakne renderu se nic z toho nedela.
 //  - Vytizeni enginu GPU (citace jadra grafiky D3DKMTQueryStatistics, RunningTime uzlu adapteru okna hry, proces hry
 //    + proces helperu; globalni citac uzlu 3D ovladac NVIDIA nevraci): vlakno mereni vypise vsechny uzly a vybere
 //    nejvytizenejsi (3D), vlakno renderu ho cte jednou za snimek (cas behu enginu od minuleho snimku = prace GPU na snimek bez necinnosti, nezavisle na tom, kdy
@@ -25,11 +24,9 @@ enum { GTA_WREND = 0, GTA_WOTHER, GTA_SLEEP, GTA_YIELD, GTA_NWAIT, GTA_NWREND, G
 static volatile LONGLONG g_gtAcc[GTA_N];  // jen hlavni vlakno pricita (Interlocked), vlakno renderu cte
 static volatile LONGLONG g_gtRelQ;        // posledni uvolneni snimku vlaknem renderu (QPC)
 static LONGLONG g_gtRwA, g_gtRwB;         // posledni cekani hlavniho vlakna na render: zacatek, konec (jen hlavni vlakno)
-static volatile LONG g_gtMainTid, g_gtRendTid, g_gtWorkTid;
+static volatile LONG g_gtMainTid, g_gtRendTid;
 static volatile LONG g_gtHookedMods, g_gtHookedFns;
-static volatile float g_gtTscPerMsF;  // pro vlakno mereni
 static SRWLOCK g_gtTxtLock = SRWLOCK_INIT;
-static char g_gtTxt[700];  // posledni prehled vlaken (vlakno mereni)
 static char g_gtGpuTxt[300];  // posledni prehled uzlu GPU (vlakno mereni, pod g_gtTxtLock)
 static volatile LONG g_gtNode = -1;  // nejvytizenejsi uzel GPU (-1 = nezname)
 static volatile LONG g_gtLuidLo, g_gtLuidHi, g_gtNodes;  // adapter okna hry (vlakno renderu nastavi, mereni cte)
@@ -469,7 +466,6 @@ static const GtFn kGtFns[] = {
     {"ShowWindow", (void*)&Md_ShowWindow, (void**)&o_MdShowWindow, true},
     {"SetForegroundWindow", (void*)&Md_SetForegroundWindow, (void**)&o_MdSetFg, true},
 };
-static const int kGtFnN = (int)(sizeof kGtFns / sizeof kGtFns[0]);
 
 static bool GtResolve() {
     HMODULE k = GetModuleHandleW(L"kernel32.dll"), u = GetModuleHandleW(L"user32.dll");
@@ -482,7 +478,7 @@ static bool GtResolve() {
 }
 
 // Imports modulu m: funkce z kGtFns z kernel32 / kernelbase / api-ms-win-core-* / user32 -> hacky. Vraci pocet.
-static int GtPatchModule(HMODULE m, bool input) {
+static int GtPatchModule(HMODULE m) {
     auto base = (const BYTE*)m;
     auto dos = (const IMAGE_DOS_HEADER*)base;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
@@ -562,7 +558,7 @@ static void GtPatchGame() {
             g_gtInLo = (uintptr_t)mods[i];
             g_gtInHi = g_gtInLo + nt->OptionalHeader.SizeOfImage;
         }
-        const int n = GtPatchModule(mods[i], input);
+        const int n = GtPatchModule(mods[i]);
         if (n > 0) {
             InterlockedIncrement(&g_gtHookedMods);
             InterlockedExchangeAdd(&g_gtHookedFns, n);
@@ -570,99 +566,13 @@ static void GtPatchGame() {
     }
 }
 
-// Prehled vsech vlaken procesu (vlakno mereni, ~5 s): CPU % jednoho jadra, jmeno
-static void GtThreadList(double el) {
-    struct T {
-        DWORD tid;
-        HANDLE h;
-        ULONG64 cyc;
-        bool seen;
-    };
-    static T s_t[192];
-    static int s_n;
-    typedef HRESULT(WINAPI * PFN_GTD)(HANDLE, PWSTR*);
-    static PFN_GTD s_gtd = (PFN_GTD)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription");
-    const float tsc = g_gtTscPerMsF;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    for (int i = 0; i < s_n; ++i) s_t[i].seen = false;
-    struct R {
-        double pct;
-        DWORD tid;
-        int idx;
-    } r[192];
-    int nr = 0, total = 0;
-    double sum = 0.0;
-    THREADENTRY32 te = {sizeof te};
-    const DWORD pid = GetCurrentProcessId();
-    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
-        if (te.th32OwnerProcessID != pid) continue;
-        ++total;
-        int i = 0;
-        while (i < s_n && s_t[i].tid != te.th32ThreadID) ++i;
-        if (i == s_n) {
-            if (s_n >= 192) continue;
-            HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
-            if (!h) continue;
-            s_t[i] = {te.th32ThreadID, h, 0, false};
-            ULONG64 c = 0;
-            if (QueryThreadCycleTime(h, &c)) s_t[i].cyc = c;
-            ++s_n;
-            s_t[i].seen = true;
-            continue;  // nove vlakno: az od dalsiho prehledu
-        }
-        s_t[i].seen = true;
-        ULONG64 c = 0;
-        if (!QueryThreadCycleTime(s_t[i].h, &c)) continue;
-        const double ms = tsc > 0.0f ? (double)(c - s_t[i].cyc) / tsc : 0.0;
-        s_t[i].cyc = c;
-        const double pct = el > 0.0 ? ms * 100.0 / el : 0.0;
-        sum += pct;
-        if (nr < 192) r[nr++] = {pct, te.th32ThreadID, i};
-    }
-    CloseHandle(snap);
-    std::sort(r, r + nr, [](const R& a, const R& b) { return a.pct > b.pct; });
-    char txt[700];
-    size_t pos = (size_t)snprintf(txt, sizeof txt, "vlakna procesu %d, CPU celkem %.0f %% jadra:", total, sum);
-    for (int i = 0; i < nr && i < 8 && r[i].pct >= 0.5 && pos < sizeof txt - 80; ++i) {
-        char nm[48] = "";
-        if ((LONG)r[i].tid == g_gtMainTid) snprintf(nm, sizeof nm, "hlavni");
-        else if ((LONG)r[i].tid == g_gtRendTid) snprintf(nm, sizeof nm, "render");
-        else if ((LONG)r[i].tid == g_gtWorkTid) snprintf(nm, sizeof nm, "mereni vlaken");
-        else {
-            PWSTR d = nullptr;
-            if (s_gtd && SUCCEEDED(s_gtd(s_t[r[i].idx].h, &d)) && d) {
-                int k = 0;
-                for (; d[k] && k < 40; ++k) nm[k] = d[k] < 128 && d[k] >= 32 ? (char)d[k] : '?';
-                nm[k] = 0;
-            }
-            if (d) LocalFree(d);
-            if (!nm[0]) snprintf(nm, sizeof nm, "tid %lu", r[i].tid);
-        }
-        pos += (size_t)snprintf(txt + pos, sizeof txt - pos, "%s %s %.0f", i ? "," : "", nm, r[i].pct);
-    }
-    for (int i = 0; i < s_n;) {  // skoncena vlakna (az po jmenech: indexy r[].idx plati jen do ted)
-        if (s_t[i].seen) {
-            ++i;
-            continue;
-        }
-        CloseHandle(s_t[i].h);
-        s_t[i] = s_t[--s_n];
-    }
-    AcquireSRWLockExclusive(&g_gtTxtLock);
-    memcpy(g_gtTxt, txt, sizeof txt);
-    ReleaseSRWLockExclusive(&g_gtTxtLock);
-}
-
 static DWORD WINAPI GtWorker(void*) {
-    InterlockedExchange(&g_gtWorkTid, (LONG)GetCurrentThreadId());
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     LONGLONG prev = Qpc();
     for (;;) {
         GtPatchGame();
         o_GtSleep(5000);
         const LONGLONG now = Qpc();
-        GtThreadList(Ms(prev, now));
         GtGpuList(Ms(prev, now));
         prev = now;
     }
@@ -707,7 +617,7 @@ static void GtInit() {
     if (t) CloseHandle(t);
     else Log("vlakna hry: vlakno mereni nevzniklo - jen CPU cas a cekani bez prehledu vlaken");
     Log("vlakna hry: mereni zapnuto ([debug] GameThreads=1): CPU cas hlavniho vlakna a vlakna renderu, cekani hlavniho "
-        "vlakna (hacky IAT modulu hry), prehled vlaken");
+        "vlakna (hacky IAT modulu hry)");
 }
 
 static void GtFrame(LONGLONG now, GtSample* o) {
@@ -725,10 +635,7 @@ static void GtFrame(LONGLONG now, GtSample* o) {
     }
     // prevod tiku TSC na ms (QueryThreadCycleTime pocita tiky TSC)
     const double el0 = Ms(g_gt.tsc0q, now);
-    if (el0 > 500.0) {
-        g_gt.tscPerMs = (double)(__rdtsc() - g_gt.tsc0) / el0;
-        g_gtTscPerMsF = (float)g_gt.tscPerMs;
-    }
+    if (el0 > 500.0) g_gt.tscPerMs = (double)(__rdtsc() - g_gt.tsc0) / el0;
     // hlavni vlakno = vlakno okna hry (overit nejvys 1x za ~1 s)
     if (g_gameWnd && (!g_gt.hMain || now - g_gt.lastTid > g_qpf.QuadPart)) {
         g_gt.lastTid = now;
@@ -785,9 +692,7 @@ static void GtFrame(LONGLONG now, GtSample* o) {
                         a2 >= 0.0 ? ", citac zase jde" : h2 ? " (citac dal nejde, zkusi se znovu za 2 s)" : "");
                 }
                 if (a2 >= 0.0) {
-                    HANDLE old = g_gtGameProc;
                     g_gtGameProc = h2;  // stary handle nezavirat: vlakno mereni ho muze prave pouzivat (nejvys par handlu za beh)
-                    (void)old;
                     a = a2;
                     s_gpFails = 0;
                     g_gt.nodeMs = -1.0;  // prvni rozdil s novym handlem zahodit
@@ -871,23 +776,21 @@ static void GtLog(double el) {
     LONGLONG d[GTA_N];
     for (int i = 0; i < GTA_N; ++i) d[i] = a[i] - g_gt.accLog[i];
     memcpy(g_gt.accLog, a, sizeof a);
-    char txt[700], gtx[300];
+    char gtx[300];
     AcquireSRWLockShared(&g_gtTxtLock);
-    memcpy(txt, g_gtTxt, sizeof txt);
     memcpy(gtx, g_gtGpuTxt, sizeof gtx);
     ReleaseSRWLockShared(&g_gtTxtLock);
-    txt[sizeof txt - 1] = 0;
     gtx[sizeof gtx - 1] = 0;
     const double n = g_gt.nOk ? (double)g_gt.nOk : 1.0, dt = g_gt.n ? g_gt.sDt / g_gt.n : 0.0;
     const double M = g_gt.nOk ? dt - g_gt.sWr / n : 0.0;
     Log("vlakna hry %.1f s: snimku %u (s merenim %u), interval %.2f ms | hlavni vlakno: CPU %.2f ms/snimek, cekani na render "
         "%.2f, jine cekani %.2f, spanek %.2f, yield %.3f ms/snimek -> M = %.2f ms (%.1f FPS) | render: CPU %.2f ms/snimek | "
         "cekani hlavniho vlakna %lld (na render %lld), konec po uvolneni snimku <0,1 / 0,25 / 0,5 / 1 / 2 / 5 / vic ms: "
-        "%lld / %lld / %lld / %lld / %lld / %lld / %lld | hacky IAT %ld modulu, %ld funkci | %s | %s (snimek cte uzel %ld)",
+        "%lld / %lld / %lld / %lld / %lld / %lld / %lld | hacky IAT %ld modulu, %ld funkci | %s (snimek cte uzel %ld)",
         el / 1000.0, g_gt.n, g_gt.nOk, dt, g_gt.sMc / n, g_gt.sWr / n, g_gt.sWo / n, g_gt.sSl / n, g_gt.sY / n, M,
         M > 0.5 ? 1000.0 / M : 0.0, g_gt.sRc / n, d[GTA_NWAIT], d[GTA_NWREND], d[GTA_H0], d[GTA_H0 + 1], d[GTA_H0 + 2],
         d[GTA_H0 + 3], d[GTA_H0 + 4], d[GTA_H0 + 5], d[GTA_H0 + 6], g_gtHookedMods, g_gtHookedFns,
-        txt[0] ? txt : "prehled vlaken zatim neni", gtx[0] ? gtx : "GPU bez citacu", g_gtNode);
+        gtx[0] ? gtx : "GPU bez citacu", g_gtNode);
     g_gt.sDt = g_gt.sMc = g_gt.sRc = g_gt.sWr = g_gt.sWo = g_gt.sSl = g_gt.sY = 0.0;
     g_gt.n = g_gt.nOk = 0;
 }

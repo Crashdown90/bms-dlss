@@ -45,7 +45,6 @@
 #include <d3d9.h>
 #include <d3dkmthk.h>
 #include <psapi.h>
-#include <tlhelp32.h>
 #include <intrin.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -105,9 +104,6 @@ struct PCfg {
     bool prefBp = true;            // [debug] PrefBackpressure (v103f3, vychozi 1 od f4): zpetny tlak ve stavu jen skutecne
     bool prefCap = true;           // [debug] PrefCap (v103f, testy S1): 0 = stav jen skutecne s preferenci nikdy bez stropu
     bool noGenCap = true;          // [debug] NoGenCap: strop a zpetny tlak, kdyz je FG zapnuta, ale negeneruje (FgNoGen)
-    bool prefBpReg = false;        // [debug] PrefBpReg (v103g): regulator latence pocita cekani zpetneho tlaku jako cekani na GPU
-    double prefCapK = 1.0;         // [debug] PrefCapK (v103g): zakladni k stropu jen skutecne (0,85 .. 1; 1 = bez stropu,
-                                   // dokud presenter nepreskakuje): hra tesne pod moznosti GPU = prazdna fronta, nizsi latence
     int gpPrio = 0;                // [fg] GamePresentPriority (v103f): globalni priorita fronty presenteru 0 / 1 HIGH / 2 REALTIME
     bool fgPauseInMenu = false;    // [fg] PauseInMenu: otevrene menu modu = FG pozastavit (vychozi 0 od 2026-11-21:
                                    // zmeny FG v menu maji byt videt hned; menu je v UI vrstve HUD-less)
@@ -176,7 +172,6 @@ static volatile bool g_bpWant;
 static volatile double g_bpMaxMs = 20.0;
 static bool g_bpSolo;      // totez pro FG zapnutou, ktera negeneruje (FgNoGen, jen vlakno renderu)
 static double g_bpSoloMs = 20.0;
-static double g_bpLastMs;  // v103g: cekani zpetneho tlaku v poslednim Present (Present_BpWaitMs)
 bool g_feCsvInit;    // [debug] FgEstCsv: snimky kolem prepnuti do bms_dlss_fgest.csv (src/fgest.inl)
 bool g_scOn = true;  // [debug] SelfCheck: samokontroly (radky "KONTROLA" v logu), viz SelfCheck
 int g_gpuFailTest;   // [debug] GpuFailTest (ladeni zalozni cesty adaptivniho FG): bit 0 (1) = citac GPU procesu hry
@@ -400,7 +395,6 @@ PImg g_hl[K];
 bool g_hlImages;                 // g_hl v teto generaci existuji
 IDirect3DSurface9* g_hlRT;       // D3DPOOL_DEFAULT: pred Resetem uvolnit
 UINT g_hlRTW, g_hlRTH;
-D3DFORMAT g_hlRTFmt;
 bool g_hlFrame;
 bool g_hlRTFailLogged;
 ULONGLONG g_hlRTRetryTick;  // po selhani CreateRenderTarget (malo VRAM) dalsi pokus az po tomto case (ne kazdy snimek)
@@ -425,7 +419,7 @@ uint64_t g_N;                 // posledni zverejneny snimek
 const uint64_t kFenceNs = 2000000000ull;
 
 // ---- helper ----
-HANDLE g_map, g_evFrame, g_evDone, g_proc, g_watch;
+HANDLE g_map, g_evFrame, g_evDone, g_proc;
 DWORD g_helperPid;
 BmsdPresentShared* g_sh;
 int32_t g_gen;
@@ -461,7 +455,6 @@ const char* g_liveBlock;   // proc zarizeni hry neni presmerovane a FG za behu n
 bool g_dxvkOnGame;        // DXVK uz nekdy prezentoval primo do okna hry (drzi na nem swapchain - sonda by hlasila
                            // "obsazene" kvuli nemu samotnemu)
 unsigned g_switches;       // pocet prepnuti presenteru za behu (log)
-LONGLONG g_switchQpc;      // zacatek posledniho zapnuti presenteru (mereni: zapnuti -> prvni snimek od helperu)
 ULONGLONG g_startTick, g_ackTick;
 ULONGLONG g_startChk, g_startPaused;  // limit startu: posledni kontrola a cas, kdy limit stal (pauza hry, prace helperu)
 uint64_t g_lastAck;
@@ -979,7 +972,7 @@ bool StartHelper(IDirect3DDevice9* d) {
     g_sh->semReadyHandle = ExportSem(g_semReady);
     g_sh->semDoneHandle = ExportSem(g_semDone);
     if (!g_sh->semReadyHandle || !g_sh->semDoneHandle) return Log("prezentace: export semaforu selhal"), false;
-    g_watch = CreateThread(nullptr, 0, WatchProc, nullptr, 0, nullptr);
+    if (HANDLE watch = CreateThread(nullptr, 0, WatchProc, nullptr, 0, nullptr)) CloseHandle(watch);  // vlakno bezi dal
     Log("prezentace: %s (pid %lu), okno hry %p, prezentacni okno helperu %p",
         cfg.inMain ? "prezentuje hlavni helper" : "helper spusten", g_helperPid, (void*)g_gameWnd, (void*)g_presWnd);
     return true;
@@ -1653,7 +1646,6 @@ bool RestartHelper() {
     g_sh->gameHwnd = (uint64_t)(uintptr_t)g_presWnd;
     g_sh->gpEnable = g_gpActive ? (1u | ((cfg.gamePresentEarly || (g_gpDebug & 16384)) ? 2u : 0u)) : 0u;
     g_sh->gpState = BMSD_PST_START;
-    g_sh->gpMsg[0] = 0;
     g_sh->fgMode = (uint32_t)g_fgMode;
     g_sh->fgMultiplier = FgMultShared();
     g_sh->fgPause = g_fgPause ? 1 : 0;
@@ -1669,7 +1661,6 @@ bool RestartHelper() {
 // Zapnuti presenteru (start hry s FG, nebo FG zapnuta za behu z PS_OFF). false = zaloha.
 bool StartPresenter(IDirect3DDevice9* d) {
     const bool restart = g_state == PS_OFF && g_sh != nullptr;
-    g_switchQpc = Qpc();
     g_startTick = GetTickCount64();
     g_startChk = g_startPaused = 0;
     if (!g_vkReady && !InitVk(d)) return Fallback("Vulkan DXVK nedostupny"), false;
@@ -1723,15 +1714,6 @@ bool StartPresenter(IDirect3DDevice9* d) {
     return true;
 }
 
-static bool PresentEarlyFlush() {
-    static int s_v = -1;
-    if (s_v < 0) {
-        const std::wstring ini = std::wstring(ProxyDir()) + L"\\bms_dlss.ini";
-        s_v = GetPrivateProfileIntW(L"fg", L"EarlyFlush", 1, ini.c_str()) != 0 ? 1 : 0;
-    }
-    return s_v != 0;
-}
-
 // Snimek pro helper: kopie backbufferu do sdileneho obrazu, signal. false = snimek nepredan.
 bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
     IDirect3DSurface9* bb = nullptr;
@@ -1743,8 +1725,7 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
     // Handle VkImage obrazu DXVK se cte az po FlushRenderingCommands: CS vlakno DXVK ma pak prikazy snimku zpracovane,
     // takze pripadna vymena uloziste obrazu (premisteni pameti DXVK) uz probehla a nase kopie nepracuji se starym
     // VkImage (podezreni na vzacny MMU fault na fronte DXVK pri startu FG). Pozdejsi flush pred odeslanim zustava.
-    // [fg] EarlyFlush=0 = puvodni poradi (jen pro srovnani).
-    if (PresentEarlyFlush()) g_idev->FlushRenderingCommands();
+    g_idev->FlushRenderingCommands();
     VkImage bbImg = VK_NULL_HANDLE;
     VkImageLayout bbL = VK_IMAGE_LAYOUT_GENERAL;
     VkImageCreateInfo bbInfo = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -1808,7 +1789,6 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
                 Sleep(0);
             }
             const double w = Ms(t0, Qpc());
-            g_bpLastMs = w;
             g_stBp.add(w);
             if (w > lim) ++g_stBpTo;
             if (!solo || w <= lim) {
@@ -1818,7 +1798,6 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
                 s_soloOffQ = Qpc() + g_qpf.QuadPart;
             }
         }
-        if (!bp) g_bpLastMs = 0.0;
         s_pubAtPost = (uint64_t)InterlockedCompareExchange64((volatile LONG64*)&g_sh->gpPub, 0, 0) & 0xFFFFFFFFFFFFull;
     }
     const LONGLONG q0 = Qpc();
@@ -2135,10 +2114,10 @@ bool g_rgBg;               // okno hry neni v popredi
 bool g_rgProt;             // ochranna doba po navratu
 double g_limRateLast;      // strop limiteru v poslednim snimku (skutecnych FPS, pro log)
 
-// Poruseni v "need" vyhodnocenich po sobe
-bool ScStreak(ScId id, bool bad, unsigned need = 2) {
+// Poruseni ve dvou vyhodnocenich po sobe
+bool ScStreak(ScId id, bool bad) {
     g_sc[id].streak = bad ? g_sc[id].streak + 1 : 0;
-    return g_sc[id].streak >= need;
+    return g_sc[id].streak >= 2;
 }
 void ScReport(ScId id, const char* fmt, ...) {
     ScSt& s = g_sc[id];
@@ -2990,7 +2969,7 @@ static void FgAutoMult(double ratio, int am, LONGLONG now, LONGLONG q1s, double 
 //     takovy stupen,
 //   - z nejvyssiho stupne do volneho (hra by cil stihla sama) stejne; kdyz helper do 1,5 s generovat neprestane,
 //     vybere se stupen znovu podle dosazenych FPS.
-// Perioda se pocita ze stejnych cisel jako mrizka helperu (adaptTargetMilli, strop VRR z refreshMilli), takze faze
+// Perioda se pocita ze stejnych cisel jako mrizka helperu (adaptTargetMilli, strop VRR z outCapMilli), takze faze
 // proti mrizce neujizdi; jemne ji dorovnava helper.
 // Snimek nestihl slot limiteru? Bez SampleSync: Present po konci slotu (minuly konec + interval). Se SampleSync spi
 // pumpa zprav a Present je o snimek dal od mrizky: nestih = pumpa se znackou minuleho snimku prisla po konci slotu.
@@ -3008,7 +2987,6 @@ struct FgLockMeas {
     double gr;   // engine GPU na skutecny snimek bez generatoru (hra + helper - cena generatoru, ms)
     double cm;   // cena generatoru na skutecny snimek (prumer 64 vzorku helperu, ms)
     double cpu;  // CPU na snimek: max(hlavni vlakno bez cekani na render a spanku limiteru, vlakno renderu) (ms)
-    double dt;   // interval skutecnych snimku (ms)
 };
 static bool FgLockMeasure(LONGLONG now, uint32_t lockWord, FgLockMeas* o);
 
@@ -3138,8 +3116,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
         publish(0u);
         return 0;
     }
-    // tabulka stupnu sestupne podle q / p; nejvys 5 mezisnimku na par (6x; AFG i DLSS-G), DLSS-G adaptivni p <= 6
-    // (casy DLSS-G k / (n + 1), n <= 5)
+    // tabulka stupnu sestupne podle q / p; nejvys AutoMaxMultiplier - 1 mezisnimku na par (vychozi 3), DLSS-G adaptivni p <= 6
     const bool dgTab = g_fgMode == BMSD_FG_DLSSGADAPT;
     const int pin = g_adPin >= 2 && g_adPin <= cfg.fgAutoMax ? g_adPin : 0;
     const int denKey = cfg.adaptLockDen + (dgTab ? 100 : 0) + 1000 * cfg.fgAutoMax + 100000 * pin;
@@ -3147,7 +3124,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
         s_den = denKey;
         s_n = 0;
         s_cur = -1;
-        const int maxP = dgTab ? std::min(cfg.adaptLockDen, 6) : cfg.adaptLockDen, maxGen = std::min(5, cfg.fgAutoMax - 1);
+        const int maxP = dgTab ? std::min(cfg.adaptLockDen, 6) : cfg.adaptLockDen, maxGen = cfg.fgAutoMax - 1;
         for (int p = 2; p <= maxP; ++p)
             for (int q = 1; q < p; ++q) {
                 int a = p, b = q;
@@ -3215,11 +3192,11 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
         med = t[2];
     }
     const double fps = s_dtEma > 0.0 ? 1000.0 / s_dtEma : 0.0;
-    // Cil, na ktery GPU nestaci ani s nejvyssim nasobkem (6x, stupen 1/6; v103h): zadny nizsi stupen uz neni a volna hra by
+    // Cil, na ktery GPU nestaci ani s nejvyssim nasobkem (4x, stupen 1/4; v103h): zadny nizsi stupen uz neni a volna hra by
     // GPU vytizila na 100 % (fronta, vynechane obrazy). Misto mrizky na cil je vystup celym nasobkem m skutecnych FPS:
     // efektivni cil (g_adOutReg) = m x skutecne FPS, ktere GPU zvladne s rezervou (~90 %), a limiter drzi stupen 1/m
     // z nej (kazdy skutecny snimek se zobrazi, mezisnimky v k / m). Skutecne FPS urcuje jen kapacita GPU (nahoru podle
-    // predpovedi do 90 %, dolu pri nestihu slotu), ne zadany cil. Nasobek se zkousi od 3x nahoru (nejvys 6x): vyssi, kdyz
+    // predpovedi do 90 %, dolu pri nestihu slotu), ne zadany cil. Nasobek se zkousi od 3x nahoru (nejvys 4x): vyssi, kdyz
     // rytmus obrazu drzi (podil intervalu mimo pasmo) a vystup podle ceny generatoru vzroste; kdyz se rytmus rozpadne,
     // o jeden zpet a dalsi pokus az za 60 s (pak 2x dele, nejvys 480 s). Jen dokud je 1/m aspon AdaptMinFps.
     // Vytizeni GPU, pri kterem rytmus obrazu jeste drzi (stovky kopii za sekundu cekaji na rozpracovane snimky): uci se za
@@ -3234,12 +3211,12 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
     static LONG s_mSeq;
     static uint32_t s_regMode;
     double retR = 0.0;
-    const int mulTop = pin ? pin : std::min(cfg.fgAutoMax, std::min(6, cfg.adaptLockDen));  // nejvyssi nasobek automatiky (vychozi 4x)
+    const int mulTop = pin ? pin : std::min(cfg.fgAutoMax, cfg.adaptLockDen);  // nejvyssi nasobek automatiky (vychozi 4x)
     const bool rtPath = GpPathOn() && g_gpRt;  // v103k: s presenterem REALTIME az 95 % (rytmus uci dolu jako driv)
     static bool s_rtWas;
     if (rtPath != s_rtWas) {
         s_rtWas = rtPath;
-        s_uMax = rtPath ? 0.92 : 0.89;
+        s_uMax = 0.89;
     }
     static FgResLearn s_adT[7];
     FgResLearn& arl = s_adT[s_regM < 7 ? s_regM : 6];
@@ -3560,8 +3537,8 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
                         for (int i = 0; i < nOk; ++i)
                             if (s_st[i].q == 1 && s_st[i].p == m) s_cur = i;
                     };
-                    if (!rtPath && g_abT <= 0.0 && s_mOk >= 8 && now - s_uQ > 60 * q1s && s_uMax < (rtPath ? 0.94 : 0.92)) s_uMax += 0.01, s_uQ = now;
-                    if (rtPath ? false : g_abT <= 0.0 && s_mBad >= 3 && predNow > 0.84) {  // nejdriv vic rezervy GPU (skutecne FPS o 2 % dolu), nasobek az potom
+                    if (!rtPath && g_abT <= 0.0 && s_mOk >= 8 && now - s_uQ > 60 * q1s && s_uMax < 0.92) s_uMax += 0.01, s_uQ = now;
+                    if (!rtPath && g_abT <= 0.0 && s_mBad >= 3 && predNow > 0.84) {  // nejdriv vic rezervy GPU (skutecne FPS o 2 % dolu), nasobek az potom
                         s_uMax = std::max(0.84, std::min(s_uMax, predNow) - 0.02);
                         s_uQ = now;
                         s_mBad = s_mOk = 0;
@@ -3707,13 +3684,12 @@ static LONGLONG g_limSleptQ;  // jak dlouho limiter v minulem volani spal (QPC)
 static bool FgLockMeasure(LONGLONG now, uint32_t lockWord, FgLockMeas* o) {
     const LONGLONG from = now - g_qpf.QuadPart;
     unsigned n = 0, nT = 0, nG = 0;
-    double sDt = 0.0, sGb = 0.0, sM = 0.0, sR = 0.0, cm = 0.0;
+    double sGb = 0.0, sM = 0.0, sR = 0.0, cm = 0.0;
     for (unsigned i = g_feN; i-- > 0 && g_feN - i < (unsigned)kFeRing - 2;) {
         const FeFrame& f = g_fe[i % kFeRing];
         if (f.t < from) break;
         if (f.st != FE_GEN || f.lock != lockWord || !f.fore || f.dt <= 0.0f || f.dt > 100.0f) return false;
         ++n;
-        sDt += f.dt;
         if (f.gb >= 0.0f) {
             sGb += f.gb;
             ++nG;
@@ -3727,7 +3703,6 @@ static bool FgLockMeasure(LONGLONG now, uint32_t lockWord, FgLockMeas* o) {
         if (cm <= 0.0 && f.cm > 0.0f) cm = f.cm;  // nejnovejsi
     }
     if (n < 15 || nG * 10 < n * 8 || nT * 10 < n * 8 || cm <= 0.0) return false;
-    o->dt = sDt / n;
     o->cm = cm;
     o->gr = std::max(0.0, sGb / nG - cm);
     o->cpu = std::max(sM / nT, sR / nT);
@@ -3789,6 +3764,11 @@ static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false, bool solo = fal
     } else if (cfg.noFgCap > 0) {
         rate = (double)cfg.noFgCap;
     } else {
+        static LONGLONG s_hzTry;
+        if (g_fgHz <= 1 && (!s_hzTry || Ms(s_hzTry, now) >= 5000.0)) {  // jeste nezjistena, nebo ji Windows nevratily
+            s_hzTry = now;
+            UpdateFgTarget();
+        }
         if (g_fgHz <= 1) {  // frekvence monitoru neznama: bez stropu (jednou do logu)
             if (!s_noHz++) Log("prezentace: strop bez FG ([present] NoFgCap=-1) - frekvence monitoru neznama, strop vypnut");
             g_nfNext = 0;
@@ -3809,6 +3789,8 @@ static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false, bool solo = fal
         s_logQ = now;
         s_n = s_pump = s_after = s_late = s_resync = s_ahead = 0;
         s_sleepMs = 0.0;
+        // S vypnutou FG frekvenci monitoru jinak nikdo neobnovuje (LogStats ji cte jen s FG)
+        if (cfg.noFgCap < 0 && !ovl && !solo) UpdateFgTarget();
     }
     if (!g_nfNext) {
         g_nfNext = now;
@@ -4017,7 +3999,11 @@ void FgLimiter() {
             s_holdS = 4.0;
             s_evSave = s_slFr = 0.0;
             g_limScale = g_limScaleLogged = cs;
-            if (carry) s_bound = 1.0;
+            if (carry) {
+                s_bound = 1.0;
+                // "zpet k hranici" konci na 98 %; posledni 2 % dozene jen "zkouska vys"
+                s_probeAt = now + (LONGLONG)(s_holdS * (double)q1s);
+            }
             s_rgSnap[0] = s_rgSnap[1] = 0.0;  // strop pred Alt+Tabem z jineho nasobku neplati
         }
         // Alt+Tab (v25v, uzivatel: po navratu nizke skutecne FPS, rostou po 1): na pozadi hru brzdi Windows / ovladac,
@@ -4634,21 +4620,8 @@ void Present_LoadConfig(const wchar_t* ini) {
     cfg.prefBp = GetPrivateProfileIntW(L"debug", L"PrefBackpressure", 1, ini) != 0;
     cfg.noGenCap = GetPrivateProfileIntW(L"debug", L"NoGenCap", 1, ini) != 0;
     if (!cfg.noGenCap) Log("config [debug]: NoGenCap=0 - FG, ktera negeneruje (vypnuty upscaler), bez stropu (chovani do 1.2.8)");
-    cfg.prefBpReg = GetPrivateProfileIntW(L"debug", L"PrefBpReg", 0, ini) != 0;
-    if (cfg.prefBpReg) Log("config [debug]: PrefBpReg=1 - regulator latence pocita cekani zpetneho tlaku (spi pred dalsim snimkem)");
     if (!cfg.prefBp) Log("config [debug]: PrefBackpressure=0 - stav jen skutecne bez zpetneho tlaku (presenter muze preskakovat)");
     if (!cfg.prefCap) Log("config [debug]: PrefCap=0 - stav jen skutecne s preferenci bez stropu (test)");
-    {
-        wchar_t kb[32];
-        GetPrivateProfileStringW(L"debug", L"PrefCapK", L"1.0", kb, 32, ini);
-        for (wchar_t* c = kb; *c; ++c)
-            if (*c == L',') *c = L'.';
-        const double k = wcstod(kb, nullptr);
-        cfg.prefCapK = k >= 0.85 && k <= 1.0 ? k : 1.0;
-        if (cfg.prefCapK < 0.999)
-            Log("config [debug]: PrefCapK=%.2f - stav jen skutecne se stropem %.0f %% moznosti GPU (nizsi latence)", cfg.prefCapK,
-                cfg.prefCapK * 100.0);
-    }
     const bool s2 = num(L"HelperPresent", 0) != 0;
     cfg.presAtStart = fgMode != BMSD_FG_OFF || fgForce;
     cfg.inMain = cfg.presAtStart || (cfg.live && !s2);
@@ -4887,8 +4860,6 @@ void Present_FpsTick() {
     g_fpsc.gen0 = g;
 }
 
-double Present_BpWaitMs() { return cfg.prefBpReg ? g_bpLastMs : 0.0; }
-
 bool Present_FpsGet(float* real, float* total, bool* split) {
     if (!g_fpsc.valid) return false;
     *real = g_fpsc.real;
@@ -4952,14 +4923,11 @@ bool Present_DiagGet(PresentDiag* o) {
     const LONG n = r.n;
     float tmp[200];
     int k = 0;
-    LONGLONG prev = 0;
     for (LONG i = n - 1; i >= 1 && i >= n - (LONG)kDgRing + 2 && k < 200; --i) {
         const LONGLONG t = r.t[(unsigned)i % kDgRing], tp = r.t[(unsigned)(i - 1) % kDgRing];
         if (now - t > 2 * q1 || t <= tp) break;
         tmp[k++] = (float)Ms(tp, t);
-        prev = t;
     }
-    (void)prev;
     for (int i = 0; i < k; ++i) o->iv[i] = tmp[k - 1 - i];
     o->n = k;
     std::vector<float> w;
@@ -5019,8 +4987,6 @@ void Present_FgSetPrefPct(int pct) { cfg.prefPct = pct >= 20 && pct <= 95 ? pct 
 void Present_FgPrefInfo(PresentFgPref* o) {
     *o = PresentFgPref();
     const auto& P = g_pf;
-    o->pref = cfg.prefMode;
-    o->prof = cfg.prefMode == PREF_ALWAYS ? PREF_ALWAYS : P.prof;
     o->why = FgIsAdapt((int)g_fgMode) ? (cfg.prefMode == PREF_ALWAYS ? PFI_ALWAYS : P.why) : PFI_OFF;
     o->gen = cfg.inMain && g_sh && g_state == PS_HELPER && g_sh->fgState == BMSD_FGS_ACTIVE && g_sh->adaptEngaged;
     o->base = (float)P.B;
@@ -5028,7 +4994,6 @@ void Present_FgPrefInfo(PresentFgPref* o) {
     o->nOff = (float)P.nOff;
     o->gain = P.gainKnown ? (float)(P.gain * 100.0) : 0.0f;
     o->gainMin = P.gainRule ? (float)(P.g * 100.0) : -1.0f;
-    o->target = (float)P.F;
     o->rough = o->gen && P.est && !P.cpu && P.kgn < 2;
 }
 int Present_FgGetFillBelow() { return cfg.adaptFill; }
@@ -5057,9 +5022,7 @@ void Present_FgInfo(PresentFgInfo* o) {
     o->msg = "";
     o->targetFps = g_fgTarget;
     o->menuPause = g_fgPause != 0;
-    o->refreshHz = g_fgHz;
-    o->adaptTarget = (float)FgTgtEff();
-    o->adaptFill = cfg.adaptFill > 0 ? (float)cfg.adaptFill : 0.9f * o->adaptTarget;
+    o->adaptFill = cfg.adaptFill > 0 ? (float)cfg.adaptFill : 0.9f * (float)FgTgtEff();
     if (!cfg.inMain || !g_sh || o->fallback || g_state == PS_OFF || g_state == PS_IDLE) return;
     MemoryBarrier();
     o->helperReady = g_sh->helperReady != 0;
@@ -5322,7 +5285,6 @@ IDirect3DSurface9* Present_HudlessTarget(IDirect3DDevice9* d) {
         }
         g_hlRTW = desc.Width;
         g_hlRTH = desc.Height;
-        g_hlRTFmt = desc.Format;
         Log("prezentace: HUD-less RT %ux%u D3DFMT %d vytvoren", desc.Width, desc.Height, (int)desc.Format);
     }
     return g_hlRT;

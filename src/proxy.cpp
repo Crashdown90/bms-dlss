@@ -159,8 +159,6 @@ struct Config {
     int outScaleKey = VK_F3;       // vystup DLSS / supersampling (Alt+F3)
     int phasesKey = VK_F2;         // pocet fazi jitteru (Alt+F2): auto -> 8 -> 12 -> 16 -> 32 -> auto
     int downsampleKey = VK_F1;     // filtr zmenseni pri S > 1 (Alt+F1): Lanczos-2 -> Catmull-Rom -> Mitchell -> box
-    int alphaJitKey = 0x75;        // Alt+F6: casove promenlivy prah alpha testu zap/vyp (pokus, ploty s L/M)
-    float alphaJit = 0.0f;         // [dlaa] AlphaJitter: rozkmit prahu ALPHAREF (podil 0..1 z 255), 0 = vypnuto
     int pipelineKey = VK_SCROLL;  // synchronizace mostu pipeline <-> synchronni (Alt+ScrollLock, ve hre nic)
     bool pipeline = true;          // [bridge] Pipeline
     bool requireCtrl = true;
@@ -175,7 +173,6 @@ struct Config {
     // (14/18/24/32 fazi pri S > 1) zhorsovalo preset K, s pevnymi 8 ne (test 2026-11-18).
     int phases = 8;
     unsigned downsampleFilter = 1;  // [upscale] DownsampleFilter (BMSD_DOWN_*), helper ho dostava kazdy snimek
-    bool downsampleLinear = false;  // [upscale] DownsampleLinear (cte helper sam, tady jen do logu)
     float scale = 1.0f;      // 1.0 = +-0.5 px; vic jen pro vizualni test
     bool startEnabled = false;
     bool debugCycle = false; // Ctrl+F8 prochazi i ladici rezimy mostu
@@ -189,7 +186,6 @@ struct Config {
     bool autoPresetK = true; // [dlaa] AutoPresetK: Preset=0 = K (cte i helper)
     unsigned inputModeL = 0; // [dlaa] InputModeL: vstup pro preset L (vychozi 0 = LDR, u plotu klidnejsi)
     bool camHold = true;     // [dlaa] CamHold: pri skoku kamery dat prednost kandidatovi navazujicimu na minuly snimek
-    float itmStrength = 0.95f;  // InputMode 3: sila inverzniho tone mappingu (pouziva helper, tady jen do logu)
     unsigned depthMode = 0;     // hloubka pro DLSS po spusteni (BMSD_DEPTH_*)
     float outScale = 1.0f;      // [upscale] OutputScale: vystup DLSS po spusteni (1 = DLAA)
     int mipBiasMode = 0;        // [upscale] MipBiasMode: 0 = [dlaa] MipBias vuci finalnimu obrazu, 1 = log2(In/Out) - 1
@@ -238,9 +234,6 @@ struct Config {
     // u draw s jitterem je posunout stejne jako geometrii (jinak na care orezu vznika mezera az 0,5 px - radek
     // pixelu, kterym prosvita jiny pruchod: blikajici jasna cara na obzoru pod vodou). 0 = vypnuto.
     bool clipJit = true;
-    // [debug] OcclusionTest=1: ZKOUSKA - nenulovy vysledek dotazu kresleneho s jitterem se nahradi pevnou hodnotou
-    // (zare pak nemuze blikat kvuli dotazum; kdyz blika dal, pricina je jinde). 0 = vypnuto.
-    int occlTest = 0;
     bool occlLog = false;  // [debug] OcclusionLog: radek "okluzni dotazy:" se statistikou vyhlazeni ~5 s
     // [upscale] StripMsaa: s aktivnim modem (upscaler != vyp pri vytvoreni prostredku) MSAA hry odebrat (backbuffer,
     // RT a hloubka bez vzorku) - s MSAA most kazdy snimek vynecha
@@ -249,6 +242,7 @@ struct Config {
     // ReactiveScale a ReactiveMax cte helper
     // 1 = [upscale] ReactiveMask: vsechny pruhledne i aditivni draw; 2 = ParticleFix (vychozi): jen castice a jen s FSR
     int reactiveMask = 2;
+    int partMist = 3;     // [debug] PartMist: mlha a kour (sada 4 otisku) s ParticleFix=1 do masky NEjdou; bit 1 = smoke2, 2 = ostatni
     int particleFix = 1;  // [upscale] ParticleFix: 1 = pruhledne castice jen do kRmAlphaMax na snimek, 2 = vzdy vsechny
     bool reactiveGlass = false;  // [upscale] ReactiveGlass: do masky i pruhledne draw bez castic (sklo)
     // [upscale] LiveScreens (vychozi 1): obrazovky monitoru s zivym obrazem kamery (func_monitor, textura je
@@ -351,12 +345,8 @@ static unsigned g_inputMode;
 static unsigned g_inputModeL;  // vstup pro preset L (12)
 static unsigned g_inputModeK;  // vstup pro preset K (11, i vychozi 0 s AutoPresetK)
 static const char* InputModeName(unsigned m) {
-    static const char* names[BMSD_INPUT_COUNT] = {"LDR", "linearni HDR", "linearni HDR + auto expozice", nullptr};
-    static char itm[64];
-    if (m == BMSD_INPUT_HDR_ITM) {
-        snprintf(itm, sizeof itm, "linearni HDR + inverzni tone mapping (k=%.2f)", g_cfg.itmStrength);
-        return itm;
-    }
+    static const char* names[BMSD_INPUT_COUNT] = {"LDR", "linearni HDR", "linearni HDR + auto expozice",
+                                                  "linearni HDR + inverzni tone mapping"};
     return m < BMSD_INPUT_COUNT ? names[m] : "?";
 }
 
@@ -373,7 +363,6 @@ static unsigned g_preset;
 static bool PresetIsK() { return g_preset == 11 || (g_preset == 0 && g_cfg.autoPresetK); }
 // Vstup DLSS pro zvoleny preset: K a L maji vlastni klic, InputMode plati pro M
 static unsigned& PresetInput() { return g_preset == 12 ? g_inputModeL : PresetIsK() ? g_inputModeK : g_inputMode; }
-static unsigned EffInputMode() { return PresetInput(); }
 
 static const char* PresetName(unsigned p) {
     static const char* names[] = {"vychozi", "K", "L", "M"};
@@ -489,7 +478,6 @@ static void LoadConfig() {
     // stejne cteni a omezeni jako v helperu
     g_cfg.downsampleFilter = (unsigned)wcstoul(IniStr(L"upscale", L"DownsampleFilter", L"1").c_str(), nullptr, 0);
     if (g_cfg.downsampleFilter >= BMSD_DOWN_COUNT) g_cfg.downsampleFilter = BMSD_DOWN_CATMULLROM;
-    g_cfg.downsampleLinear = wcstol(IniStr(L"upscale", L"DownsampleLinear", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.scale = IniFloat(L"jitter", L"Scale", 1.0f);
     g_cfg.startEnabled = wcstol(IniStr(L"jitter", L"StartEnabled", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.presetKey = (int)wcstol(IniStr(L"keys", L"PresetKey", L"0x78").c_str(), nullptr, 0);
@@ -514,8 +502,6 @@ static void LoadConfig() {
     g_cfg.autoPresetK = wcstol(IniStr(L"dlaa", L"AutoPresetK", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.inputModeL = (unsigned)wcstoul(IniStr(L"dlaa", L"InputModeL", L"0").c_str(), nullptr, 0) % BMSD_INPUT_COUNT;
     g_cfg.camHold = wcstol(IniStr(L"dlaa", L"CamHold", L"1").c_str(), nullptr, 0) != 0;
-    // stejne omezeni jako v helperu (ten hodnotu cte z ini sam)
-    g_cfg.itmStrength = std::min(0.99f, std::max(0.0f, IniFloat(L"dlaa", L"ITMStrength", 0.95f)));
     g_cfg.depthModeKey = (int)wcstol(IniStr(L"keys", L"DepthModeKey", L"0x74").c_str(), nullptr, 0);
     g_cfg.depthMode = (unsigned)wcstoul(IniStr(L"dlaa", L"DepthMode", L"0").c_str(), nullptr, 0);
     if (g_cfg.depthMode >= BMSD_DEPTH_COUNT) {
@@ -572,21 +558,18 @@ static void LoadConfig() {
     Log("config [upscale]: ClipPlaneJitter=%d (orezove roviny hry sleduji jitter)", (int)g_cfg.clipJit);
     Log("config [upscale]: SceneEndSkipModel=%d (draw shaderu sceny bez perspektivy neni konec sceny)",
         (int)g_cfg.seSkipModel);
-    g_cfg.occlTest = (int)wcstol(IniStr(L"debug", L"OcclusionTest", L"0").c_str(), nullptr, 0);
-    if (g_cfg.occlTest)
-        Log("WARN: [debug] OcclusionTest=%d - ZKOUSKA: vysledky okluznich dotazu s jitterem nahrazeny pevnou hodnotou",
-            g_cfg.occlTest);
     Log("config [upscale]: SkipGameFxaa=%d (FXAA hry po DLSS / FSR vynechat) StripMsaa=%d (MSAA hry odebrat) "
         "OcclusionSmooth=%d (vyhlazeni okluznich dotazu pod jitterem)",
         (int)g_cfg.skipGameFxaa, (int)g_cfg.stripMsaa, g_cfg.occlMode);
     g_cfg.particleFix = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"ParticleFix", L"1").c_str(), nullptr, 0)));
+    g_cfg.partMist = std::min(3, std::max(0, (int)wcstol(IniStr(L"debug", L"PartMist", L"3").c_str(), nullptr, 0)));
     g_cfg.reactiveMask = wcstol(IniStr(L"upscale", L"ReactiveMask", L"0").c_str(), nullptr, 0) != 0 ? 1
                          : g_cfg.particleFix ? 2 : 0;
     g_cfg.reactiveGlass = wcstol(IniStr(L"upscale", L"ReactiveGlass", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.liveScreens = wcstol(IniStr(L"upscale", L"LiveScreens", L"1").c_str(), nullptr, 0) != 0;
     Log("config [upscale]: ReactiveMask=%d ReactiveGlass=%d (maska reaktivity z pruhlednych a aditivnich draw pro "
-        "DLSS / FSR) ParticleFix=%d (castice s FSR) LiveScreens=%d (obrazovky s zivym obrazem kamery bez historie)",
-        (int)(g_cfg.reactiveMask == 1), (int)g_cfg.reactiveGlass, g_cfg.reactiveMask == 2 ? g_cfg.particleFix : 0, (int)g_cfg.liveScreens);
+        "DLSS / FSR) ParticleFix=%d (castice s FSR; mlha a kour bez znacky: PartMist=%d) LiveScreens=%d (obrazovky s zivym obrazem kamery bez historie)",
+        (int)(g_cfg.reactiveMask == 1), (int)g_cfg.reactiveGlass, g_cfg.reactiveMask == 2 ? g_cfg.particleFix : 0, g_cfg.partMist, (int)g_cfg.liveScreens);
     {
         float w = IniFloat(L"upscale", L"WaterReactive", kWaterReactiveDef);
         if (!(w > 0.0f)) w = 0.0f;
@@ -611,7 +594,7 @@ static void LoadConfig() {
         Log("config [upscale]: LaserFix=%d (%s)", g_cfg.laserFix,
             g_cfg.laserFix == 3   ? "lasery, energeticke paprsky / vyboje a vsechny paprsky shaderu Sprite do masky (zkusebni)"
             : g_cfg.laserFix == 2 ? "lasery a energeticke paprsky / vyboje do masky (zkusebni)"
-            : g_cfg.laserFix == 1 ? (g_cfg.waterDlss ? "laserove paprsky do masky: DLSS bez historie, FSR reactive; s FSR a presetem K i elektricke vyboje"
+            : g_cfg.laserFix == 1 ? (g_cfg.waterDlss ? "laserove paprsky do masky: DLSS bez historie, FSR reactive; s FSR a presetem K i elektricke vyboje, s FSR, K a M i energeticke paprsky"
                                                      : "laserove paprsky a elektricke vyboje do masky jen pro FSR (s DLSS potrebuje WaterDlss)")
                                   : "vypnuto");
         g_cfg.laserMaskMin = std::min(1.0f, std::max(0.0f, IniFloat(L"upscale", L"LaserMaskMin", 0.35f)));
@@ -620,7 +603,7 @@ static void LoadConfig() {
                 g_cfg.laserMaskMin > 0.0f ? "do masky jen svitici cast paprsku podle textury" : "cely pas paprsku");
         g_cfg.arcMaskMin = std::min(1.0f, std::max(0.0f, IniFloat(L"upscale", L"ArcMaskMin", 0.08f)));
         g_cfg.arcSpriteDlss = wcstol(IniStr(L"debug", L"ArcSpriteDlss", L"1").c_str(), nullptr, 0) != 0;
-        Log("config [upscale]: ArcMaskMin=%.2f (%s: vyboje z castic do masky podle textury)", g_cfg.arcMaskMin,
+        Log("config [upscale]: ArcMaskMin=%.2f (%s: vyboje z castic a energeticke paprsky do masky podle textury)", g_cfg.arcMaskMin,
             g_cfg.arcSpriteDlss ? "FSR a DLSS K" : "FSR");
         g_cfg.scrollFix = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"ScrollFix", L"2").c_str(), nullptr, 0)));
         Log("config [upscale]: ScrollFix=%d (%s)", g_cfg.scrollFix,
@@ -636,14 +619,12 @@ static void LoadConfig() {
     }
     // [keys] DebugKeys=0 (vychozi): ladici klavesy vypnute (kod 0 = zadna klavesa; KeyDown(0) je vzdy false, hacek je
     // nepolyka). Alt+F8 (bridgeKey) a Alt+N (MenuKey) plati vzdy. Uzivatel 2026-11-19: vse ostatni je v menu.
-    g_cfg.alphaJitKey = (int)wcstol(IniStr(L"keys", L"AlphaJitterKey", L"0x75").c_str(), nullptr, 0);
-    g_cfg.alphaJit = std::min(1.0f, std::max(0.0f, IniFloat(L"dlaa", L"AlphaJitter", 0.0f)));
     g_cfg.debugKeys = wcstol(IniStr(L"keys", L"DebugKeys", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.testKeys = wcstol(IniStr(L"keys", L"TestKeys", L"0").c_str(), nullptr, 0) != 0;
     if (!g_cfg.debugKeys) {
         g_cfg.captureKey = g_cfg.jitterKey = g_cfg.presetKey = g_cfg.sharpenKey = g_cfg.mipBiasKey = 0;
         g_cfg.inputModeKey = g_cfg.depthModeKey = g_cfg.outScaleKey = g_cfg.phasesKey = g_cfg.downsampleKey = 0;
-        g_cfg.pipelineKey = g_cfg.objMvKey = g_cfg.alphaJitKey = 0;
+        g_cfg.pipelineKey = g_cfg.objMvKey = 0;
     }
     Log("klavesy: Alt+N menu, Alt+F8 mod zap/vyp%s%s",
         g_cfg.debugKeys ? ", ladici klavesy zapnute ([keys] DebugKeys=1)" : "",
@@ -653,14 +634,14 @@ static void LoadConfig() {
     Log("config:captureKey=0x%X jitterKey=0x%X bridgeKey=0x%X presetKey=0x%X sharpenKey=0x%X mipBiasKey=0x%X "
         "inputModeKey=0x%X depthModeKey=0x%X outScaleKey=0x%X phasesKey=0x%X downsampleKey=0x%X pipelineKey=0x%X "
         "requireCtrl=%d phases=%d%s scale=%.3f startEnabled=%d debugCycle=%d pipeline=%d preset=%s sharpness=%.2f "
-        "mipBias=%.2f inputMode=%u (%s) depthMode=%u (%s) outputScale=%s mipBiasMode=%d downsample=%s (%s)",
+        "mipBias=%.2f inputMode=%u (%s) depthMode=%u (%s) outputScale=%s mipBiasMode=%d downsample=%s",
         g_cfg.captureKey, g_cfg.jitterKey, g_cfg.bridgeKey, g_cfg.presetKey, g_cfg.sharpenKey, g_cfg.mipBiasKey,
         g_cfg.inputModeKey, g_cfg.depthModeKey, g_cfg.outScaleKey, g_cfg.phasesKey, g_cfg.downsampleKey,
         g_cfg.pipelineKey, g_cfg.requireCtrl, g_cfg.phases, g_cfg.phases ? "" : " (auto 8*S^2)", g_cfg.scale,
         g_cfg.startEnabled, g_cfg.debugCycle, (int)g_cfg.pipeline, PresetName(g_cfg.preset), g_cfg.sharpness,
         g_cfg.mipBias, g_cfg.inputMode, InputModeName(g_cfg.inputMode), g_cfg.depthMode,
         DepthModeName(g_cfg.depthMode), ScaleStr(g_cfg.outScale).c_str(), g_cfg.mipBiasMode,
-        DownFilterName(g_cfg.downsampleFilter), g_cfg.downsampleLinear ? "linearni" : "srgb");
+        DownFilterName(g_cfg.downsampleFilter));
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,7 +1058,6 @@ static IDirect3DSurface9* g_ds;     // aktualni depth-stencil
 // linearni hloubka R32F z predpruchodu.
 static IDirect3DSurface9* g_sceneRT;
 static IDirect3DSurface9* g_sceneDS;
-static IDirect3DSurface9* g_linDepth;
 static UINT g_sceneW, g_sceneH;  // velikost povrchu g_sceneRT (g_rt0W x g_rt0H pri jeho zaznamu)
 static bool g_sceneEndDone;
 static bool g_frameUpscaled;  // tento snimek: most odeslal vysledek DLSS / FSR do sceny (SceneBridge; FxaaPre)
@@ -1127,7 +1107,6 @@ static struct {
     bool hasSr, hasDr, valid;
     unsigned drawsSince;  // draw do barvy sceny od teto kopie
 } g_lastSceneSR;
-static IDirect3DBaseTexture9* g_t0;  // textura stage 0 podle SetTexture (porad, mimo davku MV objektu)
 // ---- K5: HUD-less vstup Frame Generation (docs/fg-hudless-vysledek.md) ----
 // Bod "konec post-processingu, pred HUD": po konci sceny je POST draw = draw do barvy sceny, ktery vzorkuje cil
 // posledni kopie sceny (StretchRect scena -> _rt_FullFrameFB...; bloom, engine_post, v casti B roztazeni sceny - i
@@ -1196,7 +1175,6 @@ static bool g_sceneWiped;
 static bool g_modEverActive;  // v tomto procesu uz most zpracoval snimek nebo bezi presenter FG (EngineRestartCheck)
 static unsigned g_sceneWipedN;       // kolikrat takovy draw konec sceny nespustil
 static ULONGLONG g_sceneWipedLogMs;  // posledni radek v logu
-static void* g_lastTriggerVS;
 static unsigned g_statSceneEnd;
 static const ShaderInfo* g_curInfo; // CTAB aktualniho vertex shaderu
 static void* g_curVS;
@@ -1339,21 +1317,8 @@ static void JitterForViewport(UINT w, UINT h, float* jx, float* jy) {
     *jy = h ? -2.0f * g_jitterPxY / (float)h : 0.0f;
 }
 
-// Pokus (ploty s presety L/M): prah alpha testu (ALPHAREF) se kazdy snimek posune podle sekvence (Halton 5).
-// DLSS snimky v historii zprumeruje -> hrana pletiva dostane pokryti pod pixel misto skoku 0/1.
-// [dlaa] AlphaJitter = rozkmit (podil z 255), Alt+F6 (DebugKeys=1) zap/vyp. Jen s jitterem (DLSS/FSR bezi).
-static float g_alphaJit;      // aktualni rozkmit (0 = vypnuto)
-static DWORD g_rsAlphaRef = 0; // posledni ALPHAREF od hry
-static int g_alphaOff;        // posun prahu tohoto snimku
-static DWORD AlphaRefOut(DWORD base) {
-    if (g_alphaJit <= 0 || !g_jitterActive) return base;
-    const int v = (int)base + g_alphaOff;
-    return (DWORD)(v < 1 ? 1 : v > 255 ? 255 : v);
-}
 static void UpdateJitter() {
     int i = (int)(g_frame % (uint64_t)g_phases) + 1;  // Halton od 1
-    g_alphaOff = g_alphaJit > 0 ? (int)lroundf((Halton(i, 5) - 0.5f) * g_alphaJit * 255.0f) : 0;
-    if (g_main && g_rsAlphaRef && o_SetRenderState) o_SetRenderState(g_main, D3DRS_ALPHAREF, AlphaRefOut(g_rsAlphaRef));
     g_jitterPxX = (Halton(i, 2) - 0.5f) * g_jitterScale;
     g_jitterPxY = (Halton(i, 3) - 0.5f) * g_jitterScale;
     // vychozi viewport snimku = cely backbuffer; PreDraw prepocita, kdyz draw kresli do jineho
@@ -2114,7 +2079,7 @@ static inline void SrcBeep(Src src, UINT type) {
 // Akce Set* volaji SrcNotify; text a hodnotu vezme OSD z polozky menu se stejnym OSD_* (MenuItem::osd).
 enum OsdWhat {
     OSD_UPSCALER, OSD_OUTSCALE, OSD_PRESET, OSD_SHARP, OSD_MIPBIAS, OSD_MIPBIAS_B, OSD_INPUT, OSD_DEPTH, OSD_PHASES,
-    OSD_DOWN, OSD_PIPELINE, OSD_JSIGN, OSD_JITTER, OSD_LATENCY, OSD_OBJMV, OSD_LIGHTSB,
+    OSD_DOWN, OSD_PIPELINE, OSD_JSIGN, OSD_JITTER, OSD_LATENCY, OSD_OBJMV,
     OSD_WARN_B,     // varovani z PartBFrameEnd (DLSS nedopocitava zmenseny render)
     OSD_SAVE_FAIL,  // ulozeni nastaveni z menu selhalo
     OSD_WARN_MSAA,  // most vynechava snimky kvuli MSAA hry (odebrani MSAA se nepodarilo / StripMsaa=0)
@@ -2517,7 +2482,7 @@ static unsigned NextPreset() {
 static void SetPreset(unsigned preset, Src src) {
     g_preset = preset;
     Interop_SetPreset(g_preset);
-    Interop_SetInputMode(EffInputMode());  // K a L maji vlastni vstup
+    Interop_SetInputMode(PresetInput());  // K a L maji vlastni vstup
     SrcBeep(src, MB_OK);
     SrcNotify(src, OSD_PRESET);
     Log("preset DLSS: %s (%u)%s%s", PresetName(g_preset), g_preset, SrcTag(src), DlaaNote());
@@ -2582,7 +2547,7 @@ static void SetMipBiasB(int idx, Src src) {
 // s LDR plne draty (v linearnim HDR jsou pruhledne, docs\plot-k-pruhledny.md). M ma HDR. Alt+Ins meni vstup zvoleneho presetu.
 static void SetInputMode(unsigned mode, Src src) {
     PresetInput() = mode % BMSD_INPUT_COUNT;
-    const unsigned eff = EffInputMode();
+    const unsigned eff = PresetInput();
     Interop_SetInputMode(eff);
     SrcBeep(src, MB_OK);
     SrcNotify(src, OSD_INPUT);
@@ -2593,8 +2558,8 @@ static void SetInputMode(unsigned mode, Src src) {
 static void ResetInputModes() {
     g_inputMode = BMSD_INPUT_HDR;
     g_inputModeL = g_inputModeK = BMSD_INPUT_LDR;
-    Interop_SetInputMode(EffInputMode());
-    Log("vstup DLSS: %s (vychozi)", InputModeName(EffInputMode()));
+    Interop_SetInputMode(PresetInput());
+    Log("vstup DLSS: %s (vychozi)", InputModeName(PresetInput()));
 }
 
 // Alt+F5: hloubka pro DLSS puvodni -> min 3x3 -> konstantni 1.0 (test) -> puvodni
@@ -2651,8 +2616,8 @@ static void SetDownFilter(unsigned f, Src src) {
     Interop_SetDownsampleFilter(g_downFilter);
     SrcBeep(src, MB_OK);
     SrcNotify(src, OSD_DOWN);
-    Log("zmenseni: %s (%s)%s%s", DownFilterName(g_downFilter), g_cfg.downsampleLinear ? "linearni" : "srgb",
-        SrcTag(src), Interop_ActiveOutScale() > 1.0001f ? "" : " - projevi se jen pri vystupu DLSS > 1.0x (Alt+F3)");
+    Log("zmenseni: %s%s%s", DownFilterName(g_downFilter), SrcTag(src),
+        Interop_ActiveOutScale() > 1.0001f ? "" : " - projevi se jen pri vystupu DLSS > 1.0x (Alt+F3)");
 }
 
 // Alt+ScrollLock: synchronizace mostu pipeline <-> synchronni (porovnani A/B, radky "vykon" v logu)
@@ -2683,16 +2648,16 @@ static_assert(UPS_DLSS == BMSD_UPSCALER_DLSS && UPS_FSR == BMSD_UPSCALER_FSR && 
               "Upscaler = BMSD_UPSCALER_*");
 static int g_upscaler = UPS_AUTO;  // vybrany upscaler pro zapnuty most (vypnuto = rezim mostu BMSD_MODE_OFF)
 static bool UpscalerAvailable(int u) {
-    return u == UPS_OFF || u == UPS_AUTO || u == UPS_FSR || (u == UPS_DLSS && !Interop_DlssBroken());
+    return u == UPS_OFF || u == UPS_AUTO || u == UPS_FSR || (u == UPS_DLSS && (!Interop_DlssBroken() || Interop_DlssBroken() == 3));  // 3 = jen docasne
 }
 static const char* UpscalerName(int u) {
     return u == UPS_DLSS ? "DLSS" : u == UPS_FSR ? "FSR" : u == UPS_XESS ? "XeSS" : u == UPS_AUTO ? "auto" : "vypnuto";
 }
 // Supersampling jen s DLSS (uzivatel 2026-11-21: FSR pri 2x skladá obraz z poloviny rozliseni a vypada hur nez
-// FSR Native AA). Pri FSR (zvolenem, nebo auto na karte bez DLSS) dostane helper 1.0; g_outScale (volba pro DLSS,
+// FSR Native AA). Pri FSR (zvolenem, nebo nahradou za DLSS, ktere nejde) dostane helper 1.0; g_outScale (volba pro DLSS,
 // ini) zustava. Vola se pri zmene vystupu i upscaleru a jednou za snimek (UpdateScaleState: DlssBroken z helperu).
 static bool FsrSelected() {
-    return g_upscaler == UPS_FSR || (g_upscaler == UPS_AUTO && Interop_DlssBroken());
+    return g_upscaler == UPS_FSR || ((g_upscaler == UPS_AUTO || g_upscaler == UPS_DLSS) && Interop_DlssBroken());
 }
 static void SyncOutScale() {
     static float s_sent = -1.0f;
@@ -2809,7 +2774,7 @@ static void OnFrameEnd() {
     g_zClearValid = false;
     g_zClearDS = nullptr;
     if (g_sceneEndDone) ++g_statSceneEnd;
-    g_sceneRT = g_sceneDS = g_linDepth = nullptr;
+    g_sceneRT = g_sceneDS = nullptr;
     g_sceneEndDone = false;
     if (g_frameUpscaled || (Present_Enabled() && Present_FgPresenterActive() && Present_FgGetMode() != 0))
         g_modEverActive = true;
@@ -2900,20 +2865,12 @@ static void OnFrameEnd() {
         else
             SetMipBias(g_mipBiasEnabled ? 0.0f : g_mipBiasBase, Src::KEY);
     }
-    if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.inputModeKey)), g_inputModeKeyWas)) SetInputMode(EffInputMode() + 1, Src::KEY);
+    if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.inputModeKey)), g_inputModeKeyWas)) SetInputMode(PresetInput() + 1, Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.depthModeKey)), g_depthModeKeyWas)) SetDepthMode(g_depthMode + 1, Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.outScaleKey)), g_outScaleKeyWas)) SetOutScale(NextOutScale(), Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.phasesKey)), g_phasesKeyWas)) SetPhases(NextPhases(), Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.downsampleKey)), g_downKeyWas)) SetDownFilter(g_downFilter + 1, Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.pipelineKey)), g_pipelineKeyWas)) SetPipeline(!Interop_GetPipeline(), Src::KEY);
-    static bool s_alphaJitKeyWas;
-    if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.alphaJitKey)), s_alphaJitKeyWas)) {
-        // cyklus rozkmitu 0 -> 0.1 -> 0.25 -> 0.5 -> 0 (pri 0.5 uzivatel: zem a ostnaty drat blikaji vic)
-        g_alphaJit = g_alphaJit <= 0 ? 0.1f : g_alphaJit < 0.2f ? 0.25f : g_alphaJit < 0.4f ? 0.5f : 0.0f;
-        MessageBeep(g_alphaJit > 0 ? MB_OK : MB_ICONHAND);
-        Log("prah alpha testu v case: %s (rozkmit %.2f)%s", g_alphaJit > 0 ? "ZAPNUTO" : "vypnuto", g_alphaJit,
-            SrcTag(Src::KEY));
-    }
 
     // Zkratky pro testovani (Alt+F9 FG, Alt+F10 upscaler), jen kdyz je zapnute v menu / [keys] TestKeys=1
     MenuTestKeysFrame(ctrl);
@@ -3234,7 +3191,7 @@ static void FirePendingSceneEnd(IDirect3DDevice9* d, const char* where) {
 static bool IsUpscaleDraw(bool perspClip) {
     const RECT& sr = g_lastSceneSR.sr;
     return !perspClip && g_sceneRT && g_rt0 == g_sceneRT && g_vpKnown && !g_vp.X && !g_vp.Y && g_vp.Width == g_rt0W &&
-           g_vp.Height == g_rt0H && g_t0 && g_lastSceneSR.valid && g_lastSceneSR.tex && (void*)g_t0 == g_lastSceneSR.tex &&
+           g_vp.Height == g_rt0H && g_tex4[0] && g_lastSceneSR.valid && g_lastSceneSR.tex && (void*)g_tex4[0] == g_lastSceneSR.tex &&
            g_lastSceneSR.hasSr && !sr.left && !sr.top && sr.right == (LONG)g_renderW && sr.bottom == (LONG)g_renderH;
 }
 
@@ -3353,7 +3310,6 @@ static std::atomic<int> g_fxaaPsN{0};
 static bool g_fxaaRestore;  // po draw vratit g_fxaaReg na g_fxaaOrig
 static UINT g_fxaaReg;
 static float g_fxaaOrig[4];
-static unsigned g_fxaaDraws;  // statistika: neutralizovane draw (radek vykon v logu jen pri zmene)
 
 // Registr cN g_fxaaQualitySubpixEdge, kdyz shader ma FXAA s ocekavanym tvarem; -1 = neni FXAA, -2 = jiny tvar
 static int FxaaEdgeReg(const DWORD* code) {
@@ -3421,7 +3377,6 @@ static void FxaaPre(IDirect3DDevice9* d) {
     if (FAILED(d->SetPixelShaderConstantF((UINT)reg, c, 1))) return;
     g_fxaaReg = (UINT)reg;
     g_fxaaRestore = true;
-    ++g_fxaaDraws;
     static bool s_logged;
     if (!s_logged) {
         s_logged = true;
@@ -3710,9 +3665,10 @@ static HRESULT STDMETHODCALLTYPE H_CreatePS(IDirect3DDevice9* d, const DWORD* co
     if (SUCCEEDED(hr) && out && *out && g_cfg.liveScreens) ScrNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && (WtrOn() || g_cfg.scrollFix)) WtrNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && g_cfg.laserFix) BeamNotePs(*out, code);  // paprsky podle shaderu (reactive.inl)
-    if (SUCCEEDED(hr) && out && *out && (g_cfg.lightsB || g_cfg.lightsBDetect)) {
+    if (SUCCEEDED(hr) && out && *out && (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.lightJitterFix)) {
         LightPsInfo li = ClassifyLightPs(code);
-        if (li.grfinal && g_cfg.lightsBSunFix) li.twin = SunTwinCreate(d, code, *out);
+        // jen cast B: bez ni se upravena kopie nikdy nepouzije
+        if (li.grfinal && g_cfg.expLowRes && g_cfg.lightsB && g_cfg.lightsBSunFix) li.twin = SunTwinCreate(d, code, *out);
         if (g_cfg.lightsBDetect) DetRecordPs(*out, code);
         IDirect3DPixelShader9* oldTwin = nullptr;
         {
@@ -4487,8 +4443,6 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
                 g_sceneW = g_rt0W;
                 g_sceneH = g_rt0H;
             }
-        } else if (g_rt0Fmt == D3DFMT_R32F || g_rt0Fmt == D3DFMT_R16F) {  // R16F: hra od public-beta 2026-12-19
-            g_linDepth = g_rt0;
         }
         if (!g_sceneEndDone) NoteViewport();
     }
@@ -4562,7 +4516,7 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
                     g_bFoundLogged = true;
                     Log("cast B: roztazeni sceny nalezeno (draw%s prims=%u, VS %p, textura 0 %p = kontejner cile kopie "
                         "sceny %p, kopie src %ld,%ld-%ld,%ld%s dst %ld,%ld-%ld,%ld%s)",
-                        kind, prims, g_curVS, (void*)g_t0, (void*)g_lastSceneSR.dst, g_lastSceneSR.sr.left,
+                        kind, prims, g_curVS, (void*)g_tex4[0], (void*)g_lastSceneSR.dst, g_lastSceneSR.sr.left,
                         g_lastSceneSR.sr.top, g_lastSceneSR.sr.right, g_lastSceneSR.sr.bottom,
                         g_lastSceneSR.hasSr ? "" : " (cely)", g_lastSceneSR.dr.left, g_lastSceneSR.dr.top,
                         g_lastSceneSR.dr.right, g_lastSceneSR.dr.bottom, g_lastSceneSR.hasDr ? "" : " (cely)");
@@ -4677,7 +4631,7 @@ static HRESULT STDMETHODCALLTYPE H_Present(IDirect3DDevice9* d, const RECT* a, c
         h = Present_OnPresent(d, nullptr, h, mine, _ReturnAddress(), (void*)&H_Present);
     HRESULT hr = o_Present(d, a, b, h, r);
     if (t_inPresent == 1 && Present_Enabled()) Present_AfterPresent(d, mine);
-    if (mine) LatAfterPresent(d, hr);
+    if (mine) LatAfterPresent(hr);
     if (mine) Present_FrameReleased();
     --t_inPresent;
     return hr;
@@ -4695,7 +4649,7 @@ static HRESULT STDMETHODCALLTYPE H_PresentEx(IDirect3DDevice9Ex* d, const RECT* 
         h = Present_OnPresent((IDirect3DDevice9*)d, nullptr, h, mine, _ReturnAddress(), (void*)&H_Present);
     HRESULT hr = o_PresentEx(d, a, b, h, r, f);
     if (t_inPresent == 1 && Present_Enabled()) Present_AfterPresent((IDirect3DDevice9*)d, mine);
-    if (mine) LatAfterPresent(g_main, hr);
+    if (mine) LatAfterPresent(hr);
     if (mine) Present_FrameReleased();
     --t_inPresent;
     return hr;
@@ -4720,7 +4674,7 @@ static HRESULT STDMETHODCALLTYPE H_SCPresent(IDirect3DSwapChain9* s, const RECT*
     }
     HRESULT hr = o_SCPresent(s, a, b, h, r, f);
     if (mine && Present_Enabled()) Present_AfterPresent(g_main, true);
-    if (mine) LatAfterPresent(g_main, hr);
+    if (mine) LatAfterPresent(hr);
     if (mine) Present_FrameReleased();
     --t_inPresent;
     return hr;
@@ -4896,11 +4850,6 @@ static HRESULT STDMETHODCALLTYPE H_SetRenderState(IDirect3DDevice9* d, D3DRENDER
             g_rsClipEnable = v;
             if (g_capState == CAP_ACTIVE) Cap("RS CLIPPLANEENABLE 0x%lX", v);
             break;
-        case D3DRS_ALPHAREF:
-            if (!g_rsAlphaRef) Log("hra nastavuje ALPHAREF (prvni hodnota %lu) - prah alpha testu v case jde pouzit", v);
-            g_rsAlphaRef = v ? v : 1;
-            if (g_capState == CAP_ACTIVE) CapRS(st, v);
-            return o_SetRenderState(d, st, AlphaRefOut(v));
         default: break;
         }
         if (g_capState == CAP_ACTIVE) CapRS(st, v);
@@ -4974,7 +4923,6 @@ struct OcclSm {
     bool ended;         // frame plati
     bool pending;       // Issue(END) probehl, vysledek jeste nebyl precten
     bool have;          // out plati
-    bool jitRes;        // posledni vysledek je z dotazu kresleneho s jitterem ([debug] OcclusionTest)
 };
 struct OcclSlot {
     uint32_t v, frame;  // frame 0 = prazdny
@@ -5090,7 +5038,7 @@ static void OcclSmEnd(IDirect3DQuery9* q, bool jit) {
     OcclSm* e = OcclSmFind(q, false);
     if (e && e->live) {
         if (!jit) {  // tentokrat bez jitteru: vysledek beze zmeny, rada skupiny je prerusena
-            e->pending = e->have = e->ended = e->jitRes = false;
+            e->pending = e->have = e->ended = false;
             if (OcclGrp* g = OcclGrpOf(e->seq, false)) {
                 g->validFrom = f + 1;
                 g->hasLast = false;
@@ -5128,7 +5076,6 @@ static void OcclSmEnd(IDirect3DQuery9* q, bool jit) {
             e->ended = true;
             e->have = false;
             e->pending = true;
-            e->jitRes = true;
             e->phases = (uint16_t)std::min(g_phases, 0xFFFF);
             e->phase = (uint16_t)(g_frame % (uint64_t)std::max(1, g_phases));
             if (OcclGrp* g = OcclGrpOf(e->seq, true)) {
@@ -5167,27 +5114,19 @@ static bool OcclSmDiag(char* buf, size_t cap) {
     if (now - g_occlDiagMs < 5000) return false;
     g_occlDiagMs = now;
     int grpAct = 0, grpSm = 0;
-    static uint8_t s_oldBucket[1024];  // kolik zivych skupin by melo stejne misto v puvodni tabulce (tag % 1024)
-    memset(s_oldBucket, 0, sizeof s_oldBucket);
     for (const OcclGrp& g : g_occlGrp) {
-        if (g.used && g.dN) {
-            ++grpAct;
-            if (s_oldBucket[g.tag % 1024] < 255) ++s_oldBucket[g.tag % 1024];
-        }
+        if (g.used && g.dN) ++grpAct;
         if (g.used && g.dSm) ++grpSm;
     }
-    int oldClash = 0;
-    for (const OcclGrp& g : g_occlGrp)
-        if (g.used && g.dN && s_oldBucket[g.tag % 1024] > 1) ++oldClash;
     int len = snprintf(buf, cap,
                        "okluzni dotazy: za 5 s Issue(END) s jitterem %u, vysledku %u (vyhlazeno %u, syrove %u), "
                        "zmena sceny %u, prerusena rada %u, nepravidelne drzeno %u, neprectenych %u, skryte ale svitici %u, "
                        "okno max %u snimku pri %u/s; K=%d, fazi %d, "
-                       "zaznamu %d, skupin %d (vyhlazenych %d), poradi dotazu %u, skupin na sdilenem miste puvodni "
-                       "tabulky %d, vytlaceno %u; tentyz objekt znovu po snimcich 1:%u 2:%u 3:%u 4:%u 5+:%u",
+                       "zaznamu %d, skupin %d (vyhlazenych %d), poradi dotazu %u, "
+                       "vytlaceno %u; tentyz objekt znovu po snimcich 1:%u 2:%u 3:%u 4:%u 5+:%u",
                        g_occlDEnds, g_occlDSamples, g_occlDSmooth, g_occlDSamples - g_occlDSmooth, g_occlDResets,
                        g_occlDIrreg, g_occlDIrrKeep, g_occlDLost, g_occlDZeroLit, g_occlDWinMax, g_occlFps, g_occlK,
-                       g_phases, g_occlSmCount, grpAct, grpSm, g_occlSeq, oldClash, g_occlDEvict, g_occlDGap[1],
+                       g_phases, g_occlSmCount, grpAct, grpSm, g_occlSeq, g_occlDEvict, g_occlDGap[1],
                        g_occlDGap[2], g_occlDGap[3], g_occlDGap[4], g_occlDGap[5]);
     // priklady: skupiny s nejvetsim rozkmitem syrovych hodnot
     for (int shown = 0; shown < 8 && len > 0 && (size_t)len < cap; ++shown) {
@@ -5296,7 +5235,6 @@ static HRESULT STDMETHODCALLTYPE H_QueryGetData(IDirect3DQuery9* q, void* data, 
             }
         }
         if (e->have) *(DWORD*)data = e->out;
-        if (g_cfg.occlTest == 1 && e->jitRes) *(DWORD*)data = raw ? 100000u : 0u;
     }
     if (g_cfg.occlLog && g_occlDSamples) haveDiag = OcclSmDiag(diag, sizeof diag);
     ReleaseSRWLockExclusive(&g_occlSmLock);
@@ -5472,7 +5410,7 @@ static HRESULT STDMETHODCALLTYPE H_StretchRect(IDirect3DDevice9* d, IDirect3DSur
             g_lastSceneSR.tex = nullptr;
             IDirect3DTexture9* cont = nullptr;
             if (SUCCEEDED(dst->GetContainer(__uuidof(IDirect3DTexture9), (void**)&cont)) && cont) {
-                g_lastSceneSR.tex = cont;  // jen identita (porovnava se s g_t0 v tomtez snimku)
+                g_lastSceneSR.tex = cont;  // jen identita (porovnava se s g_tex4[0] v tomtez snimku)
                 cont->Release();
             }
             g_lastSceneSR.hasSr = sr != nullptr;
@@ -5497,8 +5435,7 @@ static HRESULT STDMETHODCALLTYPE H_StretchRect(IDirect3DDevice9* d, IDirect3DSur
     return o_StretchRect(d, src, sr, dst, dr, f);
 }
 static HRESULT STDMETHODCALLTYPE H_SetTexture(IDirect3DDevice9* d, DWORD stage, IDirect3DBaseTexture9* t) {
-    // Textura 0 se sleduje porad (cast B: podpis draw roztazeni), mimo davku MV objektu
-    if (d == g_main && stage == 0 && !OmGuarded()) g_t0 = t;
+    // Stage 0-3 se sleduje porad, mimo davku MV objektu
     if (d == g_main && stage < 4 && !OmGuarded()) g_tex4[stage] = t;
     if (d == g_main && g_capState == CAP_ACTIVE && !OmGuarded() &&
         (stage < 16 || (stage >= D3DVERTEXTEXTURESAMPLER0 && stage <= D3DVERTEXTEXTURESAMPLER3))) {
@@ -5565,14 +5502,13 @@ static void BeforeDeviceReset() {
     MenuBeforeReset();  // textura atlasu pisma, kdyz je v D3DPOOL_DEFAULT
     LatRelease("Reset zarizeni");  // regulator latence: dotazy znovu az po Resetu, zapnuti az po 120 snimcich
     // Ukazatele na povrchy hry po Resetu neplati (povrchy jsou uvolnene)
-    g_rt0 = g_ds = g_sceneRT = g_sceneDS = g_linDepth = nullptr;
+    g_rt0 = g_ds = g_sceneRT = g_sceneDS = nullptr;
     g_sceneCopy.valid = false;
     g_sceneCopy.dst = nullptr;
     // cast B: kopie sceny, textura 0 a stav snimku (po Resetu maji povrchy i textury nove ukazatele)
     g_lastSceneSR.valid = false;
     g_lastSceneSR.dst = nullptr;
     g_lastSceneSR.tex = nullptr;
-    g_t0 = nullptr;
     memset(g_tex4, 0, sizeof g_tex4);
     g_hl.pending = g_hl.valid = false;
     g_bHandled = g_bFollow = g_bBetween = false;
@@ -5682,7 +5618,7 @@ static bool MsaaStripPP(const D3DPRESENT_PARAMETERS* pp, D3DPRESENT_PARAMETERS& 
     return true;
 }
 
-// Velikost a format backbufferu, ktere DXVK doplnil, zpet do struktury hry (MSAA tam zustava, jak ho hra chtela)
+// Velikost a format backbufferu, ktere DXVK doplnil, zpet do struktury hry (MSAA tam zustava, jak ho hra chtela; i pro S2Reset)
 static void MsaaWriteBack(D3DPRESENT_PARAMETERS* game, const D3DPRESENT_PARAMETERS& used) {
     game->BackBufferWidth = used.BackBufferWidth;
     game->BackBufferHeight = used.BackBufferHeight;
@@ -5905,13 +5841,6 @@ static HRESULT STDMETHODCALLTYPE H_CreateDSEx(IDirect3DDevice9Ex* d, UINT w, UIN
     return o_CreateDSEx(d, w, h, f, ms, q, discard, out, sh, usage);
 }
 
-static void S2WriteBack(D3DPRESENT_PARAMETERS* game, const D3DPRESENT_PARAMETERS& dx) {
-    game->BackBufferWidth = dx.BackBufferWidth;
-    game->BackBufferHeight = dx.BackBufferHeight;
-    game->BackBufferFormat = dx.BackBufferFormat;
-    game->BackBufferCount = dx.BackBufferCount;
-}
-
 static HRESULT S2Reset(IDirect3DDevice9* d9, D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* m,
                        HRESULT (*call)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*)) {
     ++t_s2Nest;
@@ -5919,7 +5848,7 @@ static HRESULT S2Reset(IDirect3DDevice9* d9, D3DPRESENT_PARAMETERS* pp, D3DDISPL
     D3DPRESENT_PARAMETERS dx = *pp;
     const bool redirected = Present_PrepareReset(d9, &dx);
     const HRESULT hr = call(d9, &dx, redirected ? nullptr : m);  // v okne bez rezimu obrazovky
-    S2WriteBack(pp, dx);
+    MsaaWriteBack(pp, dx);
     Present_AfterReset(d9, hr);
     --t_s2Nest;
     return hr;
@@ -6031,7 +5960,7 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
     // cast B + LightsB / detektor: rozpoznani shaderu svetel a cteni light bufferu (LightsFixPre); FXAA hry (FxaaNotePs)
     // + mip bias normalovych map (MipNotePs)
     // + ReShade D3D9 v retezu: shadery ReShade (reshade.inl)
-    if (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.skipGameFxaa || g_cfg.mipBiasNormal != 0.0f || g_rsChain ||
+    if (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.lightJitterFix || g_cfg.skipGameFxaa || g_cfg.mipBiasNormal != 0.0f || g_rsChain ||
         g_cfg.liveScreens || g_cfg.waterReactive > 0.0f || g_cfg.waterDlss || g_cfg.scrollFix || g_cfg.laserFix)
         HookVtbl(d, 106, (PFN_CreatePS)H_CreatePS, o_CreatePS, "Device::CreatePixelShader");
     if (g_rsChain || g_cfg.waterReactive > 0.0f || g_cfg.waterDlss || g_cfg.scrollFix || g_cfg.laserFix)
@@ -6059,7 +5988,7 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
         HookVtbl(d, 30, (PFN_UpdateSurface)H_UpdateSurface, o_UpdateSurface, "Device::UpdateSurface");
         HookVtbl(d, 31, (PFN_UpdateTexture)H_UpdateTexture, o_UpdateTexture, "Device::UpdateTexture");
     }
-    if (g_cfg.laserFix) {  // [upscale] LaserFix: textury laseru podle otisku dat pri nahrani (src/reactive.inl)
+    if (TexIdOn()) {  // textury laseru (LaserFix) a mlhy (ParticleFix) podle otisku dat pri nahrani (src/reactive.inl)
         HookVtbl(d, 23, (PFN_CreateTex)H_CreateTex, o_CreateTex, "Device::CreateTexture");
         HookVtbl(d, 30, (PFN_UpdateSurface)H_UpdateSurface, o_UpdateSurface, "Device::UpdateSurface");
         HookVtbl(d, 31, (PFN_UpdateTexture)H_UpdateTexture, o_UpdateTexture, "Device::UpdateTexture");
@@ -6321,7 +6250,7 @@ static HRESULT STDMETHODCALLTYPE H_CreateDevice(IDirect3D9* self, UINT a, D3DDEV
         Present_PrepareCreate(&w, &f, &dx, &tok);
         hr = o_CreateDevice(self, a, t, w, f, &dx, out);
         Present_AfterCreate(tok, hr, SUCCEEDED(hr) && out ? *out : nullptr);
-        S2WriteBack(pp, dx);
+        MsaaWriteBack(pp, dx);
         --t_s2Nest;
     } else {
         hr = o_CreateDevice(self, a, t, w, f, pp, out);
@@ -6350,7 +6279,7 @@ static HRESULT STDMETHODCALLTYPE H_CreateDeviceEx(IDirect3D9Ex* self, UINT a, D3
         Present_PrepareCreate(&w, &f, &dx, &tok);
         hr = o_CreateDeviceEx(self, a, t, w, f, &dx, tok ? nullptr : m, out);
         Present_AfterCreate(tok, hr, SUCCEEDED(hr) && out ? (IDirect3DDevice9*)*out : nullptr);
-        S2WriteBack(pp, dx);
+        MsaaWriteBack(pp, dx);
         --t_s2Nest;
     } else {
         hr = o_CreateDeviceEx(self, a, t, w, f, pp, m, out);
@@ -6754,8 +6683,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         g_inputMode = g_cfg.inputMode;
         g_inputModeL = g_cfg.inputModeL;
         g_inputModeK = g_cfg.inputModeK;
-        g_alphaJit = g_cfg.alphaJit;
-        Interop_SetInputMode(EffInputMode());
+        Interop_SetInputMode(PresetInput());
         g_depthMode = g_cfg.depthMode;
         Interop_SetDepthMode(g_depthMode);
         g_sharpness = g_cfg.sharpness;
@@ -6782,7 +6710,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         SyncOutScale();                             // FSR: bez supersamplingu (az po volbe upscaleru)
         if (g_cfg.upscaler == UPS_OFF)
             Log("upscaler: [upscale] Upscaler=off - most po startu vypnuty (StartMode se nepouzije)");
-        else if (UINT m = (UINT)wcstol(IniStr(L"bridge", L"StartMode", L"0").c_str(), nullptr, 0))
+        else if (UINT m = (UINT)wcstol(IniStr(L"bridge", L"StartMode", L"3").c_str(), nullptr, 0))
             Interop_SetMode(m);
         UpdateJitterState();
 

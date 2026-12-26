@@ -3,19 +3,21 @@
 // Svitilna se hybe s kamerou: pri otaceni a ukroku se jeji svetlo po stene posouva, MV ale popisuji pohyb steny.
 // Preset K drzi historii dlouho a stary jas kuzelu zustava za nim jako svetla skvrnita stopa, ktera pomalu dohasina.
 // Metoda 1 meri primo to, co je videt: po DLSS porovna vystup DLSS s aktualnim vstupem po blocich 8 x 8 px. Kde je
-// vystup bloku jasnejsi nez nejjasnejsi blok vstupu v okoli 3 x 3 (nebo tmavsi nez nejtmavsi) o vic nez prah (log2),
+// vystup bloku jasnejsi (nebo tmavsi) nez tentyz blok vstupu o vic nez prah (log2),
 // historie DLSS je zastarala. V dalsim snimku dostanou pixely tehoz mista (reprojekce podle MV) MV mimo obraz (DLSS
 // pouzije jen aktualni snimek, stejny mechanismus jako vodni hladina). Nezalezi na FPS ani na rychlosti pohybu.
-// Volitelne drzeni (LightHistoryLatchMs): oznaceny blok zustava oznaceny jeste tolik ms (jinak se oznaceni stridava
-// s neoznacenim, jak se historie po resetu znovu zaplnuje).
 //
 // Pruchod M (bit 0, pred DLSS, vlakno = pixel): stav minuleho snimku reprojektovany podle MV (bilinearne z bloku,
 //   jen platne bloky na stejne plose), nad prahem MV mimo obraz. Plosna zmena (zablesk) podle poctu minuleho snimku.
 // Pruchod A (bit 1, po DLSS, pracovni skupina = blok): prumer jasu vstupu a vystupu DLSS, rovinnost bloku -> uBlk
 //   (R = jas vstupu, G = jas vystupu, B = 1 - hloubka stredu, A = 1 rovinny blok bez oblohy a zbrane).
-// Pruchod B (bit 2, po DLSS, vlakno = blok): porovnani s okolim 3 x 3, drzeni oznaceni, novy stav do uStateW[parita]
-//   (R = log2 rozdil: > 0 vystup jasnejsi nez okoli vstupu, G = 1 - hloubka stredu, B = zbyvajici drzeni 0..1,
-//   A = 1 platny), pocty pro plosnou zmenu a statistiku.
+// Pruchod B (bit 2, po DLSS, vlakno = blok): porovnani vystupu se vstupem, novy stav do uStateW[parita]
+//   (R = log2 rozdil: > 0 vystup jasnejsi nez vstup, jen kolik ho trva i v klouzavem prumeru B; G = 1 - hloubka stredu,
+//   0 = neplatny blok, B = klouzavy prumer rozdilu se znamenkem, neseny s obrazem podle kamery, A = rozdil, ktery
+//   blok mel i ve snimcich bez historie), pocty pro plosnou zmenu a statistiku.
+// Dratena mriz tesne pred zdi hranici hloubky nema a jeji jas po blocich skace s jitterem sem a tam. Stopa svitilny drzi
+// vic snimku stejnym smerem, proto rozhoduje mensi z rozdilu a jeho klouzaveho prumeru (steady = vaha snimku, 1 = bez nej).
+// A co zbyde i v oznacenem snimku (vystup jen z nej), neni stara historie: o tolik se rozdil bloku zmensi.
 // Hrany hloubky (ploty, draty, okraje predmetu), obloha, zbran v ruce a voda / obrazovky (MV uz mimo obraz) se
 // neoznacuji nikdy.
 #version 450
@@ -43,16 +45,15 @@ layout(push_constant) uniform Push {
     vec2 jitter;          // jitter tohoto snimku (+x doprava, +y dolu)
     vec2 prevJitter;      // jitter minuleho snimku
     float thresh;         // prah log2 rozdilu
-    float latchStep;      // ubytek drzeni za snimek (cas snimku / LightHistoryLatchMs; >= 1 = bez drzeni)
     float vmDepth;        // hloubka <= vmDepth = zbran v ruce
     uint flags;           // bit 0 = pruchod M, 1 = pruchod A, 2 = pruchod B, 3 = parita (zapis do uStateW[1], cteni
                           // uState[0]), 4 = oznacit vystup jasnejsi (ubytek svetla), 5 = oznacit vystup tmavsi
-                          // (pribytek), 6 = barva vstupu je linearni, 7 = stav minuleho snimku plati,
-                          // 8 = pruchod M bere maximum i ze sousednich bloku (LightHistoryDilate),
-                          // 9 = pruchod B srovnava jen s tymz blokem vstupu, ne s okolim 3 x 3 (LightHistoryNeighborhood=0)
+                          // (pribytek), 6 = barva vstupu je linearni, 7 = v tomto snimku bezel pruchod M, 8 = minuly
+                          // stav neplati (prvni snimek, reset historie, preruseni)
     uint statBase;        // pocitadla slotu: statBase + 13 * 64 + 4 .. 9 (viz helper.cpp)
     uint tailBase;        // pocitadla mezi snimky: tailBase + 4 * parita + 0 / 1 / 2 = bloky platne / jasnejsi / tmavsi
     float maxArea;        // podil platnych bloku jasnejsich (tmavsich) nad prahem, nad kterym se ten smer neoznacuje
+    float steady;         // vaha snimku v klouzavem prumeru rozdilu; 1 = znacit podle jedineho snimku
 } pc;
 
 const int B = 8;
@@ -88,18 +89,18 @@ float PrevW(vec2 u, float d, out vec2 prevPix) {
 }
 
 // bilinearne z bloku minuleho stavu v pixelu q minuleho snimku (s jeho jitterem); jen platne bloky se stejnou
-// hloubkou jako wE. Vraci (R, B) vazene a soucet vah.
-vec3 PrevSample(vec2 q, float wE) {
+// hloubkou jako wE. Vraci R, B a A vazene a soucet vah.
+vec4 PrevSample(vec2 q, float wE) {
     const vec2 g = (q - 3.5) / float(B);
     const ivec2 i = ivec2(floor(g));
     const vec2 t = g - vec2(i);
-    vec3 acc = vec3(0.0);
+    vec4 acc = vec4(0.0);
     for (int k = 0; k < 4; ++k) {
         const ivec2 o = ivec2(k & 1, k >> 1);
         const vec4 s = PrevState(i + o);
         float w = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
-        if (s.a < 0.5 || s.g <= 1e-7 || wE <= 1e-7 || abs(log2(wE / s.g)) >= DISOCC) w = 0.0;
-        acc += vec3(s.r * w, s.b * w, w);
+        if (s.g <= 1e-7 || wE <= 1e-7 || abs(log2(wE / s.g)) >= DISOCC) w = 0.0;
+        if (w > 0.0) acc += vec4(s.r * w, s.b * w, s.a * w, w);
     }
     return acc;
 }
@@ -126,20 +127,9 @@ void main() {
                 vec2 pp;
                 const float wE = PrevW(vec2(id) - pc.jitter, d, pp);
                 const vec2 q = vec2(id) - pc.jitter + mv + pc.prevJitter;
-                const vec3 s = PrevSample(q, wE);
-                if (s.z >= 0.25) {
-                    float lg = s.x / s.z;
-                    if ((pc.flags & 256u) != 0u) {
-                        // rozsireni o sousedni bloky (LightHistoryDilate): stopa za pohybujicim se okrajem vznika
-                        // v sousednim bloku o snimek driv, nez ji mereni zachyti
-                        const ivec2 c = ivec2(floor((q - 3.5) / float(B) + 0.5));
-                        for (int k = 0; k < 9; ++k) {
-                            const vec4 n = PrevState(c + ivec2(k % 3 - 1, k / 3 - 1));
-                            if (n.a < 0.5 || n.g <= 1e-7 || wE <= 1e-7 || abs(log2(wE / n.g)) >= DISOCC) continue;
-                            if (n.r > lg && lg >= 0.0) lg = n.r;
-                            else if (n.r < lg && lg <= 0.0) lg = n.r;
-                        }
-                    }
+                const vec4 s = PrevSample(q, wE);
+                if (s.w >= 0.25) {
+                    const float lg = s.x / s.w;
                     if (((pc.flags & 16u) != 0u && decOk && lg > pc.thresh) ||
                         ((pc.flags & 32u) != 0u && incOk && lg < -pc.thresh)) {
                         imageStore(uMV, id, vec4(-2.0 * pc.size, 0.0, 0.0));
@@ -227,46 +217,39 @@ void main() {
     const ivec2 blk = id;
     const bool inGrid = blk.x < grid.x && blk.y < grid.y;
     const vec4 b = inGrid ? imageLoad(uBlk, blk) : vec4(0.0);
-    float meas = 0.0, exc = 0.0, dfc = 0.0;
+    float meas = 0.0, exc = 0.0, dfc = 0.0, ema = 0.0, own = 0.0;
     bool valid = false;
     if (inGrid && b.a > 0.5) {
-        float inMax = b.r, inMin = b.r;
-        const int nr = (pc.flags & 512u) != 0u ? 0 : 1;   // bit 9: jen tentyz blok vstupu (stopa tesne u kuzelu)
-        for (int dy = -nr; dy <= nr; ++dy) {
-            for (int dx = -nr; dx <= nr; ++dx) {
-                const ivec2 n = blk + ivec2(dx, dy);
-                if (n.x < 0 || n.y < 0 || n.x >= grid.x || n.y >= grid.y) continue;
-                const vec4 nb = imageLoad(uBlk, n);
-                if (nb.a < 0.5 || abs(log2(max(nb.b, 1e-7) / max(b.b, 1e-7))) >= DISOCC) continue;
-                inMax = max(inMax, nb.r);
-                inMin = min(inMin, nb.r);
-            }
-        }
-        exc = max(0.0, log2(b.g + EPS) - log2(inMax + EPS));
-        dfc = max(0.0, log2(inMin + EPS) - log2(b.g + EPS));
+        exc = max(0.0, log2(b.g + EPS) - log2(b.r + EPS));
+        dfc = max(0.0, log2(b.r + EPS) - log2(b.g + EPS));
         meas = exc > dfc ? exc : -dfc;
+        if (pc.steady < 1.0) {
+            vec4 s = vec4(0.0);
+            if ((pc.flags & 256u) == 0u) {
+                vec2 pp;
+                const float wE = PrevW(vec2(blk * B) + 3.5 - pc.jitter, 1.0 - b.b, pp);
+                const vec2 q = pp + pc.prevJitter;  // mimo minuly obraz = novy obsah, nic nededi
+                if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(grid * B) - 1.0))) s = PrevSample(q, wE);
+                s = s.w >= 0.25 ? s / s.w : vec4(0.0);
+            }
+            // blok byl v tomto snimku opravdu bez historie: pruchod M bezel a smer nezakazala plosna zmena (vystrel)
+            const float lim = pc.maxArea * float(st.v[tailPrev]);
+            const bool was = (pc.flags & 128u) != 0u && ((s.x > pc.thresh && float(st.v[tailPrev + 1u]) <= lim) ||
+                                                         (s.x < -pc.thresh && float(st.v[tailPrev + 2u]) <= lim));
+            own = was ? mix(s.z, meas, 0.7) : s.z * 0.995;
+            if (isnan(own) || isinf(own)) own = 0.0;
+            if (meas * own > 0.0) meas = sign(meas) * max(abs(meas) - abs(own), 0.0);
+            ema = mix(s.y, meas, pc.steady);
+            if (isnan(ema) || isinf(ema)) ema = 0.0;
+            meas = meas * ema > 0.0 ? sign(meas) * min(abs(meas), abs(ema)) : 0.0;
+            exc = max(meas, 0.0);
+            dfc = max(-meas, 0.0);
+        }
         valid = true;
     }
-    float lgS = meas, latch = abs(meas) > pc.thresh ? 1.0 : 0.0;
-    if (valid && latch == 0.0 && pc.latchStep < 1.0 && (pc.flags & 128u) != 0u) {
-        // drzeni: stav tehoz mista v minulem snimku (reprojekce kamery stredu bloku)
-        const ivec2 pc0 = min(blk * B + ivec2(B / 2), size - 1);
-        const float dc = texelFetch(uDepth, pc0, 0).r;
-        vec2 pp;
-        const float wE = PrevW(vec2(blk * B) + 3.5 - pc.jitter, dc, pp);
-        const vec3 s = PrevSample(pp + pc.prevJitter, wE);
-        if (s.z >= 0.25) {
-            const float pl = s.y / s.z - pc.latchStep;
-            const float plg = s.x / s.z;
-            if (pl > 0.0 && abs(plg) > pc.thresh) {
-                latch = pl;
-                lgS = plg;
-            }
-        }
-    }
     if (inGrid) {
-        if (ParW()) imageStore(uStateW[1], blk, vec4(lgS, b.b, latch, valid ? 1.0 : 0.0));
-        else imageStore(uStateW[0], blk, vec4(lgS, b.b, latch, valid ? 1.0 : 0.0));
+        if (ParW()) imageStore(uStateW[1], blk, vec4(meas, valid ? b.b : 0.0, ema, clamp(own, -8.0, 8.0)));
+        else imageStore(uStateW[0], blk, vec4(meas, valid ? b.b : 0.0, ema, clamp(own, -8.0, 8.0)));
     }
     // pocty: tailCur + 0 / 1 / 2 (plosna zmena v dalsim snimku); statistika slotu: [4] platne bloky, [5] / [6] jasnejsi /
     // tmavsi nad prahem, [7] / [8] soucet kladneho log2 rozdilu * 1024

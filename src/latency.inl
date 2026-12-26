@@ -60,7 +60,7 @@ static struct {
     LONGLONG lastPoll, lastSubmit;
     // regulator
     int state = LS_IDLE;
-    double D, margin, wEwma, wPresEwma, wMad, cEwma, cMad, intEwma, gapBase = -1.0;
+    double D, margin, wEwma, wPresEwma, wMad, cEwma, intEwma, gapBase = -1.0;
     uint64_t busyBits, slackBits;  // poslednich 64 snimku: fronta pri odeslani / regulator bez prace
     unsigned framesOk, dwell;
     LONGLONG cooldownUntil;
@@ -483,7 +483,6 @@ static void LatBeforePresent(IDirect3DDevice9* d) {
         const double c = LatMs(g_lat.tBeginCur, now);
         if (c >= 0.0 && c < 500.0) {
             if (g_lat.cEwma <= 0.0) g_lat.cEwma = c;
-            g_lat.cMad += 0.05 * (fabs(c - g_lat.cEwma) - g_lat.cMad);
             g_lat.cEwma += 0.05 * (c - g_lat.cEwma);
         }
     }
@@ -526,7 +525,7 @@ static void LatBeforePresent(IDirect3DDevice9* d) {
 }
 
 // Po Present hry: rozhodnuti regulatoru, cekani na GPU a spanek pred dalsim snimkem.
-static void LatAfterPresent(IDirect3DDevice9* d, HRESULT hr) {
+static void LatAfterPresent(HRESULT hr) {
     if (g_lat.mode == LAT_OFF) {
         if (g_lat.res) LatRelease("vypnuto");
         return;
@@ -614,7 +613,7 @@ static void LatAfterPresent(IDirect3DDevice9* d, HRESULT hr) {
         if (havePrev && !timeout) {
             const double wp = p.tDone > cur.tSubmit ? LatMs(cur.tSubmit, p.tDone) : 0.0;
             g_lat.wPresEwma += 0.1 * (wp - g_lat.wPresEwma);
-            w = g_lat.seWait + wp + Present_BpWaitMs();  // v103g: + cekani zpetneho tlaku ([debug] PrefBpReg)
+            w = g_lat.seWait + wp;
             waited = w > 0.0;
         }
         if (timeout) {
@@ -697,7 +696,6 @@ static void LatAfterPresent(IDirect3DDevice9* d, HRESULT hr) {
         nx.tsBeg->Issue(D3DISSUE_END);
         nx.begIssued = true;
     }
-    (void)d;
 }
 
 // Rezim regulatoru (LAT_*) z klavesy nebo z menu; stav regulatoru se vynuluje. Jen z vlakna Present (OnFrameEnd).

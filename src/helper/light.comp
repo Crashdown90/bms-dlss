@@ -16,7 +16,8 @@
 //   ze stejneho hladkeho pole: opakovane bilinearni prevzorkovani historie a aliasing jemnych textur (mrize, dlazba)
 //   nevytvori rozdil), MV bloku z obrazu MV pro DLSS, reprojekce stavu minuleho snimku, kontrola disokluze hloubkou,
 //   novy stav do uStateW[parita]:
-//   R = EMA jasu, G = 1 - hloubka stredu bloku, B = log2 rozdil (historie - aktualni; > 0 = pokles svetla), A = 1 platny.
+//   R = EMA jasu, G = 1 - hloubka stredu bloku, B = log2 rozdil (historie - aktualni; > 0 = pokles svetla), A = 0 neplatny,
+//   jinak 10 + klouzavy prumer rozdilu (B je nejvys tak velke jako on: draty skacou s jitterem, stopa svitilny drzi smer).
 // Pruchod 2 (bit 0, vlakno = pixel): log2 rozdil bilinearne z bloku; nad prahem MV mimo obraz.
 // Bloky s hranou hloubky (ploty, draty, okraje predmetu), obloha, zbran v ruce, voda / obrazovky (MV uz mimo obraz)
 // a bloky bez pohybu se neoznacuji nikdy.
@@ -49,6 +50,7 @@ layout(push_constant) uniform Push {
     uint statBase;        // zacatek pocitadel slotu (kose 11 * 64 = oznacene pixely, 12 * 64 = bloky v pohybu,
                           // 13 * 64 + 0 / 1 / 2 = bloky v pohybu s poklesem nad prahem / vsechny / s narustem)
     float maxArea;        // podil bloku v pohybu s poklesem (narustem) nad prahem, nad kterym se ten smer neoznacuje
+    float steady;         // vaha snimku v klouzavem prumeru rozdilu; 1 = znacit podle jedineho snimku
 } pc;
 
 const int B = 8;
@@ -87,6 +89,7 @@ void main() {
         // ---- pruchod 1b: vlakno = blok
         const ivec2 blk = id;
         float lg = 0.0;  // log2 rozdil bloku (historie - aktualni)
+        float ema = 0.0;
         if (blk.x < grid.x && blk.y < grid.y) {
             const vec4 b = imageLoad(uBlk, blk);
             const bool planar = b.b > 0.5;
@@ -131,8 +134,13 @@ void main() {
                         const bool taps = min(min(s00.a, s10.a), min(s01.a, s11.a)) > 0.5;
                         if (taps && wE > 1e-7 && s.g > 1e-7 && abs(log2(wE / s.g)) < DISOCC) {
                             const float hp = max(s.r, 0.0);
+                            float dl = log2(hp + EPS) - log2(cur + EPS);
+                            if (pc.steady < 1.0) {
+                                ema = mix(s.a - 10.0, dl, pc.steady);
+                                dl = dl * ema > 0.0 ? sign(dl) * min(abs(dl), abs(ema)) : 0.0;
+                            }
                             if (length(mv) >= pc.minMotion) {
-                                lg = log2(hp + EPS) - log2(cur + EPS);
+                                lg = dl;
                                 counted = true;
                             }
                             hist = mix(hp, cur, pc.alpha);
@@ -140,7 +148,7 @@ void main() {
                     }
                 }
             }
-            const vec4 o = vec4(hist, 1.0 - dc, lg, planar ? 1.0 : 0.0);
+            const vec4 o = vec4(hist, 1.0 - dc, lg, planar ? 10.0 + clamp(ema, -8.0, 8.0) : 0.0);
             if ((pc.flags & 4u) != 0u) imageStore(uStateW[1], blk, o);
             else imageStore(uStateW[0], blk, o);
         }

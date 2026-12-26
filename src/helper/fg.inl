@@ -36,13 +36,11 @@ static struct FgCfg {
     int dlssgVmEdge = 2;      // [fg] DlssgWeaponEdge: 0 = vyp; 1..4 = pixelum pozadi do tolika px od zbrane v ruce dat pro
                               // DLSS-G MV nejblizsiho pixelu zbrane (vyhlazeny okraj zbrane jinak odjede s pozadim)
     int dlssgVmEdgeDepth = 1; // [fg] DlssgWeaponEdgeDepth: 1 = stejne rozsirit i hloubku (R32F misto snapshotu hloubky)
-    int dlssgLite = -1;       // [fg] DlssgLiteBlending: -1 = nenastavovat (vychozi NGX), 0/1 = LiteCandidateBlendingEnabled (v25p)
     int dumpEvery = 0;        // [fg] DumpEvery=N: mezi dumpy vynechat N vyhodnocenych snimku (zapis BMP hru zdrzi; 0 = po sobe)
     int dumpTrigger = 0;      // [fg] DumpTrigger=1: dump zacne az po vytvoreni souboru fgdump_go vedle helperu
     int dumpDepth = 0;        // [fg] DumpDepth (ladeni): 1 = k dumpu i hloubka snapshotu (fgdump_NN_depth.bin),
                               // 2 = i MV (fgdump_NN_mv.bin); obrazy snapshotu pak maji navic TRANSFER_SRC
     int dynRes = 1;           // DynamicResolutionScaling pri vytvoreni feature (cast B: sub-rect MV a hloubky)
-    int separateQueue = 1;    // vlastni fronta pro present (kdyz ji GPU ma)
     int menuDetect = 0;       // menuDetectionEnabled (spike K0 overil 0; snimky menu hry se stejne negeneruji)
     std::string fsrVersion;   // [fg] FsrVersion: cast nazvu verze FSR FG z nabidky ffx API ("3.1"); "" = vybere ffx API
     int log = 0;              // 1 = podrobny log kazdeho snimku (ladeni)
@@ -52,12 +50,7 @@ static struct FgCfg {
     double adaptSnapMs = 0.0; // [fg] AdaptiveSnapMs (pokus, 0 = vyp): rozvrh A - slot s obsahovym casem do x ms od
                               // skutecneho snimku (pred nim i za nim) ukaze skutecny snimek misto mezisnimku
                               // (nahrazuje AdaptSnapPct)
-    int adaptGpuDone = 1;     // [fg] AdaptGpuDone: rozvrh A - doba "post -> hotovo na GPU" pro posun L z vlakna hlidani
-                              // GPU (kazdy snimek); 0 = jen z vlakna presentu (do 1.0.1: po zaskubu zustala vysoka)
     double adaptMarginMs = 1.0;  // [fg] AdaptMarginMs: rozvrh A - rezerva posunu L nad interval + hotovo na GPU (ms)
-    int vblankGrid = 0;      // [fg] VblankGrid (pokus, 0 = vyp; jen s PresentTiming=1): rozvrh A na monitoru bez VRR -
-                              // mrizka s periodou obnovy (namerenou) a fazi zamcenou na cas zobrazeni (vblank)
-    double vblankLeadMs = 3.0;  // [fg] VblankLeadMs: volani presentu tolik ms pred vblankem, pro ktery je slot
     // Adaptivni DLSS-G ([fg] Mode=dlssgadaptive, docs/adaptivni-dlssg-etapa2-vysledek.md)
     int dlssgSelect = 1;      // [fg] DlssgSelect: 1 = jen potrebna volani (count, index) + uzaviraci, 0 = vzdy cela
                               // sekvence 1..count (podle dokumentace NGX; drazsi, nepotrebne vystupy se zahodi)
@@ -94,7 +87,6 @@ static bool g_fgVkOk;                 // funkce swapchainu nacteny, pooly a vlak
 static bool g_fgDead;                 // presenter skoncil (stop od proxy, chyba, jina verze): zpravy se ignoruji
 static bool g_fgStopByProxy;          // konec na zadost proxy (FG vypnuta / zaloha): jde znovu zapnout (restartSeq)
 static uint32_t g_fgRestartSeq;       // restartSeq od proxy, se kterym prezentace naposledy zacala
-static volatile bool g_fgWndGone;     // prezentace skoncila, protoze proxy znicila prezentacni okno (jde znovu zapnout)
 static bool g_fgFreed;
 static ULONGLONG g_fgNextAttach;
 static int32_t g_fgGen;               // generace sdilenych obrazu presentu
@@ -218,7 +210,7 @@ struct FgItem {
     LONGLONG postQpc;
     double intervalMs;  // odhad intervalu skutecnych snimku (EMA)
     // Adaptivni FSR, rozvrh A (pevny rytmus): kazdy snimek ma svuj cas zobrazeni (QPC) z mrizky cile; skutecny snimek
-    // se zobrazi jen kdyz na nej padl slot mrizky (showReal). Ostatni rezimy (2x, MFG, rozvrh B) rozvrh podle nasobku.
+    // se zobrazi jen kdyz na nej padl slot mrizky (showReal). Ostatni rezimy (2x, MFG) rozvrh podle nasobku.
     bool fixedTimes;
     bool showReal;
     LONGLONG disp[kFgMaxInterp], dispReal;
@@ -253,7 +245,6 @@ static VkExtent2D g_ptScExt;
 // swapchain by se jinak vytvarel znovu kazdy snimek.
 static SIZE g_ptScClient;
 static bool g_ptFmtLogged;  // nahradni format swapchainu uz zalogovan
-static VkPresentModeKHR g_ptScMode;
 static uint32_t g_ptScInterval = 2;
 static bool g_ptNeedRecreate, g_ptResyncDone, g_ptInUseLogged;
 static volatile bool g_ptFailed, g_ptStopped;
@@ -313,15 +304,6 @@ static struct {
     unsigned ivShort = 0;    // interval zacatku volani kratsi nez nejkratsi povoleny - 0.05 ms (nemelo by nastat)
     unsigned adLate = 0, adDrop = 0;  // rozvrh A: slot zobrazen pozde (> P/4) / zahozen (> 2 P pozde)
     unsigned gpBusy = 0;  // zobrazeni v procesu hry: obraz jeste u proxy (snimek vynechan)
-    // [fg] PresentTiming=1: skutecne zobrazeni (VK_EXT_present_timing, IMAGE_FIRST_PIXEL_OUT)
-    FgAcc dIv;           // interval mezi zobrazenimi po sobe jdoucich presentu (ms)
-    FgAcc dLat;          // zacatek volani presentu -> prvni pixel ven (ms)
-    FgAcc dCont;         // prvni pixel ven - obsahovy cas snimku (ms; konstantni cast = latence, rozptyl = chyba)
-    FgAcc dJud;          // (interval zobrazeni - interval obsahu) po sobe jdoucich snimku (ms) = chyba casu obsahu
-    FgAcc dJudAbs;       // |totez| (prumer a max)
-    unsigned dN = 0, dDbl = 0, dLong = 0, dLate = 0;  // zobrazeno s casem / double tap (< 0.5 P) / > 1.5 P / pozde
-    unsigned dGrid = 0, dGridN = 0;  // intervaly na mrizce obnovy (+-0.12 ms od nasobku periody) / posuzovane
-    unsigned dNoTime = 0, dSkipReq = 0;  // vysledek bez casu / present bez dotazu (fronta vysledku plna)
 } g_ptSt;
 static struct {
     unsigned frames = 0, paired = 0, unpaired = 0, evals = 0;
@@ -331,16 +313,15 @@ static struct {
 static LONGLONG g_fgStatQpc, g_fgLastPostQpc;
 static double g_fgIntervalMs = 12.66;
 
-// ---- Adaptivni FSR (BMSD_FG_FSRADAPT): generator AFG (src/helper/afg) + rozvrh A / B ----
+// ---- Adaptivni FSR (BMSD_FG_FSRADAPT): generator AFG (src/helper/afg) + rozvrh A (pevny rytmus) ----
 // Nejkratsi interval mezi presenty (strop VRR: 1000 / (f - f^2/3600) ms; rucni cil nad nim pul periody cile), plati pro
 // vsechny rezimy; nastavuje hlavni vlakno z outCapMilli od proxy, 0 = bez omezeni.
 static volatile LONGLONG g_ptMinIvQ;
-static bool g_afgAvail = true;          // AFG je prelozene v helperu; selhani vytvoreni -> g_fgFailedM
 static bool g_afgOk;                    // kontext AFG existuje
 static int g_afgLastSlot = -1;          // slot prikazu posledniho paru AFG (musi dobehnout pred dalsim zaznamem)
 static uint64_t g_afgFrameId;           // frameId paru AFG (+1 za kazdy AfgRecordPair)
 static bool g_afgPrevPaired;            // minuly skutecny snimek prosel AfgRecordPair (dalsi par navazuje)
-static volatile double g_adDoneMs = 3.0;  // vlakno hlidani GPU (AdaptGpuDone=0: vlakno presentu): EMA postQpc -> snimek hotov na GPU (ms)
+static volatile double g_adDoneMs = 3.0;  // vlakno hlidani GPU: EMA postQpc -> snimek hotov na GPU (ms)
 static volatile double g_adLateMs;        // vlakno presentu: nejvetsi zpozdeni slotu A od posledniho cteni (ms)
 static struct {
     bool active;                        // A: hystereze - generuje (jinak jen skutecne snimky)
@@ -355,9 +336,7 @@ static struct {
     unsigned switches = 0, slots = 0, slotsReal = 0, slotsDrop = 0;  // statistika okna
     FgAcc Lacc;
     FgAcc snapErr;                      // A + AdaptiveSnapMs: |obsah slotu - skutecny snimek| u prichycenych (ms)
-    FgAcc vbErr;                        // A + VblankGrid: |chyba faze mrizky proti vblanku| (ms)
     FgAcc contErr;                      // A: odchylka obsahu zobrazeneho snimku od idealu (ms; mezisnimek 0, skutecny |c - rN|)
-    int lastPacing = -1;
     // A: uzitecnost generovani - okno ~1 s: zobrazenych snimku (presCount*) na skutecny snimek
     LONGLONG winStart = 0, activeSince = 0, blockUntil = 0;
     uint64_t winShown0 = 0, winGen0 = 0;
@@ -471,282 +450,6 @@ static void FgSetPresState(int32_t s) {
 // ---------------------------------------------------------------------------------------------------------------
 // Vlakno presentu: swapchain
 // ---------------------------------------------------------------------------------------------------------------
-// [fg] PresentTiming=1 (jen mereni, vychozi vyp): VK_EXT_present_timing - pro kazdy present cas, kdy prvni pixel
-// opustil GPU (IMAGE_FIRST_PIXEL_OUT; FIRST_PIXEL_VISIBLE ovladac nehlasi). Rozsireni zapina InitVulkan v helper.cpp
-// (g_ptTimingExt). Vysledky se ctou bez blokovani po kazdem presentu, casy se prevedou na QPC a porovnaji s casem
-// volani presentu a obsahovym casem snimku. Jen vlakno presentu.
-static struct {
-    PFN_vkSetSwapchainPresentTimingQueueSizeEXT setQueueSize;
-    PFN_vkGetSwapchainTimingPropertiesEXT timingProps;
-    PFN_vkGetSwapchainTimeDomainPropertiesEXT domainProps;
-    PFN_vkGetPastPresentationTimingEXT past;
-    PFN_vkGetCalibratedTimestampsKHR calib;
-    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR surfCaps2;
-} ptx;
-static bool g_ptmFuncs;             // funkce nacteny (FgInit)
-static bool g_ptmBroken;            // swapchain s present timing nesel vytvorit / chyba -> do konce bez mereni
-static bool g_ptmOn;                // aktualni swapchain ma present timing
-static VkPresentStageFlagsEXT g_ptmStages;
-static uint64_t g_ptmDomainId;
-static VkTimeDomainKHR g_ptmDomain;
-static int g_ptmUnit;               // 0 = zatim nezjisteno, 1 = tiky QPC, 2 = ns QPC, 3 = mistni domena (ns + posun)
-static LONGLONG g_ptmLocalOff;      // mistni domena: QPC = ns * qpf / 1e9 + posun
-static ULONGLONG g_ptmCalibTick;
-static uint64_t g_ptmNextId, g_ptmDoneId;  // posledni pridelene id / posledni prectene
-static const uint32_t kPtmQueue = 64;
-static uint64_t g_ptmPropsCtr = ~0ull, g_ptmDomCtr = ~0ull;
-static double g_ptmRefreshMs;       // perioda obnovy pro posouzeni mrizky (swapchain / DWM / proxy)
-static uint64_t g_ptmRefDur, g_ptmRefIv;  // posledni refreshDuration / refreshInterval ovladace (ns)
-struct PtmRec {
-    uint64_t id;
-    LONGLONG call, content;
-    bool gen;
-};
-static PtmRec g_ptmRec[256];
-static uint64_t g_ptmLastId;        // posledni zobrazeny (pro interval)
-static LONGLONG g_ptmLastF, g_ptmLastC;
-static double g_ptmIvEma, g_ptmLatEma;
-static unsigned g_ptmLoggedFirst;
-static unsigned g_ptmPropsLogs, g_ptmPropsChanges;  // vypis vlastnosti swapchainu (ovladac je meni casto)
-static bool g_ptmLastVrr;
-static double g_ptmREst;            // perioda obnovy odhadnuta z intervalu zobrazeni (ms; 0 = zatim ne)
-// VblankGrid: posledni cas zobrazeni (QPC) a perioda obnovy pro rozvrh A v hlavnim vlakne (0 = nezname)
-static volatile LONGLONG g_vbRefQ;
-static volatile double g_vbPeriodMs;
-static volatile LONGLONG g_ptCapOverrideQ;
-// [fg] PresentTimingDump=N (ladeni): N zaznamu (id, volani, zobrazeni, obsah, generovany) od 15. s do CSV vedle logu
-struct PtmDumpRec {
-    uint64_t id;
-    LONGLONG call, F, content;
-    int gen;
-};
-static std::vector<PtmDumpRec> g_ptmDump;
-static size_t g_ptmDumpN;
-static ULONGLONG g_ptmDumpFrom;
-static volatile bool g_ptmDumpFull, g_ptmDumpDone;  // VblankGrid aktivni: nejkratsi interval presentu = perioda obnovy
-
-static void FgPtmReset() {
-    g_ptmOn = false;
-    g_vbRefQ = 0;
-    g_ptmNextId = g_ptmDoneId = g_ptmLastId = 0;
-    g_ptmLastF = g_ptmLastC = 0;
-    g_ptmUnit = 0;
-    g_ptmPropsCtr = g_ptmDomCtr = ~0ull;
-}
-
-static void FgPtmReadProps() {
-    VkSwapchainTimingPropertiesEXT tp = {VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT};
-    uint64_t ctr = 0;
-    const VkResult r = ptx.timingProps(g_dev, g_ptSc, &tp, &ctr);
-    if (r != VK_SUCCESS && r != VK_NOT_READY) return;
-    g_ptmPropsCtr = ctr;
-    g_ptmRefDur = tp.refreshDuration;
-    g_ptmRefIv = tp.refreshInterval;
-    if (tp.refreshDuration && tp.refreshDuration != UINT64_MAX && !g_ptmREst) g_ptmRefreshMs = tp.refreshDuration / 1e6;
-    ++g_ptmPropsChanges;
-    const bool vrr = tp.refreshInterval == UINT64_MAX;
-    if (g_ptmPropsLogs >= 4 && vrr == g_ptmLastVrr) return;  // ovladac meni hodnoty skoro kazdy snimek: jen zmena VRR
-    ++g_ptmPropsLogs;
-    g_ptmLastVrr = vrr;
-    Log("prezentace: present_timing vlastnosti (%s, citac %llu): refreshDuration %llu ns, refreshInterval %llu ns%s",
-        FgVkStr(r), (unsigned long long)ctr, (unsigned long long)tp.refreshDuration,
-        (unsigned long long)tp.refreshInterval,
-        tp.refreshInterval == UINT64_MAX ? " (ovladac hlasi VRR)" : tp.refreshInterval ? " (pevna frekvence?)" : "");
-}
-
-// Kalibrace mistni casove domeny swapchainu na QPC (jen kdyz ovladac QPC domenu nenabizi)
-static void FgPtmCalib() {
-    if (!ptx.calib || g_ptmUnit != 3) return;
-    VkSwapchainCalibratedTimestampInfoEXT sci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT};
-    sci.swapchain = g_ptSc;
-    sci.presentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
-    sci.timeDomainId = g_ptmDomainId;
-    VkCalibratedTimestampInfoKHR ci[2] = {{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, &sci, g_ptmDomain},
-                                          {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, nullptr,
-                                           VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR}};
-    uint64_t ts[2] = {}, dev = 0;
-    if (ptx.calib(g_dev, 2, ci, ts, &dev) != VK_SUCCESS) return;
-    g_ptmLocalOff = (LONGLONG)ts[1] - (LONGLONG)((double)ts[0] * (double)g_qpf.QuadPart / 1e9);
-    g_ptmCalibTick = GetTickCount64();
-}
-
-static void FgPtmReadDomains() {
-    uint64_t ctr = 0;
-    VkSwapchainTimeDomainPropertiesEXT dp = {VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT};
-    if (ptx.domainProps(g_dev, g_ptSc, &dp, &ctr) != VK_SUCCESS && dp.timeDomainCount == 0) return;
-    VkTimeDomainKHR doms[16] = {};
-    uint64_t ids[16] = {};
-    dp.timeDomainCount = std::min(dp.timeDomainCount, 16u);
-    dp.pTimeDomains = doms;
-    dp.pTimeDomainIds = ids;
-    const VkResult r = ptx.domainProps(g_dev, g_ptSc, &dp, &ctr);
-    g_ptmDomCtr = ctr;
-    std::string list;
-    int pick = -1, local = -1;
-    for (uint32_t i = 0; i < dp.timeDomainCount; ++i) {
-        char b[48];
-        snprintf(b, sizeof b, " %d/%llu", (int)doms[i], (unsigned long long)ids[i]);
-        list += b;
-        if (doms[i] == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR && pick < 0) pick = (int)i;
-        if ((doms[i] == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT || doms[i] == VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT) &&
-            local < 0)
-            local = (int)i;
-    }
-    if (pick < 0 && local >= 0 && ptx.calib) pick = local;
-    if (pick >= 0) {
-        g_ptmDomain = doms[pick];
-        g_ptmDomainId = ids[pick];
-        g_ptmUnit = g_ptmDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR ? 0 : 3;
-        if (g_ptmUnit == 3) FgPtmCalib();
-    }
-    Log("prezentace: present_timing casove domeny (%s, citac %llu, domena/id):%s -> %s", FgVkStr(r),
-        (unsigned long long)ctr, list.c_str(),
-        pick < 0 ? "zadna pouzitelna, bez mereni"
-                 : g_ptmDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR ? "QPC" : "mistni + kalibrace na QPC");
-    if (pick < 0) g_ptmOn = false;
-}
-
-// Po vytvoreni swapchainu s VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT
-static void FgPtmSetup() {
-    FgPtmReset();
-    if (!ptx.setQueueSize) return;
-    const VkResult r = ptx.setQueueSize(g_dev, g_ptSc, kPtmQueue);
-    if (r != VK_SUCCESS) {
-        Log("prezentace: vkSetSwapchainPresentTimingQueueSizeEXT %s - bez mereni zobrazeni", FgVkStr(r));
-        return;
-    }
-    g_ptmOn = true;
-    if (!g_ptmRefreshMs && g_ps && g_ps->refreshMilli) g_ptmRefreshMs = 1e6 / (double)g_ps->refreshMilli;
-    FgPtmReadProps();
-    FgPtmReadDomains();
-    if (g_ptmOn)
-        Log("prezentace: mereni zobrazeni zapnuto (dotazy 0x%X, fronta %u, perioda obnovy %.4f ms)", g_ptmStages,
-            kPtmQueue, g_ptmRefreshMs);
-}
-
-static LONGLONG FgPtmToQpc(uint64_t t) {
-    if (g_ptmUnit == 1) return (LONGLONG)t;
-    if (g_ptmUnit == 2) return (LONGLONG)((double)t * (double)g_qpf.QuadPart / 1e9);
-    return (LONGLONG)((double)t * (double)g_qpf.QuadPart / 1e9) + g_ptmLocalOff;
-}
-
-static void FgPtmOne(const VkPastPresentationTimingEXT& pt) {
-    PtmRec& rec = g_ptmRec[pt.presentId & 255];
-    if (rec.id != pt.presentId) return;
-    uint64_t fpo = 0, qend = 0;
-    for (uint32_t i = 0; i < pt.presentStageCount; ++i) {
-        if (pt.pPresentStages[i].stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT) fpo = pt.pPresentStages[i].time;
-        if (pt.pPresentStages[i].stage == VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) qend = pt.pPresentStages[i].time;
-    }
-    if (!fpo) {
-        std::lock_guard<std::mutex> lk(g_fgStatMx);
-        ++g_ptSt.dNoTime;
-        return;
-    }
-    if (g_ptmUnit == 0) {  // QPC domena: tiky nebo ns? (cas zobrazeni lezi par ms po volani presentu)
-        const double ticks = FgMs(rec.call, (LONGLONG)fpo);
-        const double ns = FgMs(rec.call, (LONGLONG)((double)fpo * (double)g_qpf.QuadPart / 1e9));
-        g_ptmUnit = (ticks > -5.0 && ticks < 500.0) ? 1 : (ns > -5.0 && ns < 500.0) ? 2 : 0;
-        Log("prezentace: present_timing cas QPC = %s (volani -> prvni pixel: tiky %.3f ms, ns %.3f ms)",
-            g_ptmUnit == 1 ? "tiky QPC" : g_ptmUnit == 2 ? "nanosekundy" : "NEZNAMY - bez mereni", ticks, ns);
-        if (!g_ptmUnit) {
-            g_ptmOn = false;
-            return;
-        }
-    }
-    const LONGLONG F = FgPtmToQpc(fpo);
-    const double lat = FgMs(rec.call, F);
-    if (g_ptmLoggedFirst < 3) {
-        ++g_ptmLoggedFirst;
-        Log("prezentace: present_timing id %llu: volani -> konec fronty %.3f ms, -> prvni pixel %.3f ms",
-            (unsigned long long)pt.presentId, qend ? FgMs(rec.call, FgPtmToQpc(qend)) : -1.0, lat);
-    }
-    std::lock_guard<std::mutex> lk(g_fgStatMx);
-    ++g_ptSt.dN;
-    if (lat > -1.0 && lat < 200.0) {
-        g_ptSt.dLat.add(lat);
-        if (g_ptmLatEma > 0.0 && g_ptmIvEma > 0.0 && lat > g_ptmLatEma + 0.5 * g_ptmIvEma) ++g_ptSt.dLate;
-        g_ptmLatEma = g_ptmLatEma > 0.0 ? g_ptmLatEma + 0.02 * (lat - g_ptmLatEma) : lat;
-    }
-    if (rec.content && F > rec.content && FgMs(rec.content, F) < 200.0) g_ptSt.dCont.add(FgMs(rec.content, F));
-    if (g_ptmLastId && pt.presentId == g_ptmLastId + 1 && F > g_ptmLastF) {
-        const double iv = FgMs(g_ptmLastF, F);
-        if (iv < 100.0) {
-            g_ptSt.dIv.add(iv);
-            if (g_ptmIvEma > 0.0) {
-                if (iv < 0.5 * g_ptmIvEma) ++g_ptSt.dDbl;
-                if (iv > 1.5 * g_ptmIvEma) ++g_ptSt.dLong;
-            }
-            g_ptmIvEma = g_ptmIvEma > 0.0 ? g_ptmIvEma + 0.02 * (iv - g_ptmIvEma) : iv;
-            // perioda obnovy z intervalu, ktere jsou nasobkem periody (pevna frekvence); pri VRR se nemeni
-            {
-                const double R0 = g_ptmREst > 0.0 ? g_ptmREst : g_ptmRefreshMs;
-                const double k0 = R0 > 1.0 ? floor(iv / R0 + 0.5) : 0.0;
-                if (k0 >= 1.0 && k0 <= 4.0 && fabs(iv - k0 * R0) < 0.25) {
-                    g_ptmREst = g_ptmREst > 0.0 ? g_ptmREst + 0.01 * (iv / k0 - g_ptmREst) : iv / k0;
-                    g_vbPeriodMs = g_ptmREst;
-                }
-            }
-            const double R = g_ptmREst > 0.0 ? g_ptmREst : g_ptmRefreshMs;
-            if (R > 1.0) {
-                const double k = floor(iv / R + 0.5);
-                if (k >= 1.0) {
-                    ++g_ptSt.dGridN;
-                    if (fabs(iv - k * R) < 0.12) ++g_ptSt.dGrid;
-                }
-            }
-            if (rec.content && g_ptmLastC && rec.content > g_ptmLastC) {
-                const double j = iv - FgMs(g_ptmLastC, rec.content);
-                if (fabs(j) < 50.0) {
-                    g_ptSt.dJud.add(j);
-                    g_ptSt.dJudAbs.add(fabs(j));
-                }
-            }
-        }
-    }
-    g_ptmLastId = pt.presentId;
-    g_ptmLastF = F;
-    g_vbRefQ = F;
-    if (g_ptmDumpN && !g_ptmDumpFull && GetTickCount64() >= g_ptmDumpFrom) {
-        g_ptmDump.push_back({pt.presentId, rec.call, F, rec.content, rec.gen ? 1 : 0});
-        if (g_ptmDump.size() >= g_ptmDumpN) g_ptmDumpFull = true;
-    }
-    g_ptmLastC = rec.content;
-}
-
-// Hotove vysledky bez blokovani (po kazdem presentu)
-static void FgPtmPoll() {
-    if (!g_ptmOn || !g_ptSc) return;
-    if (g_ptmUnit == 3 && GetTickCount64() - g_ptmCalibTick > 2000) FgPtmCalib();
-    for (int round = 0; round < 4; ++round) {
-        VkPresentStageTimeEXT st[16][4] = {};
-        VkPastPresentationTimingEXT tm[16];
-        for (int i = 0; i < 16; ++i) {
-            tm[i] = {VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT};
-            tm[i].presentStageCount = 4;
-            tm[i].pPresentStages = st[i];
-        }
-        VkPastPresentationTimingInfoEXT inf = {VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT};
-        inf.swapchain = g_ptSc;
-        VkPastPresentationTimingPropertiesEXT pp = {VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT};
-        pp.presentationTimingCount = 16;
-        pp.pPresentationTimings = tm;
-        const VkResult r = ptx.past(g_dev, &inf, &pp);
-        if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
-            static unsigned s_err;
-            if (++s_err <= 5) Log("prezentace: vkGetPastPresentationTimingEXT %s", FgVkStr(r));
-            return;
-        }
-        if (pp.timingPropertiesCounter != g_ptmPropsCtr && g_ptmPropsCtr != ~0ull) FgPtmReadProps();
-        if (pp.timeDomainsCounter != g_ptmDomCtr && g_ptmDomCtr != ~0ull) FgPtmReadDomains();
-        for (uint32_t i = 0; i < pp.presentationTimingCount && i < 16; ++i) {
-            if (tm[i].presentId > g_ptmDoneId) g_ptmDoneId = tm[i].presentId;
-            if (tm[i].reportComplete) FgPtmOne(tm[i]);
-        }
-        if (r != VK_INCOMPLETE || !g_ptmOn) return;
-    }
-}
-
 static bool FgPtWaitCmds(uint64_t ns) {
     for (int i = 0; i < kPtCmd; ++i)
         if (g_ptFenceUsed[i]) {
@@ -769,7 +472,6 @@ static void FgPtDestroySwapchain(const char* why) {
         if (g_ptScDone[i]) fvk.vkDestroySemaphore(g_dev, g_ptScDone[i], nullptr);
     memset(g_ptScDone, 0, sizeof g_ptScDone);
     g_ptScCount = 0;
-    FgPtmReset();
     MemoryBarrier();
     g_ps->swapchainAlive = 0;
     Log("prezentace: swapchain uvolnen (%s)", why);
@@ -812,7 +514,6 @@ static bool FgPtEnsureSwapchain() {
         Log("prezentace: prezentacni okno %p uz neexistuje - konec prezentace", (void*)g_ptWnd);
         if (g_ps) {
             strncpy(g_ps->helperMsg, "prezentacni okno uz neexistuje", sizeof g_ps->helperMsg - 1);
-            g_fgWndGone = true;
             MemoryBarrier();
             g_ps->helperState = BMSD_PST_FAILED;
         }
@@ -924,37 +625,8 @@ static bool FgPtEnsureSwapchain() {
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = mode;
     ci.clipped = VK_TRUE;
-    // [fg] PresentTiming=1: swapchain se zpetnou vazbou casu zobrazeni (jen kdyz ji povrch podporuje)
-    if (g_ptmFuncs && !g_ptmBroken) {
-        g_ptmStages = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT | VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
-        if (ptx.surfCaps2) {
-            VkPresentTimingSurfaceCapabilitiesEXT ptc = {VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
-            VkSurfaceCapabilities2KHR c2 = {VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &ptc};
-            VkPhysicalDeviceSurfaceInfo2KHR si2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, nullptr, g_ptSurf};
-            const VkResult cr = ptx.surfCaps2(g_pd, &si2, &c2);
-            Log("prezentace: povrch present_timing (%s): podporovano %u, absolutni %u, relativni %u, dotazy 0x%X",
-                FgVkStr(cr), ptc.presentTimingSupported, ptc.presentAtAbsoluteTimeSupported,
-                ptc.presentAtRelativeTimeSupported, ptc.presentStageQueries);
-            if (cr == VK_SUCCESS) g_ptmStages &= ptc.presentStageQueries;
-            if (cr == VK_SUCCESS && (!ptc.presentTimingSupported ||
-                                     !(g_ptmStages & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT))) {
-                Log("prezentace: povrch neumi cas prvniho pixelu - bez mereni zobrazeni");
-                g_ptmBroken = true;
-            }
-        }
-        if (!g_ptmBroken) ci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
-    }
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     r = fvk.vkCreateSwapchainKHR(g_dev, &ci, nullptr, &sc);
-    if (r != VK_SUCCESS && (ci.flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
-        r != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
-        if (sc) Log("prezentace: vkCreateSwapchainKHR %s vratil nenulovy handle (chyba ovladace) - zahazuji", FgVkStr(r));
-        Log("prezentace: swapchain s present timing %s - znovu bez mereni zobrazeni", FgVkStr(r));
-        g_ptmBroken = true;
-        ci.flags = 0;
-        sc = VK_NULL_HANDLE;
-        r = fvk.vkCreateSwapchainKHR(g_dev, &ci, nullptr, &sc);
-    }
     if (r != VK_SUCCESS) {
         // Chyba ovladace: pri chybe muze byt sc nenulovy - nesmi se znicit (access violation), jen zahodit.
         if (sc) Log("prezentace: vkCreateSwapchainKHR %s vratil nenulovy handle (chyba ovladace) - zahazuji", FgVkStr(r));
@@ -984,7 +656,6 @@ static bool FgPtEnsureSwapchain() {
             return FgPresFatal("semafor swapchainu"), false;
     g_ptScExt = ext;
     g_ptScClient = {rc.right, rc.bottom};
-    g_ptScMode = mode;
     g_ptScInterval = interval;
     g_ps->presentMode = (uint32_t)mode;
     g_ps->swapW = ext.width;
@@ -995,7 +666,6 @@ static bool FgPtEnsureSwapchain() {
     if (ext.width != (uint32_t)rc.right || ext.height != (uint32_t)rc.bottom)
         Log("prezentace: POZOR swapchain %ux%u != klientska plocha %ldx%ld (DPI okna %u)", ext.width, ext.height,
             rc.right, rc.bottom, WindowDpi(g_ptWnd));
-    if (ci.flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) FgPtmSetup();
     return true;
 }
 
@@ -1304,7 +974,6 @@ static bool GpPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool generate
         Log("prezentace: prezentacni okno %p uz neexistuje - konec prezentace", (void*)g_ptWnd);
         if (g_ps) {
             strncpy(g_ps->helperMsg, "prezentacni okno uz neexistuje", sizeof g_ps->helperMsg - 1);
-            g_fgWndGone = true;
             MemoryBarrier();
             g_ps->helperState = BMSD_PST_FAILED;
         }
@@ -1350,7 +1019,7 @@ static bool GpPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool generate
     // Casne zverejneni (g_gpEarly): proxy dostane obraz hned a s nim cilovy cas presentu - kopii do swapchainu udela
     // hned (ma na ni celou dobu cekani) a v cilovy cas zavola jen present.
     bool minIvWaited = false;
-    const LONGLONG minIv = g_ptCapOverrideQ ? g_ptCapOverrideQ : g_ptMinIvQ;
+    const LONGLONG minIv = g_ptMinIvQ;
     LONGLONG target = 0;
     if (minIv > 0 && g_ptLastCallQpc && FgQpc() < g_ptLastCallQpc + minIv) target = g_ptLastCallQpc + minIv;
     if (g_gpWantQ > target && FgQpc() < g_gpWantQ) target = g_gpWantQ;  // rozvrh (FgPtWaitFor) pri casnem zverejneni
@@ -1382,26 +1051,29 @@ static bool GpPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool generate
     const LONGLONG p0 = FgQpc();
     if (!g_gpEarly) publish(p0, generated ? 1u : 0u);
     const LONGLONG p1 = FgQpc();
+    // Zverejneno predem (proxy zobrazi v case target): statistika intervalu podle cile, ne podle chvile zverejneni
+    const LONGLONG show = g_gpEarly && target > p0 ? target : 0;
+    const LONGLONG tEnd = show ? show : p1, tCall = show ? show : p0;
     FgSetPresState(BMSD_PST_PRESENTING);
     {
         std::lock_guard<std::mutex> lk(g_fgStatMx);
         g_ptSt.pres.add(FgMs(p0, p1));
         if (g_ptLastPresQpc) {
-            const double iv = FgMs(g_ptLastPresQpc, p1);
+            const double iv = FgMs(g_ptLastPresQpc, tEnd);
             if (iv < 200.0) g_ptSt.interval.add(iv);
         }
         if (g_ptLastCallQpc) {
-            const double ivc = FgMs(g_ptLastCallQpc, p0);
+            const double ivc = FgMs(g_ptLastCallQpc, tCall);
             if (ivc < 200.0) g_ptSt.ivCall.add(ivc);
             if (minIv > 0 && ivc < FgMs(0, minIv) - 0.05) ++g_ptSt.ivShort;
         }
         if (minIvWaited) ++g_ptSt.minIvWait;
-        if (content && p0 > content && FgMs(content, p0) < 200.0) g_ptSt.lat.add(FgMs(content, p0));
+        if (content && tCall > content && FgMs(content, tCall) < 200.0) g_ptSt.lat.add(FgMs(content, tCall));
         if (generated) ++g_ptSt.gen;
         else ++g_ptSt.real;
     }
-    g_ptLastPresQpc = p1;
-    g_ptLastCallQpc = g_gpEarly && target > p0 ? target : p0;  // rozvrh od ciloveho casu (hrube cekani konci driv)
+    g_ptLastPresQpc = tEnd;
+    g_ptLastCallQpc = tCall;  // rozvrh od ciloveho casu (hrube cekani konci driv)
     if (!g_ptFirstPresentTick) g_ptFirstPresentTick = GetTickCount64();
     static uint64_t s_real, s_gen;
     if (generated) g_ps->presCountGen = ++s_gen;
@@ -1478,34 +1150,10 @@ static bool FgPtPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool genera
     pi.swapchainCount = 1;
     pi.pSwapchains = &g_ptSc;
     pi.pImageIndices = &idx;
-    // [fg] PresentTiming=1: id presentu + dotaz na cas prvniho pixelu (dokud fronta vysledku neni skoro plna)
-    VkPresentId2KHR ptmPid = {VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR};
-    VkPresentTimingInfoEXT ptmTi = {VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT};
-    VkPresentTimingsInfoEXT ptmTis = {VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT};
-    uint64_t ptmId = 0;
-    if (g_ptmOn) {
-        ptmId = ++g_ptmNextId;
-        ptmPid.swapchainCount = 1;
-        ptmPid.pPresentIds = &ptmId;
-        if (ptmId - g_ptmDoneId < kPtmQueue - 8) {
-            ptmTi.timeDomainId = g_ptmDomainId;
-            ptmTi.presentStageQueries = g_ptmStages;
-            ptmTis.pNext = &ptmPid;
-            ptmTis.swapchainCount = 1;
-            ptmTis.pTimingInfos = &ptmTi;
-            pi.pNext = &ptmTis;
-            g_ptmRec[ptmId & 255] = {ptmId, 0, content, generated};
-        } else {
-            pi.pNext = &ptmPid;
-            g_ptmRec[ptmId & 255].id = 0;
-            std::lock_guard<std::mutex> lk(g_fgStatMx);
-            ++g_ptSt.dSkipReq;
-        }
-    }
     // Strop VRR: dva snimky nikdy blize nez nejkratsi interval (1000 / (f - f^2/3600) ms) - ani generovane, ani po
     // pozdnim snimku. Blit je kratky (~0.1 ms), ceka se tesne pred odeslanim.
     bool minIvWaited = false;
-    const LONGLONG minIv = g_ptCapOverrideQ ? g_ptCapOverrideQ : g_ptMinIvQ;
+    const LONGLONG minIv = g_ptMinIvQ;
     if (minIv > 0 && g_ptLastCallQpc && FgQpc() < g_ptLastCallQpc + minIv) {
         FgPtSleepUntil(g_ptLastCallQpc + minIv);
         minIvWaited = true;
@@ -1537,17 +1185,6 @@ static bool FgPtPresentImage(VkImage src, uint32_t sw, uint32_t sh_, bool genera
     }
     g_ptLastPresQpc = p1;
     g_ptLastCallQpc = p0;
-    if (ptmId) {
-        if (g_ptmRec[ptmId & 255].id == ptmId) g_ptmRec[ptmId & 255].call = p0;
-        FgPtmPoll();
-    }
-    if (r == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) {  // jen mereni: vypnout a swapchain znovu bez nej
-        Log("prezentace: fronta vysledku present_timing plna - mereni zobrazeni vypnuto");
-        g_ptmBroken = true;
-        g_ptmOn = false;
-        g_ptNeedRecreate = true;
-        return false;
-    }
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
         if (!g_ptFirstPresentTick) g_ptFirstPresentTick = GetTickCount64();
         if (r == VK_SUBOPTIMAL_KHR) g_ptNeedRecreate = true;
@@ -1665,11 +1302,6 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
     g_ptLastFrameTick = nowTick;
     // Prace hlavniho vlakna pro tento snimek (kopie / vyhodnoceni generatoru) musi byt na GPU hotova: obrazy se pak
     // ctou z jine fronty bez barier a pacing zacina az od skutecne dostupnosti snimku.
-    // Byla prace uz hotova pred vyzvednutim polozky (vlakno bylo zaneprazdnene drivejsi polozkou - rozvrh A)? Pak cas
-    // "hotovo" neni znamy (jen horni mez) a do odhadu pro rozvrh se nepocita.
-    uint64_t evNow = 0;
-    fvk.vkGetSemaphoreCounterValue(g_dev, g_fgSemEval, &evNow);
-    const bool readyBefore = evNow >= it.seq;
     g_gpPreN = 0;
     g_gpDirectLast = 0;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &g_fgSemEval, &it.seq};
@@ -1698,10 +1330,6 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
     const LONGLONG tReady = FgQpc();
     if (it.postQpc) {
         const double dn = FgMs(it.postQpc, tReady);
-        // (jen AdaptGpuDone=0: vzorky jen kdyz vlakno na polozku ceka - v rozvrhu A s velkym L skoro nikdy, odhad pak
-        // zustal na hodnote ze zaskubu a L o ~14 ms vys; jinak meri vlakno hlidani GPU kazdy snimek)
-        if (!g_fgCfg.adaptGpuDone && !readyBefore && dn > 0.0 && dn < 100.0)
-            g_adDoneMs = g_adDoneMs + 0.1 * (dn - g_adDoneMs);
         std::lock_guard<std::mutex> lk(g_fgStatMx);
         g_ptSt.done.add(dn);
     }
@@ -1768,9 +1396,7 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
         behind = ahead > it.intervalMs + st1;
     }
     const bool catchup = g_ptCatchup;  // ceka dalsi polozka: krok 60 %, bez vyrovnavaci faze
-    // abFlags 2048 (pokus P2): dohaneni krokem 0,8 (0,6 lezi pod pasmem 0,75) a prvni obraz vzdy aspon 0,8 kroku po minulem
-    const bool p2 = g_ps && (g_ps->abFlags & 2048u);
-    const double step = it.intervalMs / (double)m * (catchup ? (p2 ? 0.8 : 0.6) : 1.0);
+    const double step = it.intervalMs / (double)m * (catchup ? 0.6 : 1.0);
     const LONGLONG stepQ = (LONGLONG)(step * (double)g_qpf.QuadPart / 1000.0);
     if (catchup && it.nInterp > 0 && !behind) {
         std::lock_guard<std::mutex> lk(g_fgStatMx);
@@ -1821,8 +1447,8 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
         const double rsvCap = rsv ? std::min(4.0, 1.1 * it.intervalMs / (double)m) : 0.0;
         if (!catchup && g_ptNextInterpQpc > ti && FgMs(ti, g_ptNextInterpQpc) < step + rsvCap) ti = g_ptNextInterpQpc;
         if (g_ptLastCallQpc) {
-            const LONGLONG minT = g_ptLastCallQpc + (LONGLONG)((p2 ? 0.8 * it.intervalMs / (double)m * (double)g_qpf.QuadPart / 1000.0 : 0.9 * (double)stepQ));
-            if (minT > ti && (p2 || FgMs(ti, minT) < step)) ti = minT;
+            const LONGLONG minT = g_ptLastCallQpc + (LONGLONG)(0.9 * (double)stepQ);
+            if (minT > ti && FgMs(ti, minT) < step) ti = minT;
         }
         FgPtWaitFor(ti);
         g_gpFirst = true;
@@ -1891,7 +1517,7 @@ static void FgGpuWatchThread() {
             g_ptSt.gpuDone.add(ms);
         }
         // rozvrh A: posun L potrebuje dobu do "hotovo na GPU" (EMA kazdeho snimku, bez vyberu jen pozdnich vzorku)
-        if (g_fgCfg.adaptGpuDone && ms < 100.0) g_adDoneMs = g_adDoneMs + 0.1 * (ms - g_adDoneMs);
+        if (ms < 100.0) g_adDoneMs = g_adDoneMs + 0.1 * (ms - g_adDoneMs);
         if (g_sh) {
             pub = (pub + 1) & 0xFFFFu;
             if (!pub) pub = 1;
@@ -3094,7 +2720,7 @@ static bool FgHave(uint32_t mode) {
 static int FgDgMaxCount() { return std::min(std::min(g_fgCfg.dlssgFareyMax, kFgMaxInterp), g_fgMultMax - 1); }
 static bool FgAvailFor(uint32_t mode) {
     if (mode == BMSD_FG_DLSSGADAPT) return g_fgAvail && g_fgMultMax >= 3;
-    return mode == BMSD_FG_FSRADAPT ? g_afgAvail : mode == BMSD_FG_FSR2X ? g_ffgAvail : g_fgAvail;
+    return mode == BMSD_FG_FSRADAPT || (mode == BMSD_FG_FSR2X ? g_ffgAvail : g_fgAvail);
 }
 
 // Dostupnost z NGX (po InitNgx; caps v g_ngxCaps)
@@ -3393,6 +3019,12 @@ static void FgEnsureFeature(uint32_t mode) {
             Log("FG: tvorba na pozadi dobehla - generator se vytvori ted");
         }
     }
+    // Feature z minuleho nedobehleho pokusu nejdriv uvolnit (jinak ji uvolni jen zprava mostu, a ta pri nacitani nebo
+    // v menu hry nechodi): dve DLSS-G by se nemusely vejit do pameti a FG by se vypnula natrvalo.
+    if (!g_abandoned.empty()) {
+        ReleaseAbandoned();
+        if (g_fatal || !g_abandoned.empty()) return;  // GPU jeste nedobehla: znovu s dalsim snimkem
+    }
     FgBusyScope busy;
     if (!g_fgOutStorage) return FgFail("format backbufferu %d neumi STORAGE (vystup generatoru)", (int)g_fgFmt);
     if (g_fgFmt != VK_FORMAT_B8G8R8A8_UNORM && g_fgFmt != VK_FORMAT_R8G8B8A8_UNORM)
@@ -3438,28 +3070,23 @@ static void FgEnsureFeature(uint32_t mode) {
     // Prvni vytvoreni DLSS-G (zadna predchozi feature): stejne jako pri nahrade a u adaptivniho FSR vlakno presentu
     // zaparkovat a GPU nechat dobehnout. NGX pri vytvoreni nahrava model a meni sdileny stav instance, zatimco na GPU
     // bezel ProcessFrame mostu s DLSS SR a vlakno presentu odesilalo na druhou frontu; vzacny MMU fault (TDR) pri startu
-    // FG prisel prave v prvni praci po vytvoreni. [fg] DlssgCreateIdle=0 = puvodni chovani (jen pro srovnani).
-    static int s_createIdle = -1;
-    if (s_createIdle < 0) s_createIdle = wcstol(IniStr(L"fg", L"DlssgCreateIdle", L"1").c_str(), nullptr, 0) != 0 ? 1 : 0;
-    bool parked = false;
-    if (s_createIdle) {
-        LARGE_INTEGER q0, q1;
-        QueryPerformanceCounter(&q0);
-        FgQuiesce();
-        parked = true;
-        if (!FgWaitGpuIdle()) {
-            FgResume();
-            FgDestroySnaps();
-            return FgFailSlow(mode, "GPU nedobehla pred vytvorenim DLSS-G");
-        }
-        QueryPerformanceCounter(&q1);
-        Log("FG: pred vytvorenim DLSS-G GPU v klidu (vlakno presentu zaparkovano, %.1f ms)",
-            (q1.QuadPart - q0.QuadPart) * 1000.0 / (double)g_qpf.QuadPart);
+    // FG prisel prave v prvni praci po vytvoreni.
+    LARGE_INTEGER q0, q1;
+    QueryPerformanceCounter(&q0);
+    FgQuiesce();
+    if (!FgWaitGpuIdle()) {
+        FgResume();
+        FgDestroySnaps();
+        return FgFailSlow(mode, "GPU nedobehla pred vytvorenim DLSS-G");
     }
+    QueryPerformanceCounter(&q1);
+    Log("FG: pred vytvorenim DLSS-G GPU v klidu (vlakno presentu zaparkovano, %.1f ms)",
+        (q1.QuadPart - q0.QuadPart) * 1000.0 / (double)g_qpf.QuadPart);
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     NVSDK_NGX_Result r = NVSDK_NGX_Result_Fail;
     bool dyn = g_fgCfg.dynRes != 0;
+    bool slow = false;  // prikazy vytvoreni nedobehly do 60 s (pomale PC): neni trvale, zkusi se znovu
     for (int attempt = 0; attempt < 2; ++attempt) {
         NVSDK_NGX_Parameter* p = g_fgParams;
         NVSDK_NGX_DLSSG_Create_Params cp = {};
@@ -3486,11 +3113,6 @@ static void FgEnsureFeature(uint32_t mode) {
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, uir);
         if (uir) Log("FG: DLSS-G UserInterfaceRecompositionEnabled = 1 (%s)", uia ? "maska UI DlssgUiAlpha" : "[fg] DlssgUir, pokus");
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_AsyncCreateEnabled, 0);
-        // "lehci michani" (asi model presetu C ve NVIDIA App: rychlejsi, vic duchu); -1 = nechat na NGX / ovladaci
-        if (g_fgCfg.dlssgLite >= 0) {
-            NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_LiteCandidateBlendingEnabled, (unsigned)g_fgCfg.dlssgLite);
-            Log("FG: DLSS-G LiteCandidateBlendingEnabled = %d ([fg] DlssgLiteBlending)", g_fgCfg.dlssgLite);
-        }
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_Width, g_fgBbW);  // jinak varovani "deprecated Width/Height"
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_Height, g_fgBbH);
         BeginInitCmd();
@@ -3500,14 +3122,22 @@ static void FgEnsureFeature(uint32_t mode) {
         if (NVSDK_NGX_SUCCEED(r) && g_dlssg && vr == VK_SUCCESS) break;
         Log("FG: NGX_VK_CREATE_DLSSG (DynamicResolutionScaling=%d) selhalo: %s, VkResult %d", (int)dyn,
             NgxStr(r).c_str(), (int)vr);
+        if (NVSDK_NGX_SUCCEED(r) && g_dlssg && vr == VK_TIMEOUT) {
+            Abandoned a;  // GPU ji mozna jeste pouziva: uvolni ji ReleaseAbandoned, az prikazy dobehnou
+            a.fence = g_initLostFence;
+            a.dlss = g_dlssg;
+            g_abandoned.push_back(a);
+            slow = true;
+        }
         if (g_dlssg && vr == VK_SUCCESS) NVSDK_NGX_VULKAN_ReleaseFeature(g_dlssg);
         g_dlssg = nullptr;
         if (vr != VK_SUCCESS || !dyn) break;
         dyn = false;  // druhy pokus bez dynamickeho rozliseni (v casti B pak FG stoji)
     }
-    if (parked) FgResume();
+    FgResume();
     if (!g_dlssg) {
         FgDestroySnaps();
+        if (slow) return FgFailSlow(mode, "vytvoreni DLSS-G nedobehlo na GPU do 60 s");
         if (g_fgHagsOff)
             return FgFail("vytvoreni DLSS-G feature selhalo: %s - zapni Hardwarove akcelerovane planovani GPU "
                           "(Nastaveni > System > Obrazovka > Grafika) a restartuj PC", NgxStr(r).c_str());
@@ -3930,7 +3560,7 @@ static void FgPublishState(int32_t state, uint32_t activeMode, const char* msg) 
     }
     ps->fgAvailMask = 1u | (g_fgAvail && !g_fgFailedM[BMSD_FG_DLSSG] ? 1u << BMSD_FG_DLSSG : 0u) |
                       (g_ffgAvail && !g_fgFailedM[BMSD_FG_FSR2X] ? 1u << BMSD_FG_FSR2X : 0u) |
-                      (g_afgAvail && !g_fgFailedM[BMSD_FG_FSRADAPT] ? 1u << BMSD_FG_FSRADAPT : 0u) |
+                      (!g_fgFailedM[BMSD_FG_FSRADAPT] ? 1u << BMSD_FG_FSRADAPT : 0u) |
                       (FgAvailFor(BMSD_FG_DLSSGADAPT) && !g_fgFailedM[BMSD_FG_DLSSG] ? 1u << BMSD_FG_DLSSGADAPT : 0u);
     ps->fgAvailValid = g_fgAvailKnown ? 1 : 0;
     ps->adaptEngaged = (activeMode == BMSD_FG_FSRADAPT || activeMode == BMSD_FG_DLSSGADAPT) && g_ad.engaged ? 1u : 0u;
@@ -4048,8 +3678,6 @@ static void FgPublishStats(LONGLONG now) {
     unsigned real, gen, recreate, late, dropped, behind, genFail, catchupN;
     FgAcc interval, pres, done, ivCall, lat, gpuDone;
     unsigned minIvWait, ivShort, adLate, adDrop, gpBusy;
-    FgAcc dIv, dLat, dCont, dJud, dJudAbs;
-    unsigned dN, dDbl, dLong, dLate, dGrid, dGridN, dNoTime, dSkipReq;
     {
         std::lock_guard<std::mutex> lk(g_fgStatMx);
         ivCall = g_ptSt.ivCall;
@@ -4060,12 +3688,6 @@ static void FgPublishStats(LONGLONG now) {
         adDrop = g_ptSt.adDrop;
         gpBusy = g_ptSt.gpBusy;
         g_ptSt.gpBusy = 0;
-        dIv = g_ptSt.dIv, dLat = g_ptSt.dLat, dCont = g_ptSt.dCont, dJud = g_ptSt.dJud, dJudAbs = g_ptSt.dJudAbs;
-        dN = g_ptSt.dN, dDbl = g_ptSt.dDbl, dLong = g_ptSt.dLong, dLate = g_ptSt.dLate, dGrid = g_ptSt.dGrid;
-        dGridN = g_ptSt.dGridN, dNoTime = g_ptSt.dNoTime, dSkipReq = g_ptSt.dSkipReq;
-        g_ptSt.dIv = g_ptSt.dLat = g_ptSt.dCont = g_ptSt.dJud = g_ptSt.dJudAbs = FgAcc();
-        g_ptSt.dN = g_ptSt.dDbl = g_ptSt.dLong = g_ptSt.dLate = g_ptSt.dGrid = g_ptSt.dGridN = g_ptSt.dNoTime =
-            g_ptSt.dSkipReq = 0;
         g_ptSt.ivCall = g_ptSt.lat = FgAcc();
         g_ptSt.minIvWait = g_ptSt.ivShort = g_ptSt.adLate = g_ptSt.adDrop = 0;
         real = g_ptSt.real;
@@ -4161,38 +3783,9 @@ static void FgPublishStats(LONGLONG now) {
             g_gpOn && gpBusy ? (std::string(", obraz jeste u proxy ") + std::to_string(gpBusy) + " x").c_str() : "");
         if (g_ptSlackN >= 128 && g_ptRsvOn)
             Log("FG rezerva rozvrhu: 0,5. percentil %.2f ms, prumer %.2f ms, krok rozvrhu %.4f (polozek %d)", g_ptSlackQ, g_ptSlackMean, g_ptDec, g_ptSlackN);
-        if (g_ptmDumpFull && !g_ptmDumpDone) {  // ladeni: CSV casu zobrazeni (vlakno presentu uz do vektoru nepise)
-            g_ptmDumpDone = true;
-            const std::wstring fn = g_dir + L"\\fg_present_timing.csv";
-            if (FILE* f = _wfopen(fn.c_str(), L"w")) {
-                fprintf(f, "id,call_ms,display_ms,content_ms,gen,qpf\n");
-                const LONGLONG t0 = g_ptmDump.empty() ? 0 : g_ptmDump[0].call;
-                for (const PtmDumpRec& d : g_ptmDump)
-                    fprintf(f, "%llu,%.4f,%.4f,%.4f,%d,%lld\n", (unsigned long long)d.id, FgMs(t0, d.call), FgMs(t0, d.F),
-                            d.content ? FgMs(t0, d.content) : 0.0, d.gen, (long long)g_qpf.QuadPart);
-                fclose(f);
-                Log("FG: casy zobrazeni (%zu) ulozeny do fg_present_timing.csv", g_ptmDump.size());
-            }
-        }
-        if (g_ptmFuncs && (dN || dNoTime || dSkipReq)) {
-            // VRR z namerenych casu: pevna frekvence = intervaly zobrazeni jsou nasobky periody obnovy
-            const double grid = dGridN ? dGrid * 100.0 / dGridN : 0.0;
-            Log("FG zobrazeni %.1f s: snimku s casem %u (bez casu %u, bez dotazu %u) | interval zobrazeni %.3f ms, sd %.3f, "
-                "min %.2f, max %.2f | double tap %u, dlouhy %u, pozde %u | volani -> prvni pixel %.2f ms (sd %.3f, min %.2f, max "
-                "%.2f) | chyba casu obsahu: sd %.3f ms, |prum| %.3f, max %.2f; zobrazeni - obsah %.2f ms (sd %.2f) | na "
-                "mrizce obnovy %.1f %% (%u, perioda %.4f ms) -> %s",
-                el / 1000.0, dN, dNoTime, dSkipReq, dIv.avg(), dIv.sd(), dIv.n ? dIv.min : 0.0, dIv.max, dDbl,
-                dLong, dLate, dLat.avg(), dLat.sd(), dLat.n ? dLat.min : 0.0, dLat.max, dJud.sd(), dJudAbs.avg(), dJudAbs.max, dCont.avg(),
-                dCont.sd(), grid, dGridN, g_ptmREst > 0.0 ? g_ptmREst : g_ptmRefreshMs,
-                dGridN < 50 ? "VRR ?" : grid > 80.0 ? "pevna frekvence (bez VRR)" : grid < 40.0 ? "VRR" : "nejasne");
-        }
         const bool dgLog = ps->fgMode == BMSD_FG_DLSSGADAPT && g_dlssg;
         if ((ps->fgMode == BMSD_FG_FSRADAPT && g_afgOk) || dgLog) {
             const unsigned tot = real + gen;
-            char vbInfo[96] = "";
-            if (g_fgCfg.vblankGrid)
-                snprintf(vbInfo, sizeof vbInfo, " | vblank: perioda %.4f ms, chyba faze %.3f ms (max %.2f, %u)",
-                         (double)g_vbPeriodMs, g_ad.vbErr.avg(), g_ad.vbErr.max, g_ad.vbErr.n);
             char lkInfo[160] = "";
             if (g_ad.lockP || g_ad.lockSlots || g_ad.lockStages)
                 snprintf(lkInfo, sizeof lkInfo, " | zamek %d/%d %s: slotu %u z %u, faze %.3f ms (sd %.3f, %.2f .. %.2f), "
@@ -4218,15 +3811,15 @@ static void FgPublishStats(LONGLONG now) {
                     regA = (g_afgRegSy - regB * g_afgRegSx) / g_afgRegN;
                 }
             }
-            Log("FG adaptivni %.1f s: rozvrh %s, cil %.2f FPS, %s, skutecne %.1f FPS (EMA), zobrazeno %u skutecnych + %u "
+            Log("FG adaptivni %.1f s: rozvrh A, cil %.2f FPS, %s, skutecne %.1f FPS (EMA), zobrazeno %u skutecnych + %u "
                 "generovanych (%.0f %% gen.) | prepnuti %u, zobrazeno na skutecny %.2f, vypnuto pro neuzitecnost %u, jako zbytecne %u (odhad bez generatoru %.1f FPS, cena %.2f ms) | A: slotu %u (skutecny %u, zahozeno %u), L %.2f ms (max %.2f, hotovo na GPU %.2f ms), "
                 "pozde %u, zahozeno %u | odchylka obsahu slotu %.3f ms (max %.2f), prichyceno %u "
-                "(%.3f / %.2f ms) | GPU generatoru: par %.2f ms + %.2f ms na mezisnimek (regrese, %u)%s%s%s",
-                el / 1000.0, "A", ps->adaptTargetMilli / 1000.0,
+                "(%.3f / %.2f ms) | GPU generatoru: par %.2f ms + %.2f ms na mezisnimek (regrese, %u)%s%s",
+                el / 1000.0, ps->adaptTargetMilli / 1000.0,
                 g_ad.engaged ? "generuje" : "jen skutecne", g_ad.ivEma > 0 ? 1000.0 / g_ad.ivEma : 0.0, real, gen,
                 tot ? gen * 100.0 / tot : 0.0, g_ad.switches, g_ad.lastGain, g_ad.uselessOff, g_ad.costOff, g_ad.costEst, g_ad.genMsEma, g_ad.slots, g_ad.slotsReal, g_ad.slotsDrop, g_ad.Lacc.avg(),
                 g_ad.Lacc.max, (double)g_adDoneMs, adLate, adDrop, g_ad.contErr.avg(), g_ad.contErr.max, g_ad.snapErr.n,
-                g_ad.snapErr.avg(), g_ad.snapErr.max, regA, regB, (unsigned)g_afgRegN, vbInfo, lkInfo, dgInfo);
+                g_ad.snapErr.avg(), g_ad.snapErr.max, regA, regB, (unsigned)g_afgRegN, lkInfo, dgInfo);
             g_afgRegN = g_afgRegSx = g_afgRegSy = g_afgRegSxx = g_afgRegSxy = 0.0;
             if (g_ad.mulCap || g_ad.slotsStretch)
                 Log("FG adaptivni: cil %.1f FPS nad nejvyssim nasobkem: %s, slotu nahrazeno roztazenim %u",
@@ -4235,7 +3828,7 @@ static void FgPublishStats(LONGLONG now) {
     }
     g_ad.switches = g_ad.slots = g_ad.slotsReal = g_ad.slotsDrop = g_ad.slotsStretch = 0;
     g_ad.lockSlots = g_ad.lockLost = g_ad.lockStages = 0;
-    g_ad.Lacc = g_ad.snapErr = g_ad.contErr = g_ad.vbErr = g_ad.lockPh = FgAcc();
+    g_ad.Lacc = g_ad.snapErr = g_ad.contErr = g_ad.lockPh = FgAcc();
     g_dg.pairs = g_dg.calls = g_dg.extra = g_dg.shifted = g_dg.dropped = 0;
     g_dg.wJudged = g_dg.wSusp = g_dg.wCopy = g_dg.wStill = 0;
     g_dg.tErr = g_dg.wTp = FgAcc();
@@ -4325,7 +3918,6 @@ static void FgRestart(BmsdPresentShared* ps) {
     g_ptFirstPresentTick = g_ptLastFrameTick = g_ptFrameGap = g_ptInUseRetry = g_ptInUseSince = 0;
     g_ptLastPresQpc = g_ptLastCallQpc = g_ptNextInterpQpc = 0;
     g_fgDead = g_fgStopByProxy = g_fgFreed = false;
-    g_fgWndGone = false;
     // Posledni generace obrazu, kterou helper pred koncem prezentace neimportoval (nova velikost a hned FG vyp): jeji
     // handly (zdvojene proxy do helperu) se nikdy nezavrely a drzely by VRAM do konce hry. Proxy behem znovuzapnuti
     // do obrazu nezapisuje (ceka na helperReady).
@@ -4455,7 +4047,6 @@ static void FgInit(DWORD pid) {
                 g_fgCfg.scTest);
     }
     g_fgCfg.sharpenGen = std::max(0.0f, std::min(1.0f, IniFloat(L"SharpenGen", 0.0f, L"fg")));
-    g_fgCfg.dlssgLite = std::max(-1, std::min(1, num(L"DlssgLiteBlending", -1)));
     g_fgCfg.dlssgVmEdge = std::max(0, std::min(4, num(L"DlssgWeaponEdge", 2)));
     g_fgCfg.dlssgVmEdgeDepth = num(L"DlssgWeaponEdgeDepth", 1) ? 1 : 0;
     Log("config [fg]: DlssgWeaponEdge=%d DlssgWeaponEdgeDepth=%d%s", g_fgCfg.dlssgVmEdge, g_fgCfg.dlssgVmEdgeDepth,
@@ -4475,11 +4066,9 @@ static void FgInit(DWORD pid) {
         g_fgCfg.adaptSnapMs = std::max(0.0, std::min(3.0, (double)IniFloat(L"AdaptiveSnapMs", 0.0f, L"fg")));
         if (g_fgCfg.adaptSnapMs > 0.0) Log("config [fg]: AdaptiveSnapMs=%.2f (rozvrh A: prichyceni na skutecny snimek)",
                                            g_fgCfg.adaptSnapMs);
-        g_fgCfg.adaptGpuDone = num(L"AdaptGpuDone", 1) != 0 ? 1 : 0;
         g_fgCfg.adaptMarginMs = std::max(0.0, std::min(5.0, (double)IniFloat(L"AdaptMarginMs", 1.0f, L"fg")));
-        if (!g_fgCfg.adaptGpuDone || fabs(g_fgCfg.adaptMarginMs - 1.0) > 1e-6)
-            Log("config [fg]: AdaptGpuDone=%d, AdaptMarginMs=%.2f (rozvrh A: posun obsahu za zobrazenim)",
-                g_fgCfg.adaptGpuDone, g_fgCfg.adaptMarginMs);
+        if (fabs(g_fgCfg.adaptMarginMs - 1.0) > 1e-6)
+            Log("config [fg]: AdaptMarginMs=%.2f (rozvrh A: posun obsahu za zobrazenim)", g_fgCfg.adaptMarginMs);
         g_fgCfg.dlssgSelect = num(L"DlssgSelect", 1) != 0 ? 1 : 0;
         g_fgCfg.dlssgFareyMax = std::max(2, std::min(kFgMaxInterp, num(L"DlssgFareyMax", 5)));
         g_fgCfg.dlssgWatch = std::max(0, std::min(2, num(L"DlssgWatch", 1)));
@@ -4488,24 +4077,14 @@ static void FgInit(DWORD pid) {
         if (!g_fgCfg.dlssgSelect || g_fgCfg.dlssgFareyMax != 5 || g_fgCfg.dlssgWatch != 1 || g_fgCfg.dlssgBreak)
             Log("config [fg]: adaptivni DLSS-G DlssgSelect=%d, DlssgFareyMax=%d, DlssgWatch=%d%s", g_fgCfg.dlssgSelect,
                 g_fgCfg.dlssgFareyMax, g_fgCfg.dlssgWatch, g_fgCfg.dlssgBreak ? ", DebugDlssgBreak=1 (ladeni)" : "");
-        g_fgCfg.vblankGrid = num(L"VblankGrid", 0) != 0;
-        g_ptmDumpN = (size_t)std::max(0, std::min(20000, num(L"PresentTimingDump", 0)));
-        if (g_ptmDumpN) {
-            g_ptmDump.reserve(g_ptmDumpN);
-            g_ptmDumpFrom = GetTickCount64() + 15000;
-        }
-        g_fgCfg.vblankLeadMs = std::max(0.5, std::min(6.0, (double)IniFloat(L"VblankLeadMs", 3.0f, L"fg")));
-        if (g_fgCfg.vblankGrid)
-            Log("config [fg]: VblankGrid=1 VblankLeadMs=%.2f (rozvrh A: mrizka podle vblanku, jen s PresentTiming=1)",
-                g_fgCfg.vblankLeadMs);
     }
     // ladeni: pripojit se ke kanalu presentu az po tolika ms (most pak bezi driv nez present - poradi importu)
     if (const int d = num(L"AttachDelayMs", 0)) g_fgNextAttach = GetTickCount64() + (ULONGLONG)d;
     g_fgDumpLeft = g_fgCfg.dumpFrames;
-    Log("config [fg]: MatrixTranspose=%d DumpFrames=%d DumpAfter=%d DynamicRes=%d MenuDetection=%d SeparateQueue=%d "
+    Log("config [fg]: MatrixTranspose=%d DumpFrames=%d DumpAfter=%d DynamicRes=%d MenuDetection=%d "
         "HudLessUse=%d (fronta presentu %s)",
         g_fgCfg.matrixTranspose, g_fgCfg.dumpFrames, g_fgCfg.dumpAfter, g_fgCfg.dynRes, g_fgCfg.menuDetect,
-        g_fgCfg.separateQueue, g_fgCfg.hudlessUse, g_presQueue != g_queue ? "vlastni" : "sdilena s mostem");
+        g_fgCfg.hudlessUse, g_presQueue != g_queue ? "vlastni" : "sdilena s mostem");
 #define LOADI(n)                                                   \
     fvk.n = (PFN_##n)vk.vkGetInstanceProcAddr(g_inst, #n);         \
     if (!fvk.n) return Log("prezentace: chybi funkce %s - helper neprezentuje", #n);
@@ -4516,22 +4095,7 @@ static void FgInit(DWORD pid) {
     if (!fvk.n) return Log("prezentace: chybi funkce %s - helper neprezentuje", #n);
     FG_DEV_FUNCS(LOADD)
 #undef LOADD
-    g_fgCfg.separateQueue = g_presQueue != g_queue;
     if (g_presQueue == g_queue) g_presQMx = &g_queueMx;
-    if (g_ptTimingExt) {  // [fg] PresentTiming=1 (rozsireni zapnuto v InitVulkan)
-#define LOADX(f, n) ptx.f = (PFN_##n)vk.vkGetDeviceProcAddr(g_dev, #n);
-        LOADX(setQueueSize, vkSetSwapchainPresentTimingQueueSizeEXT)
-        LOADX(timingProps, vkGetSwapchainTimingPropertiesEXT)
-        LOADX(domainProps, vkGetSwapchainTimeDomainPropertiesEXT)
-        LOADX(past, vkGetPastPresentationTimingEXT)
-        if (g_ptCalibExt) LOADX(calib, vkGetCalibratedTimestampsKHR)
-#undef LOADX
-        if (g_ptCaps2Ext)
-            ptx.surfCaps2 = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)vk.vkGetInstanceProcAddr(
-                g_inst, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
-        g_ptmFuncs = ptx.setQueueSize && ptx.timingProps && ptx.domainProps && ptx.past;
-        Log("config [fg]: PresentTiming=1 - mereni skutecneho zobrazeni %s", g_ptmFuncs ? "zapnuto" : "NE (chybi funkce)");
-    }
     VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, g_pool,
                                        VK_COMMAND_BUFFER_LEVEL_PRIMARY, kSlots};
     if (vk.vkAllocateCommandBuffers(g_dev, &cai, g_fgCmd) != VK_SUCCESS) return Log("prezentace: cmd buffery");
@@ -4584,8 +4148,6 @@ static void FgInit(DWORD pid) {
 //    (rN - rN-1). L (posun za realitou) >= nejdelsi nedavny interval + doba do "hotovo na GPU" + rezerva; roste o 10 % P
 //    za slot (zpomaleni obsahu misto zaseku), klesa o 2 %. Slot s t >= 1 - AdaptSnapPct ukaze skutecny snimek. Hystereze:
 //    generovat az pod hranici (auto 90 % cile) 0.5 s, prestat nad 95 % cile po 0.5 s (mrtva zona = jen skutecne).
-//  B (skutecne + mezery): skutecny snimek vzdy; do mezery n generovanych v t = i / (n + 1), jen kdyz se vejdou nad
-//    nejkratsi interval (strop VRR): n = floor(I / P) - 1, hystereze na EMA intervalu. Rozvrh jako nasobek (n + 1)x.
 // ---------------------------------------------------------------------------------------------------------------
 struct FgAdaptPlan {
     bool pair = false;         // zaznamenat AfgRecordPair (adaptivni generuje nebo navazuje)
@@ -4757,24 +4319,6 @@ static void FgDgEncode(FgAdaptPlan& pl, int M, bool select, int lockP, LONGLONG 
     g_ad.slotsDrop += (unsigned)dropped;
 }
 
-static void FgAdaptReset(int pacing) {
-    g_ad.active = false;
-    g_ad.belowSince = g_ad.aboveSince = 0;
-    g_ad.nextDisp = 0;
-    g_ad.engaged = false;
-    g_ad.lateBoost = 0.0;
-    g_ad.lastPacing = pacing;
-    g_ad.winStart = g_ad.activeSince = g_ad.blockUntil = 0;
-    g_ad.lowGain = 0;
-    g_ad.backoffS = 5.0;
-    g_ad.costSince = g_ad.costOffAt = g_ad.costBlockUntil = 0;
-    g_ad.costBackoffS = 5.0;
-    g_ad.reason = BMSD_ADR_NONE;
-    g_ad.lockOn = false;
-    g_ad.lockGood = 0;
-    g_ad.rHat = 0.0;
-}
-
 // dgM > 0: adaptivni DLSS-G s MultiFrameCount <= dgM (jinak adaptivni FSR); prevPaired: minuly snimek prosel generatorem.
 static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LONGLONG rN, LONGLONG rPrev, double dtMs,
                                    bool ok, bool reset, int dgM, bool prevPaired) {
@@ -4790,14 +4334,6 @@ static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LO
     double P = 1000.0 / tgt;
     const double minIv = g_ptMinIvQ > 0 ? (double)g_ptMinIvQ / qms : 0.0;
     if (P < minIv) P = minIv;  // rucni cil nad stropem VRR: mrizka na strop
-    // VblankGrid (pokus): monitor bez VRR - perioda mrizky = namerena perioda obnovy, faze podle casu zobrazeni
-    const double vbR = g_vbPeriodMs;
-    const LONGLONG vbRef = g_vbRefQ;
-    const bool vb = g_fgCfg.vblankGrid && vbRef && vbR > 2.0 && vbR < 50.0;
-    g_ptCapOverrideQ = 0;
-    if (vb) P = vbR;
-    const int pacing = 0;  // jen rozvrh A (rozvrh B odstranen ve v24z4: ve 4K skubal, nikde se neosvedcil)
-    if (pacing != g_ad.lastPacing) FgAdaptReset(pacing);
     if (dtMs >= 0.5 && dtMs <= 100.0) {
         g_ad.ivEma = g_ad.ivEma > 0.0 ? g_ad.ivEma + 0.1 * (dtMs - g_ad.ivEma) : dtMs;
         g_ad.ivHist[g_ad.ivPos++ & 7] = dtMs;
@@ -4808,7 +4344,7 @@ static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LO
     // jako v zamku - vystup = 6 x skutecne, rovnomerne a bez vynechanych slotu. Driv se sloty navic zahazovaly.
     const int maxMul = maxN + 1;
     const double ivMul = g_ad.ivEma > 0.0 ? g_ad.ivEma / (double)maxMul : 0.0;
-    const bool mulCap = !vb && ivMul > (g_ad.mulCap ? 0.99 : 1.01) * P;
+    const bool mulCap = ivMul > (g_ad.mulCap ? 0.99 : 1.01) * P;
     if (mulCap != g_ad.mulCap) {
         g_ad.mulCap = mulCap;
         static LONGLONG s_mcLogQ;
@@ -4825,358 +4361,337 @@ static FgAdaptPlan FgAdaptMakePlan(const BmsdPresentShared* ps, LONGLONG now, LO
     const bool linked = !reset && prevPaired && rN > rPrev;  // par navazuje na minuly (jinak jen par, bez mezisnimku)
     const double I = rN > rPrev ? (double)(rN - rPrev) / qms : 0.0;
 
-    if (pacing == 0) {
-        const double upper = 0.95 * tgt;
-        double lower = ps->adaptFillMilli ? ps->adaptFillMilli / 1000.0 : 0.9 * tgt;
-        if (lower > upper) lower = upper;
-        const LONGLONG half = g_qpf.QuadPart / 2;
-        const bool was = g_ad.active;
-        // Uzitecnost generovani: kdyz GPU nestaci (hra s generovanim zpomali tak, ze se k cili nedostane, a sloty se
-        // zahazuji), generovani snimky nepridava - hra s ~149 FPS pak s generovanim jela ~125 FPS a nikdy nevylezla
-        // nad horni hranici. Okno 1 s: zobrazeno / skutecnych < 1.1 trikrat po sobe (po 1 s nabehu; kratky zaskub hry
-        // nestaci) -> jen skutecne a znovu zapnout nejdriv za backoffS (5 s, pri opakovani dvojnasobek az 60 s; po 20 s uzitecneho generovani
-        // zpet na 5 s). Pocita se jen okno, ve kterem se generovane snimky opravdu zobrazovaly (po zapnuti muze FG
-        // jeste cekat na obrazy mostu / vytvoreni kontextu - to neni neuzitecnost).
-        {
-            ++g_ad.winReal;
-            const uint64_t shown = ps->presCountGen + ps->presCountReal;
-            if (!g_ad.winStart || now < g_ad.winStart) {
-                g_ad.winStart = now;
-                g_ad.winShown0 = shown;
-                g_ad.winGen0 = ps->presCountGen;
-                g_ad.winReal = 0;
-            } else if (now - g_ad.winStart >= g_qpf.QuadPart) {
-                const uint64_t ds = shown - g_ad.winShown0;
-                const uint64_t dg = ps->presCountGen - g_ad.winGen0;
-                g_ad.lastGain = g_ad.winReal ? (double)ds / (double)g_ad.winReal : 0.0;
-                const bool ramped = g_ad.active && g_ad.activeSince && now - g_ad.activeSince >= g_qpf.QuadPart;
-                if (ramped && dg > 0 && g_ad.lastGain < 1.1) ++g_ad.lowGain;
-                else g_ad.lowGain = 0;
-                if (ramped && g_ad.lastGain >= 1.1 && now - g_ad.activeSince >= 20 * g_qpf.QuadPart) g_ad.backoffS = 5.0;
-                g_ad.winStart = now;
-                g_ad.winShown0 = shown;
-                g_ad.winGen0 = ps->presCountGen;
-                g_ad.winReal = 0;
-            }
-            if (g_ad.active && g_ad.lowGain >= 3) {
-                g_ad.active = false;
-                g_ad.reason = BMSD_ADR_USELESS;
-                g_ad.lowGain = 0;
-                ++g_ad.uselessOff;
-                g_ad.blockUntil = now + (LONGLONG)(g_ad.backoffS * (double)g_qpf.QuadPart);
-                Log("FG: %s generovani snimky nepridava (zobrazeno %.2f na skutecny, skutecne %.1f FPS, "
-                    "cil %.1f) - jen skutecne, znovu nejdriv za %.0f s",
-                    nm, g_ad.lastGain, realFps, tgt, g_ad.backoffS);
-                g_ad.backoffS = std::min(60.0, g_ad.backoffS * 2.0);
-            }
+    const double upper = 0.95 * tgt;
+    double lower = ps->adaptFillMilli ? ps->adaptFillMilli / 1000.0 : 0.9 * tgt;
+    if (lower > upper) lower = upper;
+    const LONGLONG half = g_qpf.QuadPart / 2;
+    const bool was = g_ad.active;
+    // Uzitecnost generovani: kdyz GPU nestaci (hra s generovanim zpomali tak, ze se k cili nedostane, a sloty se
+    // zahazuji), generovani snimky nepridava - hra s ~149 FPS pak s generovanim jela ~125 FPS a nikdy nevylezla
+    // nad horni hranici. Okno 1 s: zobrazeno / skutecnych < 1.1 trikrat po sobe (po 1 s nabehu; kratky zaskub hry
+    // nestaci) -> jen skutecne a znovu zapnout nejdriv za backoffS (5 s, pri opakovani dvojnasobek az 60 s; po 20 s uzitecneho generovani
+    // zpet na 5 s). Pocita se jen okno, ve kterem se generovane snimky opravdu zobrazovaly (po zapnuti muze FG
+    // jeste cekat na obrazy mostu / vytvoreni kontextu - to neni neuzitecnost).
+    {
+        ++g_ad.winReal;
+        const uint64_t shown = ps->presCountGen + ps->presCountReal;
+        if (!g_ad.winStart || now < g_ad.winStart) {
+            g_ad.winStart = now;
+            g_ad.winShown0 = shown;
+            g_ad.winGen0 = ps->presCountGen;
+            g_ad.winReal = 0;
+        } else if (now - g_ad.winStart >= g_qpf.QuadPart) {
+            const uint64_t ds = shown - g_ad.winShown0;
+            const uint64_t dg = ps->presCountGen - g_ad.winGen0;
+            g_ad.lastGain = g_ad.winReal ? (double)ds / (double)g_ad.winReal : 0.0;
+            const bool ramped = g_ad.active && g_ad.activeSince && now - g_ad.activeSince >= g_qpf.QuadPart;
+            if (ramped && dg > 0 && g_ad.lastGain < 1.1) ++g_ad.lowGain;
+            else g_ad.lowGain = 0;
+            if (ramped && g_ad.lastGain >= 1.1 && now - g_ad.activeSince >= 20 * g_qpf.QuadPart) g_ad.backoffS = 5.0;
+            g_ad.winStart = now;
+            g_ad.winShown0 = shown;
+            g_ad.winGen0 = ps->presCountGen;
+            g_ad.winReal = 0;
         }
-        // Preference ([fg] Preference, v103e; proxy src/fgpref.inl): rozhoduje proxy podle odhadu FPS hry bez generatoru
-        // a profilu hrace (adaptPref bit 0). Helper pak dolni / horni hranici ani svuj odhad ceny nepouziva, jen
-        // poslechne bit 1 (generovat / jen skutecne); kontrola uzitecnosti a jeji backoff (blockUntil) plati dal.
-        // Generator ani presenter se pri tom nerusi - jen GENERUJE <-> JEN SKUTECNE.
-        const uint32_t prefW = ps->adaptPref;
-        const bool prefOn = (prefW & 1u) != 0, prefGen = (prefW & 2u) != 0;
-        if (prefOn) {
-            g_ad.belowSince = g_ad.aboveSince = 0;
-            g_ad.costSince = 0;
-            if (!g_ad.active && prefGen && now >= g_ad.blockUntil) {
+        if (g_ad.active && g_ad.lowGain >= 3) {
+            g_ad.active = false;
+            g_ad.reason = BMSD_ADR_USELESS;
+            g_ad.lowGain = 0;
+            ++g_ad.uselessOff;
+            g_ad.blockUntil = now + (LONGLONG)(g_ad.backoffS * (double)g_qpf.QuadPart);
+            Log("FG: %s generovani snimky nepridava (zobrazeno %.2f na skutecny, skutecne %.1f FPS, "
+                "cil %.1f) - jen skutecne, znovu nejdriv za %.0f s",
+                nm, g_ad.lastGain, realFps, tgt, g_ad.backoffS);
+            g_ad.backoffS = std::min(60.0, g_ad.backoffS * 2.0);
+        }
+    }
+    // Preference ([fg] Preference, v103e; proxy src/fgpref.inl): rozhoduje proxy podle odhadu FPS hry bez generatoru
+    // a profilu hrace (adaptPref bit 0). Helper pak dolni / horni hranici ani svuj odhad ceny nepouziva, jen
+    // poslechne bit 1 (generovat / jen skutecne); kontrola uzitecnosti a jeji backoff (blockUntil) plati dal.
+    // Generator ani presenter se pri tom nerusi - jen GENERUJE <-> JEN SKUTECNE.
+    const uint32_t prefW = ps->adaptPref;
+    const bool prefOn = (prefW & 1u) != 0, prefGen = (prefW & 2u) != 0;
+    if (prefOn) {
+        g_ad.belowSince = g_ad.aboveSince = 0;
+        g_ad.costSince = 0;
+        if (!g_ad.active && prefGen && now >= g_ad.blockUntil) {
+            g_ad.active = true;
+            g_ad.reason = BMSD_ADR_PREF_ON;
+        } else if (g_ad.active && !prefGen) {
+            g_ad.active = false;
+            g_ad.reason = BMSD_ADR_PREF_OFF;
+        }
+    } else if (!g_ad.active) {
+        g_ad.aboveSince = 0;
+        if (realFps > 0.0 && realFps < lower && now >= g_ad.blockUntil) {
+            if (!g_ad.belowSince) g_ad.belowSince = now;
+            if (now - g_ad.belowSince >= half) {
                 g_ad.active = true;
-                g_ad.reason = BMSD_ADR_PREF_ON;
-            } else if (g_ad.active && !prefGen) {
-                g_ad.active = false;
-                g_ad.reason = BMSD_ADR_PREF_OFF;
-            }
-        } else if (!g_ad.active) {
-            g_ad.aboveSince = 0;
-            if (realFps > 0.0 && realFps < lower && now >= g_ad.blockUntil) {
-                if (!g_ad.belowSince) g_ad.belowSince = now;
-                if (now - g_ad.belowSince >= half) {
-                    g_ad.active = true;
-                    g_ad.reason = BMSD_ADR_BELOW;
-                }
-            } else {
-                g_ad.belowSince = 0;
+                g_ad.reason = BMSD_ADR_BELOW;
             }
         } else {
             g_ad.belowSince = 0;
-            if (realFps > upper) {
-                if (!g_ad.aboveSince) g_ad.aboveSince = now;
-                if (now - g_ad.aboveSince >= half) {
-                    g_ad.active = false;
-                    g_ad.reason = BMSD_ADR_ABOVE;
-                }
-            } else {
-                g_ad.aboveSince = 0;
-            }
-            // Zbytecne generovani (v102s): odhad skutecnych FPS bez generatoru = interval skutecnych snimku minus cena
-            // generatoru na GPU. Se zamkem nebo stropem limiter spi, interval je delsi a odhad jen nizsi (opatrny).
-            // Hra s generatorem omezena CPU: odhad muze byt vyssi nez skutecnost - pak se generovani hned znovu zapne
-            // (pod dolni hranici) a dalsi vypnuti podle odhadu ceka 5 s, pri opakovani az 60 s.
-            const double capR = ps->adaptRealCap ? (double)ps->adaptRealCap : 0.0;
-            // v103k: cena generatoru = dolni kvartil 64 vzorku (stejny rezim), ne prumer. Casova znacka generatoru na GPU
-            // zahrnuje i dobu, kdy ho prerusi presenter s prioritou REALTIME (kopie, flip) - chyba je jen kladna, prumer
-            // vychazel 3,5 misto 2,5 ms a odhad "hra by cil stihla bez generovani" 170 misto ~140 FPS (generovani se vyplo
-            // pri 142 / 157). Nizsi cena = nizsi odhad = opatrnejsi vypnuti.
-            const double genC = g_fcN >= 16 && g_fcMode == (uint32_t)(dg ? BMSD_FG_DLSSGADAPT : BMSD_FG_FSRADAPT) && ps->fgCostQ1Ms > 0.0f ? std::min(g_ad.genMsEma, (double)ps->fgCostQ1Ms) : g_ad.genMsEma;
-            double est = genC > 0.0 && g_ad.ivEma > genC + 1.0 ? 1000.0 / (g_ad.ivEma - genC) : 0.0;
-            if (capR > 0.0 && est > capR) est = capR;
-            g_ad.costEst = est;
-            const bool ramped = g_ad.activeSince && now - g_ad.activeSince >= 2 * g_qpf.QuadPart;
-            // Rezerva 8 %: odhad ve hre vychazel o 8-13 % nad skutecnosti (generator ve hre omezene GPU zcasti vyplni
-            // mezery, kdy GPU ceka na hru; prehrada bm_c2a5a: hra bez FG 132 FPS, odhad 143-150). S vychozi dolni
-            // hranici (90 % cile) to chce odhad o > 14 % nad skutecnosti, nez se generovani vypne omylem. Se zamkem je
-            // odhad nizsi (limiter spi), proto ne vic: cil 128,7 a stupen 4/5 dal odhad 135,8 (hranice 132,1).
-            if (g_ad.active && ramped && est > 1.08 * upper && now >= g_ad.costBlockUntil && !prefOn) {
-                if (!g_ad.costSince) g_ad.costSince = now;
-                if (now - g_ad.costSince >= half && !(g_fgCfg.scTest & 2)) {
-                    g_ad.active = false;
-                    g_ad.reason = BMSD_ADR_COST;
-                    g_ad.costOffAt = now;
-                    ++g_ad.costOff;
-                    Log("FG: %s - hra by cil stihla i bez generovani (skutecne %.1f FPS, cena generatoru %.2f ms na skutecny "
-                        "snimek, odhad bez nej %.1f FPS, horni hranice %.1f)", nm, realFps, genC, est, upper);
-                }
-            } else {
-                g_ad.costSince = 0;
-            }
-            g_ad.scLimit = 1.08 * upper;
         }
-        g_ad.scOverMs = g_ad.active && g_ad.costSince ? (double)(now - g_ad.costSince) / qms : 0.0;
-        g_ad.scOverAt = now;
-        if (was != g_ad.active) {
-            if (g_ad.active && g_ad.costOffAt) {  // znovu zapnuto po vypnuti podle odhadu ceny
-                const double offS = (double)(now - g_ad.costOffAt) / (double)g_qpf.QuadPart;
-                if (offS < 5.0) {
-                    g_ad.costBlockUntil = now + (LONGLONG)(g_ad.costBackoffS * (double)g_qpf.QuadPart);
-                    Log("FG: %s - odhad bez generovani nevysel (znovu za %.1f s), dalsi vypnuti podle odhadu nejdriv za %.0f s",
-                        nm, offS, g_ad.costBackoffS);
-                    g_ad.costBackoffS = std::min(60.0, g_ad.costBackoffS * 2.0);
-                } else if (offS >= 20.0) {
-                    g_ad.costBackoffS = 5.0;
-                }
-                g_ad.costOffAt = 0;
+    } else {
+        g_ad.belowSince = 0;
+        if (realFps > upper) {
+            if (!g_ad.aboveSince) g_ad.aboveSince = now;
+            if (now - g_ad.aboveSince >= half) {
+                g_ad.active = false;
+                g_ad.reason = BMSD_ADR_ABOVE;
             }
+        } else {
+            g_ad.aboveSince = 0;
+        }
+        // Zbytecne generovani (v102s): odhad skutecnych FPS bez generatoru = interval skutecnych snimku minus cena
+        // generatoru na GPU. Se zamkem nebo stropem limiter spi, interval je delsi a odhad jen nizsi (opatrny).
+        // Hra s generatorem omezena CPU: odhad muze byt vyssi nez skutecnost - pak se generovani hned znovu zapne
+        // (pod dolni hranici) a dalsi vypnuti podle odhadu ceka 5 s, pri opakovani az 60 s.
+        const double capR = ps->adaptRealCap ? (double)ps->adaptRealCap : 0.0;
+        // v103k: cena generatoru = dolni kvartil 64 vzorku (stejny rezim), ne prumer. Casova znacka generatoru na GPU
+        // zahrnuje i dobu, kdy ho prerusi presenter s prioritou REALTIME (kopie, flip) - chyba je jen kladna, prumer
+        // vychazel 3,5 misto 2,5 ms a odhad "hra by cil stihla bez generovani" 170 misto ~140 FPS (generovani se vyplo
+        // pri 142 / 157). Nizsi cena = nizsi odhad = opatrnejsi vypnuti.
+        const double genC = g_fcN >= 16 && g_fcMode == (uint32_t)(dg ? BMSD_FG_DLSSGADAPT : BMSD_FG_FSRADAPT) && ps->fgCostQ1Ms > 0.0f ? std::min(g_ad.genMsEma, (double)ps->fgCostQ1Ms) : g_ad.genMsEma;
+        double est = genC > 0.0 && g_ad.ivEma > genC + 1.0 ? 1000.0 / (g_ad.ivEma - genC) : 0.0;
+        if (capR > 0.0 && est > capR) est = capR;
+        g_ad.costEst = est;
+        const bool ramped = g_ad.activeSince && now - g_ad.activeSince >= 2 * g_qpf.QuadPart;
+        // Rezerva 8 %: odhad ve hre vychazel o 8-13 % nad skutecnosti (generator ve hre omezene GPU zcasti vyplni
+        // mezery, kdy GPU ceka na hru; prehrada bm_c2a5a: hra bez FG 132 FPS, odhad 143-150). S vychozi dolni
+        // hranici (90 % cile) to chce odhad o > 14 % nad skutecnosti, nez se generovani vypne omylem. Se zamkem je
+        // odhad nizsi (limiter spi), proto ne vic: cil 128,7 a stupen 4/5 dal odhad 135,8 (hranice 132,1).
+        if (g_ad.active && ramped && est > 1.08 * upper && now >= g_ad.costBlockUntil && !prefOn) {
+            if (!g_ad.costSince) g_ad.costSince = now;
+            if (now - g_ad.costSince >= half && !(g_fgCfg.scTest & 2)) {
+                g_ad.active = false;
+                g_ad.reason = BMSD_ADR_COST;
+                g_ad.costOffAt = now;
+                ++g_ad.costOff;
+                Log("FG: %s - hra by cil stihla i bez generovani (skutecne %.1f FPS, cena generatoru %.2f ms na skutecny "
+                    "snimek, odhad bez nej %.1f FPS, horni hranice %.1f)", nm, realFps, genC, est, upper);
+            }
+        } else {
             g_ad.costSince = 0;
-            ++g_ad.switches;
-            g_ad.nextDisp = 0;
-            g_ad.activeSince = g_ad.active ? now : 0;
-            if (prefOn && g_ad.reason != BMSD_ADR_USELESS)
-                Log("FG: %s %s - podle preference (proxy, duvod %u), skutecne %.1f FPS, cil %.1f", nm,
-                    g_ad.active ? "generuje" : "jen skutecne", (prefW >> 8) & 0xFFu, realFps, tgt);
-            else
-                Log("FG: %s %s - skutecne %.1f FPS, cil %.1f, hranice %.1f / %.1f", nm, g_ad.active ? "generuje" : "jen skutecne",
-                    realFps, tgt, lower, upper);
         }
-        g_ad.engaged = g_ad.active;
-        if (!g_ad.active || !ok || !linked) {  // rozvrh nebezi: zamek se chyta znovu
-            if (g_ad.lockOn) ++g_ad.lockLost;
-            g_ad.lockOn = false;
-            g_ad.lockGood = 0;
-            g_ad.rHat = 0.0;
-        }
-        if (!g_ad.active || !ok) {
-            g_ad.nextDisp = 0;
-            return pl;
-        }
-        pl.pair = true;
-        if (!linked) {
-            g_ad.nextDisp = 0;
-            return pl;
-        }
-        // (v24z4 zkouseno: 3. nejdelsi misto nejdelsiho - L ve 4K neklesla, castejsi lateBoost)
-        double maxI = 0.0;
-        for (double v : g_ad.ivHist) maxI = std::max(maxI, v);
-        maxI = std::min(std::max(maxI, I), 50.0);
-        // skutecne zpozdeni na displeji hlasi proxy (kopie do swapchainu muze cekat na GPU dele, nez slot)
-        const double late = std::max((double)g_adLateMs, (ps->abFlags & BMSD_GPF_LATE) && ps->gpQueue ? (double)ps->gpLateUs / 1000.0 : 0.0);
-        g_adLateMs = 0.0;
-        g_ad.lateBoost = std::max(g_ad.lateBoost * 0.995, late > 0.25 * P ? std::min(late, 20.0) : 0.0);
-        // Nutny posun: slot s obsahem tesne za rN potrebuje dalsi par (rN+1 az za interval I) hotovy na GPU, tedy
-        // L >= I + hotovo. Prichyceni za snimkem (AdaptiveSnapMs) tyto sloty ukaze jako rN, takze o nej mene (nejvys
-        // P - snap: kdyz uz rN ukazal slot pred nim, nasledujici slot je od rN aspon P - snap a jde do dalsiho paru).
-        // Adaptivni DLSS-G: nejmensi cas mezisnimku je 1 / (M + 1), nejvetsi M / (M + 1); slot bliz skutecnemu snimku nez
-        // pul kroku (pred nim i za nim) ukaze ten snimek - prichyceni jako AdaptiveSnapMs, jen podle intervalu.
-        const double dgSnapT = dg ? 0.5 / (double)(dgM + 1) : 0.0;
-        const double snapLt = dg ? dgSnapT * (g_ad.ivEma > 0.0 ? std::min(g_ad.ivEma, I) : I) : g_fgCfg.adaptSnapMs;
-        const double snapAfter = std::min(snapLt, std::max(0.0, P - snapLt));
-        const LONGLONG Pq = (LONGLONG)(P * qms);
-        // Zlomkovy zamek: proxy drzi skutecne snimky na cil * q / p, tedy interval Inom = P * p / q. Obsah slotu pak
-        // lezi vzdy na k / p intervalu (krok P / q): k = p je skutecny snimek (kazdy q-ty, podil 1 / p), ostatni
-        // mezisnimky s pevnym t = k / p. Casy skutecnych snimku se berou z vyhlazene rady (rHat: limiter budi hru v
-        // pravidelnem rytmu, cas Present kolisa o cas snimku), poloha se zaokrouhluje na nejblizsi k. Slot s obsahem
-        // tesne za snimkem (do pulky kroku) ukaze ten snimek, takze dalsi par je potreba az o krok pozdeji: L o P / q
-        // kratsi. Fazi (stred zaokrouhleni) dorovnava mrizka: krok slotu se meni nejvys o 2 % (prodlouzeni) a pod
-        // strop VRR se nezkrati. Mimo rytmus (zaskub, zmena stupne) bezi rozvrh jako bez zamku.
-        // (v103h) cil nad nejvyssim nasobkem: stupen 1 / (maxN + 1) s periodou z mereneho intervalu misto stupne limiteru
-        const uint32_t lkw = mulCap ? (uint32_t)maxMul | 1u << 8 : ps->adaptLock;
-        const int lp = (int)(lkw & 0xFFu), lq = (int)((lkw >> 8) & 0xFFu);
-        const bool lockReq = lp >= 2 && lp <= 16 && lq >= 1 && lq < lp && !vb && I > 0.0 && (!dg || lp <= dgM + 1);
-        if ((lockReq ? lp : 0) != g_ad.lockP || (lockReq ? lq : 0) != g_ad.lockQ) {
-            g_ad.lockP = lockReq ? lp : 0;
-            g_ad.lockQ = lockReq ? lq : 0;
-            g_ad.lockOn = false;
-            g_ad.lockGood = 0;
-            g_ad.rHat = 0.0;
-            ++g_ad.lockStages;
-        }
-        const double lkStep = lockReq ? P / lq : 0.0;  // ms: krok poloh obsahu = Inom / p
-        const double Inom = lockReq ? P * lp / lq : 0.0;
-        if (lockReq) {
-            const double pred = g_ad.rHat > 0.0 ? g_ad.rHat + Inom * qms : (double)rN;
-            const double dev = ((double)rN - pred) / qms;
-            const double tol = std::max(0.5, 0.15 * Inom);
-            const bool inTol = fabs(dev) <= tol && fabs(I - Inom) <= 2.0 * tol;
-            // Ojedinely pozdni snimek (limiter fazi drzi, dalsi snimek je zase na rytmu) zamek nepusti: dva v rade
-            // nebo odchylka nad pul intervalu (zaskub, limiter zacal novou fazi) ano.
-            if (g_ad.rHat > 0.0 && (inTol || (g_ad.lockOn && g_ad.lockMiss < 1 && fabs(dev) <= 0.5 * Inom))) {
-                g_ad.rHat = pred + 0.1 * std::max(-tol, std::min(tol, dev)) * qms;
-                if (inTol) {
-                    g_ad.lockMiss = 0;
-                    if (g_ad.lockGood < 1000000) ++g_ad.lockGood;
-                } else {
-                    ++g_ad.lockMiss;
-                }
-            } else {
-                if (g_ad.lockOn) ++g_ad.lockLost;
-                g_ad.lockOn = false;
-                g_ad.lockGood = g_ad.lockMiss = 0;
-                g_ad.rHat = (double)rN;
+        g_ad.scLimit = 1.08 * upper;
+    }
+    g_ad.scOverMs = g_ad.active && g_ad.costSince ? (double)(now - g_ad.costSince) / qms : 0.0;
+    g_ad.scOverAt = now;
+    if (was != g_ad.active) {
+        if (g_ad.active && g_ad.costOffAt) {  // znovu zapnuto po vypnuti podle odhadu ceny
+            const double offS = (double)(now - g_ad.costOffAt) / (double)g_qpf.QuadPart;
+            if (offS < 5.0) {
+                g_ad.costBlockUntil = now + (LONGLONG)(g_ad.costBackoffS * (double)g_qpf.QuadPart);
+                Log("FG: %s - odhad bez generovani nevysel (znovu za %.1f s), dalsi vypnuti podle odhadu nejdriv za %.0f s",
+                    nm, offS, g_ad.costBackoffS);
+                g_ad.costBackoffS = std::min(60.0, g_ad.costBackoffS * 2.0);
+            } else if (offS >= 20.0) {
+                g_ad.costBackoffS = 5.0;
             }
-            if (!g_ad.lockOn && g_ad.lockGood >= std::max(12, (int)(250.0 / Inom))) g_ad.lockOn = true;
+            g_ad.costOffAt = 0;
         }
-        const bool lock = lockReq && g_ad.lockOn;
-        const double rHatPrev = g_ad.rHat - Inom * qms;
-        const double lkShrink = std::max(0.0, std::min(0.005 * P, 0.5 * (P - minIv)));  // zkraceni kroku slotu (ms)
-        const double lkStretch = 0.02 * P;                                              // prodlouzeni kroku slotu (ms)
-        const double lkDown = std::max(0.5 * lkShrink, 0.002 * P);  // pokles L za slot v zamku (faze ho musi stihat)
-        const double Lt = maxI - (lock ? lkStep : snapAfter) + g_adDoneMs + g_fgCfg.adaptMarginMs + g_ad.lateBoost;
-        if (vb) g_ptCapOverrideQ = Pq - (LONGLONG)(0.02 * qms);  // nikdy blize nez perioda obnovy (- 0.02 ms kolisani)
-        if (g_ad.nextDisp && now - g_ad.nextDisp > 3 * Pq) g_ad.nextDisp = 0;  // mrizka daleko v minulosti: znovu
-        if (!g_ad.nextDisp) {
-            // start mrizky: prvni slot ukaze obsah tesne za minulym skutecnym snimkem (zadny skok zpet), L pak roste k Lt
-            LONGLONG d0 = now + (LONGLONG)(g_adDoneMs * qms);
-            const LONGLONG lastCall = g_ptLastCallQpc;
-            if (lastCall && d0 < lastCall + Pq) d0 = lastCall + Pq;
-            if (vb) {  // zarovnat na vblank: volani VblankLeadMs pred nim
-                const LONGLONG lead = (LONGLONG)(g_fgCfg.vblankLeadMs * qms);
-                const LONGLONG k = (d0 + lead - vbRef + Pq - 1) / Pq;
-                d0 = vbRef + k * Pq - lead;
-            }
-            g_ad.nextDisp = d0;
-            g_ad.L = std::max(0.0, (double)(d0 - rPrev) / qms - 0.05 * I);
-        }
-        // VblankGrid: drift faze mrizky proti vblanku dorovnat pomalu (nejvys 0.05 ms za slot)
-        LONGLONG vbCorr = 0;
-        if (vb) {
-            const LONGLONG lead = (LONGLONG)(g_fgCfg.vblankLeadMs * qms);
-            LONGLONG e = (g_ad.nextDisp + lead - vbRef) % Pq;
-            if (e < 0) e += Pq;
-            if (e > Pq / 2) e -= Pq;  // e > 0: volani pozde proti cilove fazi
-            const LONGLONG lim = (LONGLONG)(0.05 * qms);
-            vbCorr = std::max(-lim, std::min(lim, -e / 8));
-            g_ad.vbErr.add(fabs((double)e / qms));
-        }
-        const double snap = g_fgCfg.adaptSnapPct / 100.0;
-        const double snapMs = dg ? dgSnapT * I : g_fgCfg.adaptSnapMs;
-        pl.fixedTimes = true;
-        pl.periodMs = P;
-        pl.showReal = false;
-        int n = 0;
-        // Bez zamku: vic slotu na par, nez je obrazu (skutecny snimek se proti prumeru protahl, hra se prave zpomalila):
-        // sloty tohoto paru rozlozit rovnomerne, ne nechat diru na konci (v103h)
-        LONGLONG Psq = Pq;
-        if (!lock && !vb) {
-            const double span = (double)(rN - (g_ad.nextDisp - (LONGLONG)(g_ad.L * qms))) / qms + snapMs;
-            const int want = span >= 0.0 ? (int)floor(span / P) + 1 : 0;
-            if (want > maxMul && want <= 4 * maxMul) {
-                Psq = (LONGLONG)((double)Pq * (double)want / (double)maxMul);
-                g_ad.slotsStretch += (unsigned)(want - maxMul);
-            }
-        }
-        for (int guard = 0; guard < 64; ++guard) {
-            const LONGLONG c = g_ad.nextDisp - (LONGLONG)(g_ad.L * qms);
-            if (lock) {
-                const double x = ((double)c - rHatPrev) / (lkStep * qms);  // poloha obsahu v krocich 1 / p od rN-1
-                int kq = (int)floor(x + 0.5);
-                if (kq > lp || (kq == lp && pl.showReal)) break;  // patri dalsimu paru
-                LONGLONG adj = 0;
-                if (kq >= 1) {
-                    const double ph = (x - (double)kq) * lkStep;  // > 0: obsah pred polohou -> slot zobrazit drive
-                    g_ad.lockPh.add(ph);
-                    adj = -(LONGLONG)(std::max(-lkStretch, std::min(lkShrink, 0.1 * ph)) * qms);
-                } else {
-                    kq = 1;  // jen pri chytani zamku: slot pred prvni polohou
-                }
-                if (kq == lp) {
-                    pl.showReal = true;
-                    pl.dispReal = g_ad.nextDisp;
-                    ++g_ad.slotsReal;
-                    g_ad.contErr.add(fabs((double)rN - g_ad.rHat) / qms);
-                } else if (n < maxN) {
-                    pl.t[n] = (float)kq / (float)lp;
-                    pl.disp[n] = g_ad.nextDisp;
-                    pl.content[n] = (LONGLONG)(rHatPrev + (double)kq * lkStep * qms);
-                    g_ad.contErr.add(0.0);
-                    ++n;
-                } else {
-                    ++g_ad.slotsDrop;
-                }
-                ++g_ad.slots;
-                ++g_ad.lockSlots;
-                g_ad.nextDisp += Pq + adj;
-                const double dL = Lt - g_ad.L;
-                g_ad.L += dL > 0.0 ? std::min(dL, 0.1 * P) : std::max(dL, -lkDown);
-                continue;
-            }
-            if (c > rN) {
-                // A+ (AdaptiveSnapMs): slot s obsahem nejvys snapMs za skutecnym snimkem ukaze ten skutecny snimek
-                // (jinak by ho dalsi par ukazal jako mezisnimek s t blizko 0)
-                const double after = (double)(c - rN) / qms;
-                if (snapMs > 0.0 && !pl.showReal && after <= snapMs) {
-                    pl.showReal = true;
-                    pl.dispReal = g_ad.nextDisp;
-                    ++g_ad.slotsReal;
-                    g_ad.snapErr.add(after);
-                    g_ad.contErr.add(after);
-                    ++g_ad.slots;
-                    g_ad.nextDisp += Psq + vbCorr;
-                    const double dL = Lt - g_ad.L;
-                    g_ad.L += dL > 0.0 ? std::min(dL, 0.1 * P) : std::max(dL, -0.02 * P);
-                    continue;
-                }
-                break;  // obsah slotu jeste neni (ceka na dalsi skutecny snimek)
-            }
-            double t = (double)(c - rPrev) / (double)(rN - rPrev);
-            const double before = (double)(rN - c) / qms;
-            if (snapMs > 0.0 ? before <= snapMs : t >= 1.0 - snap) {
-                if (!pl.showReal) {
-                    pl.showReal = true;
-                    pl.dispReal = g_ad.nextDisp;
-                    ++g_ad.slotsReal;
-                    if (snapMs > 0.0) g_ad.snapErr.add(before);
-                    g_ad.contErr.add(before);
-                }
-            } else if (n < maxN) {
-                if (t < 0.02) t = 0.02;
-                pl.t[n] = (float)t;
-                pl.disp[n] = g_ad.nextDisp;
-                pl.content[n] = c;
-                if (!dg) g_ad.contErr.add(t < 0.02 ? (0.02 - t) * I : 0.0);  // (DLSS-G: chybu zaokrouhleni pocita FgDgEncode)
-                ++n;
-            } else {
-                ++g_ad.slotsDrop;  // skutecne pod cil / 6: vic slotu na par, nez je obrazu
-            }
-            ++g_ad.slots;
-            g_ad.nextDisp += Psq + vbCorr;
-            const double dL = Lt - g_ad.L;
-            g_ad.L += dL > 0.0 ? std::min(dL, 0.1 * P) : std::max(dL, -0.02 * P);
-        }
-        g_ad.Lacc.add(g_ad.L);
-        pl.n = n;
-        if (dg) FgDgEncode(pl, dgM, g_fgCfg.dlssgSelect && !g_dg.selectOff, lock ? lp : 0, rN, rPrev, I, !lock);
+        g_ad.costSince = 0;
+        ++g_ad.switches;
+        g_ad.nextDisp = 0;
+        g_ad.activeSince = g_ad.active ? now : 0;
+        if (prefOn && g_ad.reason != BMSD_ADR_USELESS)
+            Log("FG: %s %s - podle preference (proxy, duvod %u), skutecne %.1f FPS, cil %.1f", nm,
+                g_ad.active ? "generuje" : "jen skutecne", (prefW >> 8) & 0xFFu, realFps, tgt);
+        else
+            Log("FG: %s %s - skutecne %.1f FPS, cil %.1f, hranice %.1f / %.1f", nm, g_ad.active ? "generuje" : "jen skutecne",
+                realFps, tgt, lower, upper);
+    }
+    g_ad.engaged = g_ad.active;
+    if (!g_ad.active || !ok || !linked) {  // rozvrh nebezi: zamek se chyta znovu
+        if (g_ad.lockOn) ++g_ad.lockLost;
+        g_ad.lockOn = false;
+        g_ad.lockGood = 0;
+        g_ad.rHat = 0.0;
+    }
+    if (!g_ad.active || !ok) {
+        g_ad.nextDisp = 0;
         return pl;
     }
-
+    pl.pair = true;
+    if (!linked) {
+        g_ad.nextDisp = 0;
+        return pl;
+    }
+    // (v24z4 zkouseno: 3. nejdelsi misto nejdelsiho - L ve 4K neklesla, castejsi lateBoost)
+    double maxI = 0.0;
+    for (double v : g_ad.ivHist) maxI = std::max(maxI, v);
+    maxI = std::min(std::max(maxI, I), 50.0);
+    // skutecne zpozdeni na displeji hlasi proxy (kopie do swapchainu muze cekat na GPU dele, nez slot)
+    const double late = std::max((double)g_adLateMs, (ps->abFlags & BMSD_GPF_LATE) && ps->gpQueue ? (double)ps->gpLateUs / 1000.0 : 0.0);
+    g_adLateMs = 0.0;
+    g_ad.lateBoost = std::max(g_ad.lateBoost * 0.995, late > 0.25 * P ? std::min(late, 20.0) : 0.0);
+    // Nutny posun: slot s obsahem tesne za rN potrebuje dalsi par (rN+1 az za interval I) hotovy na GPU, tedy
+    // L >= I + hotovo. Prichyceni za snimkem (AdaptiveSnapMs) tyto sloty ukaze jako rN, takze o nej mene (nejvys
+    // P - snap: kdyz uz rN ukazal slot pred nim, nasledujici slot je od rN aspon P - snap a jde do dalsiho paru).
+    // Adaptivni DLSS-G: nejmensi cas mezisnimku je 1 / (M + 1), nejvetsi M / (M + 1); slot bliz skutecnemu snimku nez
+    // pul kroku (pred nim i za nim) ukaze ten snimek - prichyceni jako AdaptiveSnapMs, jen podle intervalu.
+    const double dgSnapT = dg ? 0.5 / (double)(dgM + 1) : 0.0;
+    const double snapLt = dg ? dgSnapT * (g_ad.ivEma > 0.0 ? std::min(g_ad.ivEma, I) : I) : g_fgCfg.adaptSnapMs;
+    const double snapAfter = std::min(snapLt, std::max(0.0, P - snapLt));
+    const LONGLONG Pq = (LONGLONG)(P * qms);
+    // Zlomkovy zamek: proxy drzi skutecne snimky na cil * q / p, tedy interval Inom = P * p / q. Obsah slotu pak
+    // lezi vzdy na k / p intervalu (krok P / q): k = p je skutecny snimek (kazdy q-ty, podil 1 / p), ostatni
+    // mezisnimky s pevnym t = k / p. Casy skutecnych snimku se berou z vyhlazene rady (rHat: limiter budi hru v
+    // pravidelnem rytmu, cas Present kolisa o cas snimku), poloha se zaokrouhluje na nejblizsi k. Slot s obsahem
+    // tesne za snimkem (do pulky kroku) ukaze ten snimek, takze dalsi par je potreba az o krok pozdeji: L o P / q
+    // kratsi. Fazi (stred zaokrouhleni) dorovnava mrizka: krok slotu se meni nejvys o 2 % (prodlouzeni) a pod
+    // strop VRR se nezkrati. Mimo rytmus (zaskub, zmena stupne) bezi rozvrh jako bez zamku.
+    // (v103h) cil nad nejvyssim nasobkem: stupen 1 / (maxN + 1) s periodou z mereneho intervalu misto stupne limiteru
+    const uint32_t lkw = mulCap ? (uint32_t)maxMul | 1u << 8 : ps->adaptLock;
+    const int lp = (int)(lkw & 0xFFu), lq = (int)((lkw >> 8) & 0xFFu);
+    const bool lockReq = lp >= 2 && lp <= 16 && lq >= 1 && lq < lp && I > 0.0 && (!dg || lp <= dgM + 1);
+    if ((lockReq ? lp : 0) != g_ad.lockP || (lockReq ? lq : 0) != g_ad.lockQ) {
+        g_ad.lockP = lockReq ? lp : 0;
+        g_ad.lockQ = lockReq ? lq : 0;
+        g_ad.lockOn = false;
+        g_ad.lockGood = 0;
+        g_ad.rHat = 0.0;
+        ++g_ad.lockStages;
+    }
+    const double lkStep = lockReq ? P / lq : 0.0;  // ms: krok poloh obsahu = Inom / p
+    const double Inom = lockReq ? P * lp / lq : 0.0;
+    if (lockReq) {
+        const double pred = g_ad.rHat > 0.0 ? g_ad.rHat + Inom * qms : (double)rN;
+        const double dev = ((double)rN - pred) / qms;
+        const double tol = std::max(0.5, 0.15 * Inom);
+        const bool inTol = fabs(dev) <= tol && fabs(I - Inom) <= 2.0 * tol;
+        // Ojedinely pozdni snimek (limiter fazi drzi, dalsi snimek je zase na rytmu) zamek nepusti: dva v rade
+        // nebo odchylka nad pul intervalu (zaskub, limiter zacal novou fazi) ano.
+        if (g_ad.rHat > 0.0 && (inTol || (g_ad.lockOn && g_ad.lockMiss < 1 && fabs(dev) <= 0.5 * Inom))) {
+            g_ad.rHat = pred + 0.1 * std::max(-tol, std::min(tol, dev)) * qms;
+            if (inTol) {
+                g_ad.lockMiss = 0;
+                if (g_ad.lockGood < 1000000) ++g_ad.lockGood;
+            } else {
+                ++g_ad.lockMiss;
+            }
+        } else {
+            if (g_ad.lockOn) ++g_ad.lockLost;
+            g_ad.lockOn = false;
+            g_ad.lockGood = g_ad.lockMiss = 0;
+            g_ad.rHat = (double)rN;
+        }
+        if (!g_ad.lockOn && g_ad.lockGood >= std::max(12, (int)(250.0 / Inom))) g_ad.lockOn = true;
+    }
+    const bool lock = lockReq && g_ad.lockOn;
+    const double rHatPrev = g_ad.rHat - Inom * qms;
+    const double lkShrink = std::max(0.0, std::min(0.005 * P, 0.5 * (P - minIv)));  // zkraceni kroku slotu (ms)
+    const double lkStretch = 0.02 * P;                                              // prodlouzeni kroku slotu (ms)
+    const double lkDown = std::max(0.5 * lkShrink, 0.002 * P);  // pokles L za slot v zamku (faze ho musi stihat)
+    const double Lt = maxI - (lock ? lkStep : snapAfter) + g_adDoneMs + g_fgCfg.adaptMarginMs + g_ad.lateBoost;
+    if (g_ad.nextDisp && now - g_ad.nextDisp > 3 * Pq) g_ad.nextDisp = 0;  // mrizka daleko v minulosti: znovu
+    if (!g_ad.nextDisp) {
+        // start mrizky: prvni slot ukaze obsah tesne za minulym skutecnym snimkem (zadny skok zpet), L pak roste k Lt
+        LONGLONG d0 = now + (LONGLONG)(g_adDoneMs * qms);
+        const LONGLONG lastCall = g_ptLastCallQpc;
+        if (lastCall && d0 < lastCall + Pq) d0 = lastCall + Pq;
+        g_ad.nextDisp = d0;
+        g_ad.L = std::max(0.0, (double)(d0 - rPrev) / qms - 0.05 * I);
+    }
+    const double snap = g_fgCfg.adaptSnapPct / 100.0;
+    const double snapMs = dg ? dgSnapT * I : g_fgCfg.adaptSnapMs;
+    pl.fixedTimes = true;
+    pl.periodMs = P;
+    pl.showReal = false;
+    int n = 0;
+    // Bez zamku: vic slotu na par, nez je obrazu (skutecny snimek se proti prumeru protahl, hra se prave zpomalila):
+    // sloty tohoto paru rozlozit rovnomerne, ne nechat diru na konci (v103h)
+    LONGLONG Psq = Pq;
+    if (!lock) {
+        const double span = (double)(rN - (g_ad.nextDisp - (LONGLONG)(g_ad.L * qms))) / qms + snapMs;
+        const int want = span >= 0.0 ? (int)floor(span / P) + 1 : 0;
+        if (want > maxMul && want <= 4 * maxMul) {
+            Psq = (LONGLONG)((double)Pq * (double)want / (double)maxMul);
+            g_ad.slotsStretch += (unsigned)(want - maxMul);
+        }
+    }
+    for (int guard = 0; guard < 64; ++guard) {
+        const LONGLONG c = g_ad.nextDisp - (LONGLONG)(g_ad.L * qms);
+        if (lock) {
+            const double x = ((double)c - rHatPrev) / (lkStep * qms);  // poloha obsahu v krocich 1 / p od rN-1
+            int kq = (int)floor(x + 0.5);
+            if (kq > lp || (kq == lp && pl.showReal)) break;  // patri dalsimu paru
+            LONGLONG adj = 0;
+            if (kq >= 1) {
+                const double ph = (x - (double)kq) * lkStep;  // > 0: obsah pred polohou -> slot zobrazit drive
+                g_ad.lockPh.add(ph);
+                adj = -(LONGLONG)(std::max(-lkStretch, std::min(lkShrink, 0.1 * ph)) * qms);
+            } else {
+                kq = 1;  // jen pri chytani zamku: slot pred prvni polohou
+            }
+            if (kq == lp) {
+                pl.showReal = true;
+                pl.dispReal = g_ad.nextDisp;
+                ++g_ad.slotsReal;
+                g_ad.contErr.add(fabs((double)rN - g_ad.rHat) / qms);
+            } else if (n < maxN) {
+                pl.t[n] = (float)kq / (float)lp;
+                pl.disp[n] = g_ad.nextDisp;
+                pl.content[n] = (LONGLONG)(rHatPrev + (double)kq * lkStep * qms);
+                g_ad.contErr.add(0.0);
+                ++n;
+            } else {
+                ++g_ad.slotsDrop;
+            }
+            ++g_ad.slots;
+            ++g_ad.lockSlots;
+            g_ad.nextDisp += Pq + adj;
+            const double dL = Lt - g_ad.L;
+            g_ad.L += dL > 0.0 ? std::min(dL, 0.1 * P) : std::max(dL, -lkDown);
+            continue;
+        }
+        if (c > rN) {
+            // A+ (AdaptiveSnapMs): slot s obsahem nejvys snapMs za skutecnym snimkem ukaze ten skutecny snimek
+            // (jinak by ho dalsi par ukazal jako mezisnimek s t blizko 0)
+            const double after = (double)(c - rN) / qms;
+            if (snapMs > 0.0 && !pl.showReal && after <= snapMs) {
+                pl.showReal = true;
+                pl.dispReal = g_ad.nextDisp;
+                ++g_ad.slotsReal;
+                g_ad.snapErr.add(after);
+                g_ad.contErr.add(after);
+                ++g_ad.slots;
+                g_ad.nextDisp += Psq;
+                const double dL = Lt - g_ad.L;
+                g_ad.L += dL > 0.0 ? std::min(dL, 0.1 * P) : std::max(dL, -0.02 * P);
+                continue;
+            }
+            break;  // obsah slotu jeste neni (ceka na dalsi skutecny snimek)
+        }
+        double t = (double)(c - rPrev) / (double)(rN - rPrev);
+        const double before = (double)(rN - c) / qms;
+        if (snapMs > 0.0 ? before <= snapMs : t >= 1.0 - snap) {
+            if (!pl.showReal) {
+                pl.showReal = true;
+                pl.dispReal = g_ad.nextDisp;
+                ++g_ad.slotsReal;
+                if (snapMs > 0.0) g_ad.snapErr.add(before);
+                g_ad.contErr.add(before);
+            }
+        } else if (n < maxN) {
+            if (t < 0.02) t = 0.02;
+            pl.t[n] = (float)t;
+            pl.disp[n] = g_ad.nextDisp;
+            pl.content[n] = c;
+            if (!dg) g_ad.contErr.add(0.0);  // (DLSS-G: chybu zaokrouhleni pocita FgDgEncode)
+            ++n;
+        } else {
+            ++g_ad.slotsDrop;  // skutecne pod cil / 6: vic slotu na par, nez je obrazu
+        }
+        ++g_ad.slots;
+        g_ad.nextDisp += Psq;
+        const double dL = Lt - g_ad.L;
+        g_ad.L += dL > 0.0 ? std::min(dL, 0.1 * P) : std::max(dL, -0.02 * P);
+    }
+    g_ad.Lacc.add(g_ad.L);
+    pl.n = n;
+    if (dg) FgDgEncode(pl, dgM, g_fgCfg.dlssgSelect && !g_dg.selectOff, lock ? lp : 0, rN, rPrev, I, !lock);
     return pl;
 }
 
@@ -5316,7 +4831,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     // FSR nad 2x (v25n): vlastni generator AFG (jako adaptivni FSR) s pevnym nasobkem, mezisnimky v t = i / nasobek a
     // rozvrh jako DLSS-G. S auto i 2x pres AFG (zmena generatoru = nova feature = zaseknuti pri kazde zmene nasobku).
     // Kdyz AFG selze (g_fgFailedM[FSRADAPT]), FSR zustava na FSR FG 2x od AMD.
-    const bool fsrMulti = fsrGen && (reqMult >= 3 || reqAuto) && g_afgAvail && !g_fgFailedM[BMSD_FG_FSRADAPT];
+    const bool fsrMulti = fsrGen && (reqMult >= 3 || reqAuto) && !g_fgFailedM[BMSD_FG_FSRADAPT];
     const bool afg = (adapt && !dgAdapt) || fsrMulti;                           // generator AFG
     // feature, ktera generuje
     const uint32_t genMode = fsrMulti ? (uint32_t)BMSD_FG_FSRADAPT : dgAdapt ? (uint32_t)BMSD_FG_DLSSG : reqMode;
@@ -5377,7 +4892,6 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     // Adaptivni FSR: rozvrh rozhodne, jestli se generuje (mrtva zona / nad cilem = jen skutecny snimek hned)
     const bool adaptRunning = adapt && gen;
     FgAdaptPlan apl;
-    if (!adapt) g_ptCapOverrideQ = 0;
     if (adapt && !modeOk) {  // adaptivni DLSS-G na GPU bez DLSS-G nad 2x: jen skutecne snimky (proxy prejde na nahradni rezim)
         gen = false;
         nGen = 0;
@@ -5443,7 +4957,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     const int c = g_fgSlot;
     g_fgSlot = (g_fgSlot + 1) % kSlots;
     if (g_fgFenceUsed[c]) {
-        if (MsWaitFence(vk.vkWaitForFences, g_dev, g_fgFence[c], kGpuTimeoutNs) != VK_SUCCESS) {
+        if (WaitFenceLong(g_fgFence[c], kGpuTimeoutNs, "FG: slot generatoru") != VK_SUCCESS) {
             if (j >= 0) {
                 std::lock_guard<std::mutex> lk(g_fgMx);
                 g_fgOut[j].state = FGO_FREE;
@@ -5469,7 +4983,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     // rusi sve pohledy na MV a hloubku minuleho snimku (tools/spike_ffg). Bezne uz davno dobehly (snimek stary ~13 ms);
     // fence se tu jen ceka, vynuluje se az pri pristim pouziti slotu.
     if (gen && fsrGen && !fsrMulti && g_ffgLastSlot >= 0 && g_ffgLastSlot != c && g_fgFenceUsed[g_ffgLastSlot] &&
-        MsWaitFence(vk.vkWaitForFences, g_dev, g_fgFence[g_ffgLastSlot], kGpuTimeoutNs) != VK_SUCCESS) {
+        WaitFenceLong(g_fgFence[g_ffgLastSlot], kGpuTimeoutNs, "FG: minuly snimek FSR FG") != VK_SUCCESS) {
         {
             std::lock_guard<std::mutex> lk(g_fgMx);
             g_fgOut[j].state = FGO_FREE;
@@ -5479,7 +4993,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     }
     // AFG: nejvys 3 pary v letu (pohledy FFX) - stejne jako u FSR FG pockat na minuly par (bezne davno hotovy)
     if (gen && afg && g_afgLastSlot >= 0 && g_afgLastSlot != c && g_fgFenceUsed[g_afgLastSlot] &&
-        MsWaitFence(vk.vkWaitForFences, g_dev, g_fgFence[g_afgLastSlot], kGpuTimeoutNs) != VK_SUCCESS) {
+        WaitFenceLong(g_fgFence[g_afgLastSlot], kGpuTimeoutNs, "FG: minuly par AFG") != VK_SUCCESS) {
         {
             std::lock_guard<std::mutex> lk(g_fgMx);
             g_fgOut[j].state = FGO_FREE;
@@ -5729,16 +5243,19 @@ static void FgOnPresentMsg(LONGLONG tWake) {
         g_fgCv.notify_all();
     }
 
-    // Stav pro proxy (limiter jen pri BMSD_FGS_ACTIVE) a menu
+    // Stav pro proxy (limiter jen pri BMSD_FGS_ACTIVE) a menu. FSR 3x+ / auto generuje AFG (genMode): o dostupnosti
+    // a selhani rozhoduje on, ne DLL AMD pro 2x.
+    const uint32_t availMode = fsrMulti ? genMode : reqMode;
+    const uint32_t failMode = fsrMulti || genMode == BMSD_FG_DLSSG ? genMode : reqMode;
     if (!want) {
         const bool unimpl = reqMode != BMSD_FG_OFF;
         FgPublishState(unimpl ? BMSD_FGS_UNAVAILABLE : BMSD_FGS_OFF, 0, unimpl ? "tento rezim zatim neni implementovan" : "");
-    } else if (!FgAvailFor(reqMode)) {
+    } else if (!FgAvailFor(availMode)) {
         FgPublishState(BMSD_FGS_UNAVAILABLE, 0,
                        dgAdapt && g_fgAvail ? "DLSS-G adaptivni potrebuje GPU s DLSS-G nad 2x (RTX 50) - pouzij FSR adaptivni"
                                             : (fsrGen ? g_ffgAvailWhy : g_fgAvailWhy).c_str());
-    } else if (g_fgFailedM[genMode == BMSD_FG_DLSSG ? genMode : reqMode]) {
-        FgPublishState(BMSD_FGS_FAILED, 0, g_fgFailWhyM[genMode == BMSD_FG_DLSSG ? genMode : reqMode].c_str());
+    } else if (g_fgFailedM[failMode]) {
+        FgPublishState(BMSD_FGS_FAILED, 0, g_fgFailWhyM[failMode].c_str());
     } else if (showInterp || adaptRunning) {
         // adaptivni FSR bezi i v mrtve zone (jen skutecne snimky) - pro proxy stale ACTIVE (limiter na cil / strop)
         g_fgActMult = mult;
@@ -5746,6 +5263,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
     } else {
         const char* why = ps->fgPause        ? "otevrene menu modu"
                           : !windowOk        ? "okno hry neni videt"
+                          : !have && (g_fgSlowUntil[genMode] || !g_abandoned.empty()) ? "generator se nestihl vytvorit (pomale GPU / nacitani) - zkusi se znovu"
                           : !have            ? "ceka se na obrazy mostu (DLSS / FSR musi bezet)"
                           : !B               ? "snimek bez mostu (menu hry, nacitani, nebo je mod vypnuty)"
                           : !sn              ? "pro snimek nejsou MV (upscaler DLSS / FSR nebezi)"
@@ -5815,7 +5333,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                         snprintf(ts + strlen(ts), sizeof ts - strlen(ts), " (%d,%d)", apl.call[q].cnt, apl.call[q].idx);
                 }
                 Log("FG: dump %d %s rozvrh %s, t =%s", g_fgDumpIdx, dgAdapt ? "adaptivni DLSS-G" : "adaptivni FSR",
-                    apl.fixedTimes ? "A" : "B", ts);
+                    apl.fixedTimes ? "A" : "nebezi", ts);
             }
             ++g_fgDumpIdx;
             --g_fgDumpLeft;

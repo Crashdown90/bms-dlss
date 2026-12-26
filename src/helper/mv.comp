@@ -35,9 +35,6 @@ layout(binding = 9) uniform sampler2D uObj;             // OBJMV_IN (RGBA32F), c
 layout(std430, binding = 10) buffer ObjStats { uint v[]; } st;
 // MASK_IN (maska proxy, src/reactive.inl): cte se jen s vmCheck bit 3 - zive obrazovky (RGBA = 1)
 layout(binding = 11) uniform sampler2D uMask;
-// Mereni MV zbrane (ViewmodelCheck, v25a): jas minuleho snimku (cteni) a tohoto snimku (zapis), stridave 0 / 1
-layout(binding = 13) uniform sampler2D uPrev[2];
-layout(binding = 14, r32f) uniform writeonly image2D uPrevW[2];
 
 layout(push_constant) uniform Push {
     vec4 r0, r1, r2, r3;  // radky matice clip -> clip minuleho snimku
@@ -50,8 +47,7 @@ layout(push_constant) uniform Push {
                           // bit 2 = i zbran v ruce (proxy ji prehrava s viewportem Z 0..0.1, B ve stejne skale)
     float objTol;         // tolerance hloubky objektu, relativne k (1 - d)
     uint statBase;        // zacatek pocitadel tohoto slotu v ObjStats
-    vec2 prevJitter;      // jitter minuleho snimku (ViewmodelCheck)
-    uint vmCheck;         // bit 0 = zapsat jas do uPrevW[bit 2], bit 1 = cist minuly z uPrev[bit 2 ^ 1]
+    uint vmCheck;         // bity 0 az 2 volne
                           // bit 3 = zive obrazovky: pixel s maskou RGBA = 1 dostane MV mimo obraz (bez historie)
                           // bit 4 = vodni hladina: pixel s maskou RGBA = stejna hodnota 0.02..0.99 take
                           // bit 8 = elektricky vyboj s FSR: jen hodnota 248/255 (hladina a lasery FSR historii maji)
@@ -59,19 +55,6 @@ layout(push_constant) uniform Push {
                           // bity 6 a 7 = MV kamery podle nejblizsi hloubky v okoli ([dlaa] ThinMotion): 1 = 3x3, 2 = 5x5,
                           // 3 = 3x3 a u tenkych predmetu 5x5 (za nimi je v tom smeru zase pozadi), viz ThinDepth
 } pc;
-
-float PrevLum(ivec2 q) {
-    q = clamp(q, ivec2(0), ivec2(pc.size) - 1);
-    return (pc.vmCheck & 4u) != 0u ? texelFetch(uPrev[0], q, 0).r : texelFetch(uPrev[1], q, 0).r;
-}
-// bilinearne v pixelech minuleho snimku (x = stred pixelu 0 -> 0.0)
-float PrevLumBilin(vec2 x) {
-    vec2 f = floor(x);
-    vec2 t = x - f;
-    ivec2 i = ivec2(f);
-    return mix(mix(PrevLum(i), PrevLum(i + ivec2(1, 0)), t.x), mix(PrevLum(i + ivec2(0, 1)), PrevLum(i + ivec2(1, 1)), t.x),
-               t.y);
-}
 
 float DepthAt(ivec2 q) { return texelFetch(uDepth, clamp(q, ivec2(0), ivec2(pc.size) - 1), 0).r; }
 
@@ -162,27 +145,14 @@ void main() {
     }
     imageStore(uMV, p, vec4(mv, 0.0, 0.0));
 
-    // Mereni MV zbrane: pokryti, |MV| a fotometricka chyba (jas minuleho snimku v miste p + MV proti p + 0)
+    // Mereni MV zbrane: pokryti a |MV|
     if (viewmodel && pc.objMode != 0u && (pc.objMode & 4u) != 0u) {
         uint bk = pc.statBase + uint((p.x & 7) | ((p.y & 7) << 3));
         if (stat) atomicAdd(st.v[bk + 384u], 1u);
         if (objState == 1) {
             if (stat) atomicAdd(st.v[bk + 448u], 1u);
             if (stat) atomicAdd(st.v[bk + 512u], uint(min(length(mv), 64.0) * 256.0 + 0.5));
-            if ((pc.vmCheck & 2u) != 0u) {
-                float lc = dot(texelFetch(uColor, p, 0).rgb, vec3(0.299, 0.587, 0.114));
-                vec2 base = vec2(p) - pc.jitter + pc.prevJitter;  // pixel minuleho snimku pro MV = 0
-                float e1 = abs(lc - PrevLumBilin(base + mv));
-                float e0 = abs(lc - PrevLumBilin(base));
-                if (stat) atomicAdd(st.v[bk + 576u], uint(e1 * 1024.0 + 0.5));
-                if (stat) atomicAdd(st.v[bk + 640u], uint(e0 * 1024.0 + 0.5));
-            }
         }
-    }
-    if ((pc.vmCheck & 1u) != 0u) {
-        float l = dot(texelFetch(uColor, p, 0).rgb, vec3(0.299, 0.587, 0.114));
-        if ((pc.vmCheck & 4u) != 0u) imageStore(uPrevW[1], p, vec4(l));
-        else imageStore(uPrevW[0], p, vec4(l));
     }
 
     if (pc.debugScale > 0.0) {

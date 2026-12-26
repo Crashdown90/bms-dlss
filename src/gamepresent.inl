@@ -116,8 +116,8 @@ VkExtent2D g_gpScExt;
 LONG g_gpScCx, g_gpScCy;
 uint32_t g_gpScInterval = 2;
 VkPresentModeKHR g_gpScMode;
-bool g_gpNeedRecreate, g_gpResyncDone, g_gpInUseLogged, g_gpFmtLogged;
-ULONGLONG g_gpInUseRetry, g_gpFirstPresentTick, g_gpLastFrameTick;
+bool g_gpNeedRecreate, g_gpInUseLogged, g_gpFmtLogged;
+ULONGLONG g_gpInUseRetry;
 struct GpWnd {
     LONG style, ex;
     RECT rc;
@@ -208,7 +208,7 @@ static void GpE3Push(std::vector<float>& b, double v) { if (b.size() < 8192) b.p
 // a predstih je 0. Nejvys 40 % intervalu skutecnych snimku.
 static std::vector<float> g_gpLeadBuf, g_gpLateBuf;
 static LONGLONG g_gpLeadQ;
-static double g_gpLead, g_gpLeadIv, g_gpLeadShown;
+static double g_gpLead, g_gpLeadIv;
 static void GpLeadPush(const GpE3& r, LONGLONG g1, LONGLONG e) {
     static LONGLONG s_prevFirst;
     if (!g_sh || !r.tgt) return;
@@ -310,7 +310,6 @@ void GpSetFailed(const char* fmt, ...) {
     va_end(ap);
     Log("prezentace: CHYBA zobrazeni v procesu hry: %s", g_gpWhy);
     if (g_sh) {
-        strncpy(g_sh->gpMsg, g_gpWhy, sizeof g_sh->gpMsg - 1);
         g_sh->gpState = BMSD_PST_FAILED;
     }
     MemoryBarrier();
@@ -487,7 +486,11 @@ bool GpInitDevice() {
             auto gpp = (PFN_vkGetPhysicalDeviceProperties)gipa(g_gpInst, "vkGetPhysicalDeviceProperties");
             VkPhysicalDeviceProperties pp = {};
             if (gpp) gpp(g_gpPd, &pp);
-            if ((g_gpDebug & 8192) && pp.vendorID != 0x10DE) g_gpDebug &= ~8192, prioExt = nullptr, --ndext;
+            if ((g_gpDebug & 8192) && pp.vendorID != 0x10DE) {
+                g_gpDebug &= ~8192;
+                if (prioExt) --ndext;  // jen kdyz ho radek vyse pridal (jinak by vypadlo povinne rozsireni)
+                prioExt = nullptr;
+            }
         }
         gpri.globalPriority = (g_gpDebug & 8192) ? VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR : VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
         Log("prezentace: zobrazeni v procesu hry - globalni priorita fronty %s (%s)",
@@ -883,7 +886,7 @@ const char* GpModeStr(VkPresentModeKHR m) {
 }
 
 // Swapchain na prezentacnim okne podle jeho velikosti (jako drive v helperu, vcetne pojistek). false = ted nezobrazovat.
-bool GpEnsureSwapchain(ULONGLONG frameGap) {
+bool GpEnsureSwapchain() {
     if (!IsWindow(g_gpWnd)) {
         GpSetState(BMSD_PST_NOWINDOW);
         return false;
@@ -916,8 +919,6 @@ bool GpEnsureSwapchain(ULONGLONG frameGap) {
             memcmp(&ws.rc, &g_gpScWnd.rc, sizeof ws.rc)) {
             GpDestroySwapchain("zmena okna");
         }
-        // (pojistky helperu "znovu po pauze" a "znovu 1,5 s po startu" byly kvuli presentu z ciziho procesu - tady ne)
-        (void)frameGap;
         const LONG recreate = g_gpSc ? InterlockedExchange(&g_gpRecreateReq, 0) : 0;
         if (recreate) {  // 1 = ScHealComposed, 2 = zmena rezimu monitoru / posun okna hry (modeswitch.inl)
             GpDestroySwapchain(recreate == 2 ? "obnova po zmene rezimu monitoru ([present] FgModeSwitch)"
@@ -1061,7 +1062,6 @@ bool GpEnsureSwapchain(ULONGLONG frameGap) {
     g_sh->gpPresentMode = (uint32_t)mode;
     g_sh->gpSwapW = ext.width;
     g_sh->gpSwapH = ext.height;
-    ++g_sh->gpRecreate;
     Log("prezentace: zobrazeni v procesu hry - swapchain %ux%u, %s, VkFormat %d, %u obrazku, okno %p", ext.width,
         ext.height, GpModeStr(mode), (int)sf.format, g_gpScCount, (void*)g_gpWnd);
     if (g_gpRefreshMs && !g_gpRefreshAt) g_gpRefreshAt = GetTickCount64() + g_gpRefreshMs;
@@ -1196,9 +1196,6 @@ bool GpCopy(uint64_t seq, bool block, GpPend* out) {
             tr->wake = g_gpCurWake;
         }
     }
-    const ULONGLONG nowTick = GetTickCount64();
-    const ULONGLONG gap = g_gpLastFrameTick && nowTick - g_gpLastFrameTick > 1000 ? nowTick - g_gpLastFrameTick : 0;
-    g_gpLastFrameTick = nowTick;
     bool acquired = false;
     uint32_t idx = 0;
     VkSemaphore acqSem = g_gpAcq[c];
@@ -1207,7 +1204,7 @@ bool GpCopy(uint64_t seq, bool block, GpPend* out) {
         acqFence = g_gpAcqF[c];
         gvk.vkResetFences(g_gpDev, 1, &acqFence);
     }
-    if (!noSrc && GpEnsureSwapchain(gap)) {
+    if (!noSrc && GpEnsureSwapchain()) {
         VkResult r;
         if (g_gpSpareN) {  // obraz ziskany pro zahozeny snimek: misto ziskani ceka na konec jeho kopie
             idx = g_gpSpare[--g_gpSpareN];
@@ -1382,7 +1379,6 @@ bool GpCopy(uint64_t seq, bool block, GpPend* out) {
         const VkResult sr = gvk.vkSignalSemaphore(g_gpDev, &sgi);
         if (sr != VK_SUCCESS) return GpSetFailed("ladeni: CPU signal gpSemDone %s", VkStr(sr)), true;
     }
-    g_sh->gpDoneSeq = seq;
     if (!acquired) return true;
     out->seq = seq;
     out->idx = idx;
@@ -1452,7 +1448,6 @@ void GpShow(const GpPend& d) {
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
         ++g_gpStShown;
         ++g_sh->gpPresented;
-        if (!g_gpFirstPresentTick) g_gpFirstPresentTick = GetTickCount64();
         if (r == VK_SUBOPTIMAL_KHR) g_gpNeedRecreate = true;
     } else if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         g_gpNeedRecreate = true;
@@ -1568,12 +1563,6 @@ void GpStats() {
             Log("prezentace: ladeni: zaznam presentu spusten");
         }
     }
-    g_sh->gpPresMs = (float)g_gpStPres.avg();
-    g_sh->gpPresMax = (float)g_gpStPres.max;
-    g_sh->gpWakeMs = (float)g_gpStWake.avg();
-    g_sh->gpWakeMax = (float)g_gpStWake.max;
-    MemoryBarrier();
-    ++g_sh->gpStatSeq;
     const double ivVar = g_gpStIv.n ? g_gpStIvSq / g_gpStIv.n - g_gpStIv.avg() * g_gpStIv.avg() : 0.0;
     const double ivSd = ivVar > 0.0 ? sqrt(ivVar) : 0.0;
     double ivMed = 0.0, ivP1 = 0.0, ivP99 = 0.0;
@@ -1644,8 +1633,8 @@ void GpIdleWnd() {
 DWORD WINAPI GpThreadProc(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     g_gpLastSeq = 0;
-    g_gpNeedRecreate = g_gpResyncDone = g_gpInUseLogged = false;
-    g_gpInUseRetry = g_gpFirstPresentTick = g_gpLastFrameTick = 0;
+    g_gpNeedRecreate = g_gpInUseLogged = false;
+    g_gpInUseRetry = 0;
     g_gpStatQpc = g_gpLastPresQpc = 0;
     Log("prezentace: zobrazeni v procesu hry - vlakno %lu bezi (okno %p)", GetCurrentThreadId(), (void*)g_gpWnd);
     g_gpPnN = g_gpSpareN = 0;

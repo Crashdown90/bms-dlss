@@ -51,7 +51,7 @@ static const int kFeRing = 1024;
 static FeFrame g_fe[kFeRing];
 static unsigned g_feN;  // zapsanych snimku celkem
 static struct {
-    LONGLONG prevQ, stSince, gdAt;
+    LONGLONG prevQ, gdAt;
     int st = -1, why;
     uint8_t mode;
     bool fore = true, curVis;
@@ -219,7 +219,7 @@ static void FeKgUpdate(int gi, double v) {
     S.kg[gi] = a[(n - 1) / 2];  // 1 -> ten, 2 -> mensi, 3-5 -> (dolni) median
 }
 
-static void FeFinish(LONGLONG now) {
+static void FeFinish() {
     auto& S = g_feS;
     S.pend = false;
     const LONGLONG q1s = g_qpf.QuadPart, q03 = q1s * 3 / 10;
@@ -321,7 +321,6 @@ static void FeFinish(LONGLONG now) {
     } else {
         ++S.more;
     }
-    (void)now;
 }
 
 static void FgPrefFrame(LONGLONG now);  // src/fgpref.inl (preference, v103e)
@@ -433,7 +432,7 @@ static void FgEstFrame(LONGLONG now, LONGLONG sleptQ) {
     }
     if (st == FE_GEN) S.mode = mode;
     if (st != S.st) {
-        if (S.pend) FeFinish(now);  // stav se zmenil drive, nez bylo okno po prepnuti cele
+        if (S.pend) FeFinish();  // stav se zmenil drive, nez bylo okno po prepnuti cele
         if ((S.st == FE_GEN && st == FE_REAL) || (S.st == FE_REAL && st == FE_GEN)) {
             S.pend = true;
             S.t0 = now;
@@ -444,10 +443,9 @@ static void FgEstFrame(LONGLONG now, LONGLONG sleptQ) {
             S.any = true;
         }
         S.st = st;
-        S.stSince = now;
     }
     S.why = why;
-    if (S.pend && now - S.t0 >= (S.to == FE_GEN ? q1s * 20 / 10 : q1s * 13 / 10)) FeFinish(now);
+    if (S.pend && now - S.t0 >= (S.to == FE_GEN ? q1s * 20 / 10 : q1s * 13 / 10)) FeFinish();
     FgPrefFrame(now);
 }
 
