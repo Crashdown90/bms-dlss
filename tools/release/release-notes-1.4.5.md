@@ -60,4 +60,4 @@ not use the mod in multiplayer.
 
 SHA256 of `bms-dlss-1.4.5.zip`: `443172c9485a8e0c93d9ad9a565727345c721853f96c005b37993d4693c8254e`
 
-VirusTotal: PENDING
+VirusTotal: [1 / 66](https://www.virustotal.com/gui/file/443172c9485a8e0c93d9ad9a565727345c721853f96c005b37993d4693c8254e). Only Bkav Pro flags the zip, as it did with 1.4.1, 1.4.2 and 1.4.4, most likely a false positive.
