@@ -82,14 +82,16 @@ if (Test-Path (Join-Path $vcrtSrc 'msvcp140.dll')) {
     }
 } else { Write-Host "WARNING: $vcrtSrc is missing - FSR needs the Microsoft Visual C++ Redistributable x64." }
 $ini = Join-Path $PSScriptRoot 'bms_dlss.ini'
-# Uzivatelovo nastaveni se nikdy neprepisuje. Nova sablona (s pripadnymi novymi klici)
-# se ulozi vedle jako bms_dlss.ini.default; chybejici klice proxy i helper doplni vychozimi hodnotami.
-if (Test-Path "$dst\bms_dlss.ini") {
-    Copy-Item $ini "$dst\bms_dlss.ini.default" -Force
-    Write-Host "bms_dlss.ini kept unchanged (new template: bms_dlss.ini.default)."
-} else {
-    Copy-Item $ini "$dst\bms_dlss.ini" -Force
-}
+# Osobni nastaveni hrace zustava. Opravy a ladici hodnoty se pri kazde instalaci vrati na vychozi, aby je meli vsichni stejne
+# (settings.ps1). Nova sablona se ulozi vedle jako bms_dlss.ini.default; chybejici klice proxy i helper doplni sami.
+$had = Test-Path "$dst\bms_dlss.ini"
+if ($had) { Copy-Item $ini "$dst\bms_dlss.ini.default" -Force } else { Copy-Item $ini "$dst\bms_dlss.ini" -Force }
+try {
+    . (Join-Path $PSScriptRoot 'settings.ps1')
+    $lines = @(Update-FixSettings "$dst\bms_dlss.ini" $ini (Get-Item $src).VersionInfo.ProductVersion.Trim())
+    if ($had) { Write-Host 'Your settings were kept (bms_dlss.ini; new template: bms_dlss.ini.default).' }
+    $lines | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+} catch { Write-Host "WARNING: the fixes in bms_dlss.ini were not updated: $($_.Exception.Message)" }
 # cfg modu + radek exec v autoexec.cfg: po startu hry vzdy nativni rozliseni renderu (mat_viewportscale se uklada do
 # config.cfg; rezimy zmenseneho renderu a klavesa F4 byly odstraneny, cfg uz F4 nenastavuje).
 $cfgDir = Join-Path $GameDir 'bms\cfg'

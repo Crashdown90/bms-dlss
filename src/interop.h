@@ -7,9 +7,8 @@ const wchar_t* ProxyDir();
 // MV pohyblivych objektu (proxy.cpp / objmv.inl): cast radku "vykon" - pocty zaznamenanych, sparovanych a prehranych
 // draw na snimek a CPU casy zaznamu a davky za uplynuly interval; volani pocitadla vynuluje.
 void ProxyObjMvPerf(char* buf, size_t n);
-// Cast B (proxy.cpp): cast radku "vykon" - snimky se zmensenym renderem, potlacena roztazeni enginu a vyjimky za
-// uplynuly interval (prazdny retezec, kdyz se v intervalu cast B neobjevila); volani pocitadla vynuluje.
-void ProxyPartBPerf(char* buf, size_t n);
+// Viewporty hlavniho pohledu (proxy.cpp): cast radku "vykon", prazdna, kdyz se nic neobvykleho nestalo.
+void ProxyViewportPerf(char* buf, size_t n);
 // Regulator latence (proxy.cpp / latency.inl): cast radku "vykon" - rezim, podil aktivnich snimku, fronta, spanek,
 // odhad latence; prazdny retezec pri [latency] Mode=0. Volani pocitadla vynuluje.
 void ProxyLatencyPerf(char* buf, size_t n);
@@ -27,9 +26,6 @@ struct SceneEndInfo {
     IDirect3DDevice9* dev;
     IDirect3DSurface9* color;  // barva sceny (RGBA8, velikost backbufferu)
     IDirect3DSurface9* ds;     // depth-stencil sceny (D24S8)
-    // Render = platna cast povrchu sceny od (0, 0): cast A cely povrch (0 = cely), cast B sub-rect, do ktereho hra
-    // kresli pri mat_viewportscale < 1. Kopiruje se jen on, helper z nej dela cely obraz (BmsdShared::renderWidth).
-    uint32_t renderW, renderH;
     const float* cam;          // cViewProj tohoto snimku (bez jitteru)
     const float* prevCam;      // cViewProj minuleho snimku
     bool camValid;
@@ -46,27 +42,25 @@ struct SceneEndInfo {
     uint32_t arcDraws;         // z toho elektrickych vyboju s FSR (hodnota 248/255)
     uint32_t screenDraws;      // z toho zivych obrazovek (RGBA = 1)
     float maskMark;            // nejnizsi hodnota plochy oznacene ve vsech slozkach (viz bmsd_shared.h)
-    uint32_t maskFlags;        // bit 0 = tekouci voda a posouvane textury se s FSR znaci
+    uint32_t maskFlags;        // bit 0 = tekouci voda a posouvane textury se s FSR znaci, 1 = svitilna se pozna, 2 = sviti
     // Funkce zapnute (sdilene obrazy OBJMV_IN / MASK_IN v plne velikosti; vypnute = 1x1, setri VRAM):
     bool objMvOn;              // [mv] ObjectMV / Alt+Backspace
     bool maskOn;               // [upscale] ReactiveMask
 };
 
-// Volano jednou za snimek: v casti A kdyz je hlavni scena dokreslena (pred post-processingem), v casti B misto
-// enginoveho roztazeni sceny (po post-processingu, pred HUD). true = vysledek mostu se zapise do cele barvy sceny
-// (kopie B je odeslana); false = most snimek nezpracoval (vypnuty, timeout, helper nepripraven, v casti B DLSS pro
-// dany render nebezi) a scena zustava, jak je - v casti B pak roztazeni musi nakreslit engine.
+// Volano jednou za snimek, kdyz je hlavni scena dokreslena (pred post-processingem). true = vysledek mostu se zapise do
+// cele barvy sceny (kopie B je odeslana); false = most snimek nezpracoval (vypnuty, timeout, helper nepripraven) a
+// scena zustava, jak je.
 bool Interop_OnSceneEnd(const SceneEndInfo& info);
 // [debug] ProbeDump: backbuffer snimku, jehoz barvu sceny sonda ulozila na konci sceny, ulozit pri Present
 void Interop_ProbePresent(IDirect3DDevice9* dev);
-// Proc most snimky (v casti B) nezpracovava - text pro jednorazove varovani proxy; nullptr = nic mu nebrani.
+// Proc most snimky nezpracovava - text pro stavovy radek menu; nullptr = nic mu nebrani.
 const char* Interop_WhyIdle();
 
 // BMSD_MODE_* z bmsd_shared.h: 0 = vypnuto, 1 = kopie, 2 = zrcadleni, 3 = DLAA, 4 = ladeni MV
 void Interop_SetMode(uint32_t mode);
 uint32_t Interop_GetMode();
-// Helper hlasi, ze DLAA / DLSS (NGX) je pripravene a bezi - i pro aktualni render (v casti B to pro nektere
-// velikosti nejde; pak se jitter ani mip bias nevynucuji a most v casti B nic nedela).
+// Helper hlasi, ze DLAA / DLSS (NGX) je pripravene a bezi.
 bool Interop_DlaaReady();
 // Preset DLSS (0 = vychozi, 11..13 = K..M). Helper pri zmene znovu vytvori DLSS feature.
 void Interop_SetPreset(uint32_t preset);
@@ -74,8 +68,6 @@ void Interop_SetPreset(uint32_t preset);
 void Interop_SetInputMode(uint32_t mode);
 // Doostreni po DLSS (RCAS) 0..1, 0 = vypnuto. Predava se helperu kazdy snimek.
 void Interop_SetSharpness(float sharpness);
-// Hloubka pro DLSS (BMSD_DEPTH_*: 0 puvodni, 1 min 3x3, 2 konstantni 1.0). Predava se helperu kazdy snimek.
-void Interop_SetDepthMode(uint32_t mode);
 // Znamenko jitteru predavaneho DLSS z klavesy (+-1), helper ho nasobi znamenky z ini.
 void Interop_SetJitterSign(int32_t sx, int32_t sy);
 // Supersampling ([upscale] OutputScale, Alt+F3): pozadovane S (1 = DLAA). Zmena = DLSS feature znovu (jako preset).

@@ -93,16 +93,8 @@ static struct {
     // posledni platne vyhodnoceni
     int why = PFI_WAIT, prof = PREF_BAL;
     double B, Bm, Bc, M, R, G, kg, c, Rh, O, gain, out, F, nOn, nOff, g, dL, inState;
-    double capFps;           // strop skutecnych FPS ve stavu jen skutecne (capK x moznosti GPU; 0 = jen cil)
-    double capK = 1.0;       // podil moznosti GPU pro strop (1 = bez stropu; snizuje se az po namerenem preskakovani)
-    double capCeil = 1.0;    // kam se k vraci (k pri poslednim preskakovani - 0,01; po 30 s bez preskakovani +0,01)
-    LONGLONG skQ, engLostQ;
+    LONGLONG skQ;
     uint32_t sk0, pr0;
-    unsigned skBadRun;       // cistych 2s oken po sobe s preskocenymi > 1 %
-    double skOkS, skCeilS;   // sekund cistych oken bez preskakovani (navrat k / stropu navratu)
-    bool skDirty;            // v okne byl zaskub nebo neplatne okno -> do ladeni k se nepocita
-    LONGLONG capGiveQ;       // v103g: strop na dolni mezi nepomohl -> generovat (0 = ne)
-    double capGiveS = 120.0; // ... a pak tak dlouho nevypinat podle odhadu (dalsi x2, nejvys 600 s)
     uint64_t skIntS, skIntP; // interval radku: preskoceno / celkem ve stavu jen skutecne
     // historie podminek prepnuti (K3): platna vyhodnoceni v soucasnem stavu
     struct { LONGLONG t; uint8_t on, off; } hist[64];
@@ -137,18 +129,6 @@ static void PfPublish(uint32_t w) {
     g_pf.pub = w;
     g_sh->adaptPref = w;
     MemoryBarrier();
-}
-
-// Strop "jen skutecne" znovu od k = 1 (bez stropu): prepnuti stavu, nacitani / zmena sceny, start rozhodovani
-static void PfCapReset(const char* why) {
-    auto& P = g_pf;
-    if (why && (fabs(P.capK - 1.0) > 0.001 || fabs(P.capCeil - 1.0) > 0.001))
-        Log("FG kdy generovat: strop jen skutecne k %.2f -> 1.00 (bez stropu) - %s", P.capK, why);
-    P.capK = P.capCeil = 1.0;
-    P.capFps = 0.0;
-    P.skBadRun = 0;
-    P.skOkS = P.skCeilS = 0.0;
-    P.skQ = 0;
 }
 
 // Historie podminek (K3): podil vyhodnoceni s podminkou za poslednich sec s; span = jak daleko historie saha
@@ -208,7 +188,7 @@ static PfWin PfWindow(LONGLONG now, int st, LONGLONG since, uint8_t grdMask) {
         w.sBusy += f.busy;
         if (f.dt > w.maxDt) w.maxDt = f.dt;
         if (f.tok && f.dt > 0.0f && f.rc <= 2.0f * f.dt && f.mc <= 2.0f * f.dt) {  // CPU cas obcas nesmyslny (zmena vlakna)
-            const double m = (g_ssOn ? (double)f.busy : (double)f.dt) - (double)f.wr;
+            const double m = (double)f.dt - (double)f.wr;
             w.sM += std::max(m, (double)f.mc);
             w.sR += f.rc;
             ++w.nT;
@@ -254,92 +234,18 @@ static const char* PfWhyTxt(int why) {
     }
 }
 
-// Ladeni k stropu "jen skutecne" (K2, v103f) podle presenteru v procesu hry, po 2s oknech. Okno se zaskubem (snimek
-// > 2 x prumer a > 25 ms), neplatnym vyhodnocenim (Alt+Tab, menu, nacitani, pauza) nebo bez dost obrazu se nepocita.
-//  - preskoceno > 1 % a GPU na hrane (1000 / G < 1,2 x cil) ve 2 oknech po sobe (> 5 % v jednom) -> k - 0,02
-//    (pri > 5 % nejvys 0,95: t1 bez stropu 10-15 % pri GPU 100 %, t1c 94-97 % -> 0,01-0,8 %); strop navratu =
-//    k pred snizenim - 0,01;
-//  - okno s < 0,5 % preskocenych: po 5 s k + 0,01 (nejvys strop navratu), po 30 s na stropu navratu strop + 0,01;
-//  - nacitani (snimek > 1 s), prepnuti stavu a start rozhodovani: k = 1 (PfCapReset).
-static void PfCapTune(LONGLONG now, int act, const PfWin& w, double G, double F) {
+// Preskocene obrazy presenteru v procesu hry ve stavu jen skutecne (pocitadlo pro radek "FG kdy generovat")
+static void PfSkipCount(LONGLONG now, int act) {
     auto& P = g_pf;
-    const LONGLONG q1s = g_qpf.QuadPart;
-    if (act || !P.gate || !cfg.prefCap || !g_sh->gpEnable) {
-        P.skQ = 0;
-        return;
-    }
-    if (w.n && w.maxDt > 1000.0) PfCapReset("snimek > 1 s (nacitani, zmena sceny)");
-    if (w.bad || (w.n && w.maxDt > std::max(25.0, 2.0 * w.sDt / w.n))) P.skDirty = true;  // zaskub: > 2 x prumer a > 25 ms
     const uint32_t sk = g_sh->gpSkipped, pr = g_sh->gpPresented;
-    if (!P.skQ || now - P.skQ > 3 * q1s || sk < P.sk0 || pr < P.pr0) {
-        P.skQ = now;
-        P.sk0 = sk;
-        P.pr0 = pr;
-        P.skDirty = w.bad != nullptr;
-        return;
+    const bool on = !act && P.gate && g_sh->gpEnable;
+    if (on && P.skQ && now - P.skQ < 3 * g_qpf.QuadPart && sk >= P.sk0 && pr >= P.pr0) {
+        P.skIntS += sk - P.sk0;
+        P.skIntP += (uint64_t)(sk - P.sk0) + (pr - P.pr0);
     }
-    const double win = (double)(now - P.skQ) / (double)q1s;
-    if (win < 2.0) return;
-    const uint32_t ds = sk - P.sk0, dp = pr - P.pr0;
-    P.skIntS += ds;
-    P.skIntP += (uint64_t)ds + dp;
-    if (!P.skDirty && ds + dp >= 20) {
-        const double sh = (double)ds / (double)(ds + dp);
-        const bool edge = G > 0.5 && 1000.0 / G < 1.2 * F;
-        if (sh > 0.01 && edge) {
-            P.skOkS = P.skCeilS = 0.0;
-            ++P.skBadRun;
-            if (P.skBadRun >= 2 || sh > 0.05) {
-                P.skBadRun = 0;
-                // v103g (pozadavek uzivatele): pri trvalem preskakovani se k nevraci na 1 (v103f "snizeni nepomohlo" ->
-                // 60 s ~10 % preskocenych), ale klesa dal az na 0,85; kdyz ani dolni mez nepomuze, radeji generovat
-                // (capGiveQ: preference zapne generovani a 120 s ho podle odhadu nevypne)
-                if (P.capK <= 0.851) {
-                    if (!P.capGiveQ) {
-                        P.capGiveQ = now;
-                        Log("FG kdy generovat: strop jen skutecne k %.2f (dolni mez) a presenter dal preskakuje %.1f %% za %.1f s - "
-                            "radeji generovat (120 s bez vypnuti podle odhadu)",
-                            P.capK, sh * 100.0, win);
-                    }
-                } else {
-                    const double k0 = P.capK;
-                    P.capCeil = std::min(P.capCeil, k0 - 0.01);
-                    P.capK = std::max(0.85, sh > 0.05 ? std::min(k0 - 0.05, 0.95) : k0 - 0.02);
-                    Log("FG kdy generovat: strop jen skutecne k %.2f -> %.2f - presenter preskocil %u z %u obrazu (%.1f %%) za %.1f s, "
-                        "GPU %.2f ms na snimek (moznost %.1f FPS), navrat nejvys k %.2f",
-                        k0, P.capK, ds, ds + dp, sh * 100.0, win, G, 1000.0 / G, P.capCeil);
-                }
-            }
-        } else if (sh < 0.005) {
-            P.skBadRun = 0;
-            P.skOkS += win;
-            if (P.capK < P.capCeil - 1e-6) {
-                P.skCeilS = 0.0;
-                if (P.skOkS >= 5.0) {
-                    P.capK = std::min(P.capCeil, P.capK + 0.01);
-                    P.skOkS = 0.0;
-                    if (P.capK >= P.capCeil - 1e-6)
-                        Log("FG kdy generovat: strop jen skutecne k zpet na %.2f (bez preskakovani)", P.capK);
-                }
-            } else if (P.capCeil < 0.999) {
-                P.skCeilS += win;
-                if (P.skCeilS >= 30.0) {
-                    P.capCeil = std::min(1.0, P.capCeil + 0.01);
-                    P.capK = P.capCeil;
-                    P.skCeilS = 0.0;
-                    if (P.capK >= 0.999)
-                        Log("FG kdy generovat: strop jen skutecne k %.2f (bez stropu) - 30 s bez preskakovani", P.capK);
-                }
-            }
-        } else {
-            P.skBadRun = 0;
-            P.skOkS = P.skCeilS = 0.0;
-        }
-    }
-    P.skQ = now;
+    P.skQ = on ? now : 0;
     P.sk0 = sk;
     P.pr0 = pr;
-    P.skDirty = w.bad != nullptr;
 }
 
 static void FgPrefFrame(LONGLONG now) {
@@ -352,7 +258,6 @@ static void FgPrefFrame(LONGLONG now) {
         P.want = -1;
         P.act = -1;
         P.why = adapt ? PFI_ALWAYS : PFI_OFF;
-        PfCapReset(nullptr);
         P.hn = 0;
         g_bpWant = false;
         PfPublish(0u);
@@ -385,7 +290,6 @@ static void FgPrefFrame(LONGLONG now) {
     if (fs != BMSD_FGS_ACTIVE || !FgIsAdapt((int)am)) {  // FG pozastavena (menu modu, minimalizace) nebo startuje
         P.onSince = P.offSince = 0;
         P.hn = 0;
-        P.skDirty = true;
         g_bpWant = false;
         P.genAgainstSince = 0;
         P.genAgainstMs = 0.0;
@@ -401,7 +305,6 @@ static void FgPrefFrame(LONGLONG now) {
                 ++P.swN;
             }
         }
-        if (P.act == 1 && !act) PfCapReset("prepnuti na jen skutecne");
         P.act = act;
         P.actSince = now;
         P.onSince = P.offSince = 0;
@@ -488,7 +391,6 @@ static void FgPrefFrame(LONGLONG now) {
     if (P.src > 0 && !P.gate) {
         P.gate = true;
         P.want = act;
-        PfCapReset("start rozhodovani");
         Log("FG kdy generovat: Preference=%s rozhoduje (generovat pod %.0f FPS hry, vypnout nad %.0f = %.0f / %.0f %% cile %.1f, "
             "zisk aspon %.0f %%%s), helper ted %s",
             PrefName(pr.mode), pr.nOn, pr.nOff, pr.pOn, pr.pOff, F, pr.g * 100.0, pr.gainRule ? "" : " - nepouziva se",
@@ -498,7 +400,7 @@ static void FgPrefFrame(LONGLONG now) {
         Log("FG kdy generovat: preference nerozhoduje - %s; chova se jako Preference=always", P.srcWhy);
     }
 
-    PfCapTune(now, act, w, G, F);
+    PfSkipCount(now, act);
     P.valid = !w.bad;
     P.bad = w.bad;
     if (w.bad) {
@@ -543,9 +445,7 @@ static void FgPrefFrame(LONGLONG now) {
         double B = 0.0;
         if (!act) {
             const double slept = dt > 0.0 ? 1.0 - busy / dt : 0.0;
-            // limiter drzi hru na cili nebo na strope jen skutecne (S8: strop nesmi sam stlacit B pod prah): aspon odhad
-            // schopnosti
-            B = (slept > 0.03 || (P.capFps > 0.0 && P.Bm >= 0.97 * P.capFps)) && Bc > P.Bm ? Bc : P.Bm;
+            B = slept > 0.03 && Bc > P.Bm ? Bc : P.Bm;  // limiter drzi hru na cili: aspon odhad schopnosti
             if (cfg.adaptCap > 0 && B > (double)cfg.adaptCap) B = (double)cfg.adaptCap;  // RealCap: hra rychleji nesmi
             const double mmax = mi ? (g_sh->fgMultMax >= 2 ? (double)g_sh->fgMultMax : 4.0) : 5.0;
             P.Rh = cpu || c <= 0.0 || B <= 0.0 ? B : 1000.0 / (1000.0 / B + kg * c);
@@ -568,22 +468,6 @@ static void FgPrefFrame(LONGLONG now) {
             const double Pg = F > 0.0 ? 1000.0 / F : 0.0;
             P.dL = Tb > 0.0 && Tr > 0.0 ? 1.5 * std::max(0.0, Tr - Tb) + std::max(0.0, Tr - Pg / std::max(1, q)) + 1.0 : 0.0;
         }
-        // Strop "jen skutecne" (v103e1 / v103f): bez stropu (k = 1), dokud presenter v procesu hry nezacne prokazatelne
-        // preskakovat; pak capK x 1000 / (engine GPU na snimek). Ladeni k viz PfCapTune. Cas enginu na snimek na strope
-        // nezavisi (t1c), takze bez zpetne vazby. Jen se stavem jen skutecne a s preferenci (always = jako v103d).
-        if (!act && P.gate && cfg.prefCap && P.capK < 0.999) {
-            if (eng && G > 0.5) {
-                P.engLostQ = 0;
-                const double cap = P.capK * 1000.0 / G;
-                P.capFps = P.capFps > 0.0 ? P.capFps + 0.3 * (cap - P.capFps) : cap;
-                if (P.capFps >= 0.995 * F) P.capFps = 0.0;  // GPU ma rezervu i na cili: strop = cil
-            } else if (!eng) {  // S7: bez casu enginu GPU strop neaktualni -> po 2 s pryc
-                if (!P.engLostQ) P.engLostQ = now;
-                else if (now - P.engLostQ > 2 * q1s) P.capFps = 0.0;
-            }
-        } else {
-            P.capFps = 0.0;
-        }
         const bool helperBlk = (g_sh->adaptReason & 0x100u) != 0 && (g_sh->adaptReason & 0xFFu) == BMSD_ADR_USELESS;
         if (!act) {
             P.genAgainstSince = 0;
@@ -600,15 +484,7 @@ static void FgPrefFrame(LONGLONG now) {
             const double fr = PfHistFrac(now, tst ? 0.3 : 3.0, false, &span);
             const bool fast = onCond && B < 0.8 * pr.nOn && (double)(now - P.onSince) / (double)q1s >= tOn;
             const bool smooth = onCond && fr >= 0.8 && span >= (tst ? 0.1 : 2.5);
-            const bool give = P.capGiveQ != 0;  // v103g: strop na dolni mezi nepomohl - generovat (presenter by preskakoval)
-            const bool go = ((fast || smooth) && P.inState >= minSt) || give;
-            if (give && P.want != 1 && P.gate) {
-                P.offBlockUntil = now + (LONGLONG)(P.capGiveS * (double)q1s);
-                Log("FG kdy generovat: -> generovat (strop jen skutecne nepomohl proti preskakovani), vypnuti podle odhadu nejdriv za %.0f s",
-                    P.capGiveS);
-                P.capGiveS = std::min(600.0, P.capGiveS * 2.0);
-                P.capGiveQ = 0;
-            }
+            const bool go = (fast || smooth) && P.inState >= minSt;
             if (go && P.want != 1 && P.gate) {
                 if (P.offAt) {  // znovu zapnuto do 30 s po vypnuti podle odhadu: cyklus (odhad nevysel nebo scena kolisa)
                     const double offS = (double)(now - P.offAt) / (double)q1s;
@@ -690,7 +566,6 @@ static void FgPrefFrame(LONGLONG now) {
     if (!P.gate) {
         g_bpWant = false;
         P.why = P.src < 0 ? PFI_NOEST : PFI_WAIT;
-        P.capFps = 0.0;
         PfPublish(0u);
         return;
     }
@@ -724,7 +599,7 @@ static void FgPrefLog(double el) {
         Log("FG kdy generovat %.1f s: %s - %s | Preference=%s%s: generovat pod %.0f, vypnout nad %.0f FPS hry (%.0f / %.0f %% cile), zisk aspon %.0f %%, "
             "cil %.1f | hra bez FG %.1f FPS (%s; zmereno %.1f, odhad %.1f, horni mez %.1f, M %.2f, R %.2f, G %.2f ms (%s), omezeni %s, kG %.2f / %u "
             "vzorku, c %.2f ms; zkusebnich vypnuti %u) | s FG: skutecne %.1f, vystup %.1f, zisk %s%+.0f %% | latence navic ~%.0f ms (jen odhad modelu kap. 2.5; "
-            "namereno kap. 16.3) | strop jen skutecne %.1f (k %.2f x moznosti GPU, navrat nejvys %.2f; 0 = bez stropu), presenter preskocil %llu z %llu "
+            "namereno kap. 16.3) | presenter preskocil %llu z %llu "
             "(%.2f %%) | %.0f s ve stavu, prepnuti helperu %u (zadosti zap %u / vyp %u; mimo udalosti za 2 min %u), vypnuti podle odhadu %s | okna "
             "neplatna %u z %u%s%s",
             el / 1000.0, st, PfWhyTxt(P.why), PrefName(cfg.prefMode), P.prof != cfg.prefMode ? " (plati balanced)" : "", P.nOn,
@@ -734,7 +609,7 @@ static void FgPrefLog(double el) {
             gen ? P.Bmax : 0.0, P.M, P.R, P.G,
             P.gsrc == 0 ? "engine GPU" : P.gsrc == 1 ? "znacky" : P.gsrc == 2 ? "znacky se zamkem" : "chybi",
             !P.est ? "nezname" : P.cpu ? "CPU" : "GPU", P.kg, P.kgn, P.c, P.nProbe, P.Rh, P.O, gen ? "namereno " : "predpoved ",
-            P.gainKnown ? P.gain * 100.0 : 0.0, P.dL, P.capFps, P.capK, P.capCeil, (unsigned long long)P.skIntS,
+            P.gainKnown ? P.gain * 100.0 : 0.0, P.dL, (unsigned long long)P.skIntS,
             (unsigned long long)P.skIntP, P.skIntP ? 100.0 * (double)P.skIntS / (double)P.skIntP : 0.0, P.inState, P.nSw, P.nOnReq,
             P.nOffReq, PfSw120(), Qpc() < P.offBlockUntil ? "blokovane (backoff)" : "povolene", P.nBad, P.nEval,
             P.badLast ? ", posledni: " : "", P.badLast ? P.badLast : "");

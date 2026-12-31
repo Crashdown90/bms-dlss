@@ -23,16 +23,10 @@
     X(S_ST_PRESET, L"preset", L"preset")                                                                             \
     X(S_ST_DEFAULT, L"výchozí", L"default")                                                                          \
     X(S_ST_DEFAULT_K, L"výchozí (K)", L"default (K)")                                                                \
-    X(S_ST_RENDER, L"render", L"render")                                                                             \
-    X(S_ST_ECO, L"úsporný režim (exp.)", L"power saving (exp.)")                                                     \
     X(S_ST_RUNNING, L"Upscaler běží", L"Upscaler running")                                                           \
     X(S_ST_IDLE, L"Upscaler neběží – důvod v bms_dlss_helper.log", L"Upscaler is not running – reason in bms_dlss_helper.log") \
     X(S_ST_SAVE_FAIL, L"Uložení do bms_dlss.ini selhalo:", L"Saving bms_dlss.ini failed:")                           \
-    X(S_ST_NATIVE, L"nativní", L"native")                                                                            \
-    X(S_ST_OTHER, L"jiný", L"custom")                                                                                \
-    /* sekce */                                                                                                      \
     X(S_SEC_IMAGE, L"Obraz", L"Image")                                                                               \
-    X(S_SEC_ECO, L"Úsporný režim (F4, experimentální)", L"Power saving (F4, experimental)")                          \
     X(S_SEC_FG, L"Frame Generation", L"Frame Generation")                                                            \
     X(S_SEC_FG_ADAPT, L"Adaptivní Frame Generation", L"Adaptive Frame Generation")                                    \
     X(S_SEC_PERF, L"Výkon", L"Performance")                                                                          \
@@ -50,10 +44,7 @@
     X(S_IT_SHARP, L"Ostrost", L"Sharpening")                                                                         \
     X(S_IT_DOWN, L"Filtr zmenšení", L"Downscale filter")                                                             \
     X(S_IT_MIPBIAS, L"Ostrost textur (mip bias)", L"Texture sharpness (mip bias)")                                   \
-    X(S_IT_MIPBIAS_B, L"Ostrost textur (úsporný)", L"Texture sharpness (power saving)")                              \
     X(S_IT_OBJMV, L"Pohybové vektory objektů", L"Object motion vectors")                                             \
-    X(S_IT_ECO, L"Rozlišení renderu", L"Render resolution")                                                          \
-    X(S_IT_LIGHTSB, L"Opravy efektů", L"Effect fixes")                                                               \
     X(S_IT_FG_MODE, L"Režim", L"Mode")                                                                               \
     X(S_IT_FG_MULT, L"Násobek", L"Multiplier")                                                                       \
     X(S_IT_FG_TARGET, L"Strop zobrazených FPS", L"Displayed FPS cap")                                                \
@@ -70,7 +61,6 @@
     X(S_IT_FG_PREFFPS, L"Vlastní: generovat pod", L"Custom: generate below")                                         \
     X(S_IT_FG_PREFSTATE, L"Rozhodnutí", L"Decision")                                                                 \
     X(S_IT_LATENCY, L"Snížení odezvy", L"Latency reduction")                                                         \
-    X(S_IT_SAMPLESYNC, L"Synchronizace vstupu s FG", L"Input sync with FG")                                          \
     X(S_IT_DPIAWARE, L"Správné měřítko při DLDSR", L"Correct scaling with DLDSR")                                    \
     X(S_IT_FPSCOUNTER, L"Ukazatel FPS", L"FPS counter")                                                              \
     X(S_IT_OVERLAYVER, L"Zobrazit verze", L"Show versions")                                                          \
@@ -97,7 +87,6 @@
     X(S_DG_L2NA, L"Přeskočeno: měří se jen s FG", L"Skipped: measured with FG only")                                 \
     X(S_DG_IV, L"Mezera %ls ms · kolísání %ls · krátké %d / dlouhé %d", L"Gap %ls ms · variation %ls · short %d / long %d") \
     X(S_IT_INPUT, L"Vstup DLSS", L"DLSS input")                                                                      \
-    X(S_IT_DEPTH, L"Hloubka pro DLSS", L"Depth for DLSS")                                                            \
     X(S_IT_PHASES, L"Fáze jitteru", L"Jitter phases")                                                                \
     X(S_IT_PIPELINE, L"Synchronizace helperu", L"Helper sync")                                                       \
     X(S_IT_JSIGN, L"Znaménko jitteru", L"Jitter sign")                                                               \
@@ -160,16 +149,11 @@
     X(S_PFR_WAIT, L"měří se…", L"measuring…")                                                                        \
     X(S_LAT_ADAPTIVE, L"zapnuto (doporučeno)", L"on (recommended)")                                                  \
     X(S_LAT_MEASURE, L"jen měření (log)", L"measure only (log)")                                                     \
-    X(S_SS_EXP, L"pokus", L"experiment")                                                                             \
     X(S_IN_HDR, L"lineární HDR", L"linear HDR")                                                                      \
     X(S_IN_HDRAE, L"HDR + auto expozice", L"HDR + auto exposure")                                                    \
     X(S_IN_ITM, L"HDR + inverzní TM", L"HDR + inverse TM")                                                           \
-    X(S_DEPTH_RAW, L"původní", L"original")                                                                          \
-    X(S_DEPTH_CONST, L"konstantní (test)", L"constant (test)")                                                       \
     X(S_PH_AUTO, L"auto (8·S²)", L"auto (8·S²)")                                                                     \
     X(S_PIPE_SYNC, L"synchronní", L"synchronous")                                                                    \
-    X(S_MIPB_0, L"log2(r) + bias", L"log2(r) + bias")                                                                \
-    X(S_MIPB_1, L"jako DLAA", L"as DLAA")                                                                            \
     X(S_BR_COPY, L"kopie", L"copy")                                                                                  \
     X(S_BR_MIRROR, L"zrcadlení", L"mirror")                                                                          \
     X(S_BR_MVDEBUG, L"ladění MV", L"MV debug")                                                                       \
@@ -177,7 +161,6 @@
     X(S_LANG_EN, L"English", L"English")                                                                             \
     X(S_ACT_RUN, L"spustit", L"start")                                                                               \
     /* proc polozka neplati (sede) */                                                                                \
-    X(S_WHY_ECO, L"V úsporném režimu (F4) se nepoužívá.", L"Not used in power saving mode (F4).")                    \
     X(S_WHY_DLAA, L"Jen když DLSS běží.", L"Only while DLSS is running.")                                            \
     X(S_WHY_FORCED, L"Když DLSS běží, je jitter vždy zapnutý.", L"Always on while DLSS is running.")                  \
     X(S_WHY_CAPBUSY, L"Záchyt právě běží.", L"A capture is in progress.")                                            \
@@ -228,13 +211,13 @@
       L"more GPU time. The game always renders natively; DLDSR shows more detail. 1.0× = DLAA (default).")           \
     X(S_OUT_NATIVE, L"1.0× (nativní)", L"1.0× (native)")                                                             \
     X(S_ST_SUPERSAMPLE, L"supersampling", L"supersampling")                                                          \
-    X(S_HELP_PRESET, L"Jak DLSS skládá obraz. Výchozí (K) je doporučený: nejklidnější ploty (nejlépe 4/3–1,5×) a "   \
-                     L"nejlepší s Frame Generation. L: klidný od 2× (náročné). M: jen nativně. L a M jsou pokusné.", \
-      L"How DLSS builds the image. Default (K) is recommended: calmest fences (best 4/3–1.5×) and best with Frame "  \
-      L"Generation. L: calm from 2× (costly). M: native only. L and M are experimental.")                            \
-    X(S_PRE_K, L"K – výchozí, doporučeno", L"K – default, recommended")                                              \
-    X(S_PRE_L, L"L – experimentální", L"L – experimental")                                                           \
-    X(S_PRE_M, L"M – experimentální", L"M – experimental")                                                           \
+    X(S_HELP_PRESET, L"Jak DLSS skládá obraz. K (výchozí): nejklidnější ploty a dráty, ale kouř a mlha jako po "     \
+                     L"kompresi a voda teče pomaleji. L a M: lepší kouř a mlha, ploty se za pohybu víc vlní. L stojí víc.",\
+      L"How DLSS builds the image. K (default): calmest fences and wires, but blotchy smoke and fog, and "           \
+      L"rivers look slower. L and M: better smoke and fog, fences ripple more while you move. L costs more.")        \
+    X(S_PRE_K, L"K – výchozí", L"K – default")                                                                       \
+    X(S_PRE_L, L"L", L"L")                                                                                           \
+    X(S_PRE_M, L"M", L"M")                                                                                           \
     X(S_HELP_SHARP, L"Doostření po DLSS / FSR (AMD RCAS). Vypnuto (výchozí), 0,1–1,0 = síla. Vyšší hodnota zvýrazní " \
                     L"i zrno a šum.",                                                                                \
       L"Sharpening after DLSS / FSR (AMD RCAS). Off (default), 0.1–1.0 = strength. Higher values also bring out "    \
@@ -243,22 +226,10 @@
                       L"= měkčí textury.",                                                                           \
       L"Sharper scene textures (not the HUD or menus). Default −0.5; −1 already causes moiré on grates, off = "      \
       L"softer textures.")                                                                                           \
-    X(S_HELP_MIPBIAS_B, L"Ostrost textur při zmenšeném renderu (F4). Výchozí: log2(render / výstup) + Ostrost textur; " \
-                        L"jako DLAA, jen log2(r), nebo vypnuto.",                                                    \
-      L"Texture sharpness with a reduced render (F4). Default: log2(render / output) + Texture sharpness; as DLAA, " \
-      L"log2(r) only, or off.")                                                                                      \
     X(S_HELP_OBJMV, L"Pohybové vektory pro postavy, dveře, výtahy a další pohyblivé objekty: méně šmouh (duchů) za " \
                     L"nimi. Zapnuto (výchozí).",                                                                     \
       L"Motion vectors for characters, doors, lifts and other moving objects: less ghosting behind them. On "         \
       L"(default).")                                                                                                 \
-    X(S_HELP_ECO, L"Pokus: hra kreslí menší obraz a upscaler ho dopočítá – méně práce pro GPU, obraz o něco měkčí. " \
-                  L"F4: nativní → Quality → Balanced (konzole: dlss_q / dlss_b / dlss_nat).",                        \
-      L"Experimental: the game renders a smaller image and the upscaler reconstructs it – less GPU work, slightly "  \
-      L"softer image. F4: native → Quality → Balanced (console: dlss_q / dlss_b / dlss_nat).")                       \
-    X(S_HELP_LIGHTSB, L"Opraví světla, stín slunce, částice a lom světla, když hra kreslí zmenšený obraz (F4). "      \
-                      L"Zapnuto (výchozí); v nativním rozlišení nic nedělá.",                                        \
-      L"Fixes lights, sun shadow, particles and refraction when the game renders a reduced image (F4). On "          \
-      L"(default); does nothing at native resolution.")                                                              \
     X(S_HELP_FG, L"Vkládá mezi snímky hry dopočítané snímky: plynulejší pohyb, ale odezva je asi 2× delší než při "  \
                  L"stejných FPS bez FG. DLSS-G: NVIDIA RTX 40+, FSR: všechny karty; adaptivní = jen co chybí do cíle.", \
       L"Inserts generated frames between game frames: smoother motion, but latency is about twice that of the "      \
@@ -325,15 +296,6 @@
                       L"Projeví se po restartu hry.",                                                                \
       L"Resolutions above the desktop (DLDSR / DSR): image, menus and mouse cover the whole screen. "                \
       L"Turn off only if the image or menus look wrong with it. Takes effect after a game restart.")                 \
-    X(S_HELP_SAMPLESYNC, L"S Frame Generation čte myš těsně před vykreslením snímku hry: odezva typicky o 11–14 ms "  \
-                         L"nižší, při nízkých FPS i víc. Bez FG nic nemění. Výchozí vypnuto. Projeví se po restartu " \
-                         L"hry.",                                                                                    \
-      L"With Frame Generation the mouse is read right before the game renders a frame: typically 11–14 ms lower "    \
-      L"latency, more at low FPS. No effect without FG. Off by default. Takes effect after a game restart.")         \
-    X(S_HELP_DEPTH, L"Hloubka scény pro DLSS. Původní (výchozí). Min 3×3 tlumí chvění tenkého pletiva. Konstantní je " \
-                    L"jen pro test (neukládá se).",                                                                  \
-      L"Scene depth for DLSS. Original (default). Min 3×3 reduces shimmer on thin wire mesh. Constant is for "       \
-      L"testing only (not saved).")                                                                                  \
     X(S_HELP_PIPELINE, L"Spolupráce hry s bms_dlss_helper.exe. Pipeline (výchozí): hra na helper nečeká, vyšší FPS. " \
                        L"Synchronní: hra čeká, až helper snímek převezme – jen pro porovnání.",                      \
       L"How the game works with bms_dlss_helper.exe. Pipeline (default): the game does not wait for the helper, "    \
@@ -372,8 +334,6 @@
       L"Alt+F9: cycles Frame Generation (off → DLSS-G → DLSS-G adaptive → FSR → FSR adaptive). Alt+F10: DLSS ↔ "     \
       L"FSR. Changes made with these keys are not saved. Off by default.")                                           \
     /* OSD */                                                                                                        \
-    X(S_OSD_WARN_B, L"DLSS / FSR nedopočítává zmenšený render – zapni ho (Alt+F8), nebo v konzoli mat_viewportscale 1", \
-      L"DLSS / FSR is not upscaling the reduced render – turn it on (Alt+F8) or type mat_viewportscale 1 in the console") \
     X(S_OSD_SAVE_FAIL, L"Nastavení z menu se nepodařilo uložit (viz bms_dlss.log)",                                  \
       L"Menu settings could not be saved (see bms_dlss.log)")                                                        \
     X(S_OSD_WARN_MSAA, L"MSAA ve hře je zapnuté – vypni ho v nastavení videa hry",                                   \
@@ -391,8 +351,6 @@
       L"DLSS / FSR stopped working – off until the game restarts, details in bms_dlss.log")                         \
     X(S_OSD_SAFESTART, L"Minulé spuštění skončilo chybou – Frame Generation je teď vypnutá (zapnout jde v menu)",     \
       L"The last session ended with an error – Frame Generation is off for now (it can be turned on in the menu)")  \
-    X(S_OSD_RENDER, L"Render (úsporný režim)", L"Render (power saving)")                                             \
-    X(S_OSD_RENDER_NATIVE, L"nativní", L"native")                                                                    \
     X(S_OSD_LOWRES_OFF, L"Nižší rozlišení renderu bylo odstraněno – v konzoli zadej mat_viewportscale 1",            \
       L"Lower render resolution was removed – type mat_viewportscale 1 in the console")                              \
     X(S_OSD_REPORT, L"Hlášení chyby uloženo vedle d3d9.dll: ", L"Bug report saved next to d3d9.dll: ")              \

@@ -30,8 +30,8 @@ layout(binding = 1) uniform sampler2D uColor;           // COLOR_IN (jen pro lad
 layout(set = 1, binding = 0, rg32f) uniform writeonly image2D uMV;
 layout(binding = 3, rgba8) uniform writeonly image2D uDebug;
 layout(binding = 9) uniform sampler2D uObj;             // OBJMV_IN (RGBA32F), cte se jen pri objMode != 0
-// Pocitadla MV objektu, na slot 6 poli po 64 kosich: prijato, odmitnuto hloubkou, validace pocet / soucet / maximum,
-// validace odmitnuto hloubkou
+// Pocitadla MV objektu, na slot 14 poli po 64 kosich: prijato, odmitnuto hloubkou, validace pocet / soucet / maximum,
+// validace odmitnuto hloubkou, 6 az 8 zbran v ruce (konec main), 11 az 13 light.comp
 layout(std430, binding = 10) buffer ObjStats { uint v[]; } st;
 // MASK_IN (maska proxy, src/reactive.inl): cte se jen s vmCheck bit 3 - zive obrazovky (RGBA = 1)
 layout(binding = 11) uniform sampler2D uMask;

@@ -277,7 +277,6 @@ static bool LatReadTs(LatSlot& s) {
         return false;
     }
     s.tsE = e;
-    if (s.begIssued) Tl_Add('G', s.n, b, e);
     if (g_lat.tsTicksPerMs > 0.0) Lc_GpuFrame(s.tSubmit, (double)e / g_lat.tsTicksPerMs, s.tDone);
     if (s.begIssued && e >= b) {
         g_latSt.gpuSum += (double)(e - b) / g_lat.tsTicksPerMs;
@@ -643,13 +642,10 @@ static void LatAfterPresent(HRESULT hr) {
             g_lat.D = std::min(dMax, std::max(0.0, g_lat.D));
             const bool slack = g_lat.D < 0.05 && (!waited || w < 0.5 * g_lat.margin);
             g_lat.slackBits = (g_lat.slackBits << 1) | (slack ? 1u : 0u);
-            // 2) spanek: dalsi snimek zacne co nejpozdeji. SampleSync: spi pumpa zprav hlavniho vlakna D ms od
-            //    odberu znacky tohoto snimku (pred odberem vstupu), vlakno renderu snimek hned uvolni.
+            // 2) spanek: dalsi snimek zacne co nejpozdeji
             if (g_lat.D > 0.0) {
-                if (!Ss_Delay(g_lat.D)) {
-                    LatSleepUntil(LatAddMs(now, g_lat.D));
-                    now = LatQpc();
-                }
+                LatSleepUntil(LatAddMs(now, g_lat.D));
+                now = LatQpc();
                 g_latSt.dSum += g_lat.D;
                 if (g_lat.D > g_latSt.dMax) g_latSt.dMax = g_lat.D;
             }

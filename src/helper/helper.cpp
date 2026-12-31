@@ -10,22 +10,13 @@
 //                HDR (linearize.comp sRGB -> RGBA16F, DLSS do RGBA16F, alpha.comp HDR_IN zpet do sRGB RGBA8
 //                pred RCAS), 1 s pevnou expozici 1.0, 2 s auto expozici DLSS, 3 navic s inverznim tone
 //                mappingem (presne invertovatelny jasovy Reinhard, [dlaa] ITMStrength) a auto expozici
-//                Hloubka DLSS (BmsdShared::depthMode, Alt+F5): 0 = DEPTH_IN primo, 1 = depthmin.comp R32F minimum
-//                okoli 3x3, 2 = R32F konstantni 1.0 (diagnostika); MV vzdy z puvodni hloubky
 //                Supersampling (BmsdShared::outScale, [upscale] OutputScale, Alt+F3): S > 1 = vstup W x H (beze
 //                zmeny), vystup DLSS round(W*S) x round(H*S) v rezimu podle pomeru (Quality, Balanced, ... - overeno
 //                NGX_DLSS_GET_OPTIMAL_SETTINGS), downsample.comp zmensi zpet na W x H (Lanczos-2, u HDR vcetne prevodu
 //                do sRGB, alfa z COLOR_IN), pak RCAS. Kdyz S nejde, bezi DLAA (S = 1) a duvod je v logu.
 //                Velikosti: g_w x g_h = sdilene obrazy = finalni obraz; g_inW x g_inH = vlastni vstupni obrazy
-//                (MV, linearni barva, hloubka R32F; vzdy = g_w x g_h); g_rW x g_rH = render = skutecny vstup DLSS
-//                (cast A = g_w x g_h); g_outW x g_outH = vystup DLSS. Obrazy velikosti vystupu vznikaji v CreateDlss.
-//                Cast B (od verze 10, BmsdShared::renderWidth/Height): hra kresli scenu mensi (mat_viewportscale)
-//                do leveho horniho rohu plnych cilu. Platny vstup je jen sub-rect g_rW x g_rH sdilenych obrazu:
-//                mv.comp a linearize.comp pocitaji jen v nem, DLSS dostane InRenderSubrectDimensions a rezim podle
-//                pomeru (Quality / Balanced / Performance), vystup je primo g_w x g_h (bez zmenseni; alfa a RCAS
-//                jako u DLAA, alfa se cte z COLOR_IN v meritku sub-rectu). Kdyz DLSS pro dany vstup nejde, neni to
-//                trvale selhani: helperRenderOk = 0, proxy most nespousti a obraz roztahne engine. Bez DLSS
-//                (kopie, selhane vyhodnoceni) helper sub-rect roztahne blitem (LINEAR), ladeni MV NEAREST.
+//                (MV, linearni barva, hloubka R32F) = vstup DLSS, vzdy = g_w x g_h; g_outW x g_outH = vystup DLSS.
+//                Obrazy velikosti vystupu vznikaji v CreateDlss.
 //   ladeni MV  - misto obrazu vizualizace motion vektoru (stejny shader)
 //   kopie, zrcadleni - test cesty tam a zpet (krok 3b)
 // Kdyz NGX/DLSS nejde pouzit, rezim DLAA jen kopiruje (hra bezi dal) a duvod je v logu
@@ -70,13 +61,9 @@
 #include "mv_comp.h"     // SPIR-V z src/helper/mv.comp (generuje build.ps1 pres glslang)
 #include "alpha_comp.h"  // SPIR-V z src/helper/alpha.comp
 #include "sharpen_comp.h"  // SPIR-V z src/helper/sharpen.comp (RCAS)
-#include "fgsharp_comp.h"  // SPIR-V z src/helper/fgsharp.comp (RCAS generovanych snimku FG)
 #include "fgvmdil_comp.h"  // SPIR-V z src/helper/fgvmdil.comp (okraj zbrane pro DLSS-G)
-#include "uialpha_comp.h"  // SPIR-V z src/helper/uialpha.comp (maska UI pro DLSS-G, v25u)
 #include "alpha_hdr_comp.h"  // SPIR-V z src/helper/alpha.comp s -DHDR_IN (linearni HDR -> sRGB + alfa)
 #include "linearize_comp.h"  // SPIR-V z src/helper/linearize.comp (sRGB -> linearni RGBA16F)
-#include "depthmin_weapon_comp.h"  // depthmin.comp WEAPON: min 3x3 bez pixelu zbrane v ruce ([dlaa] WeaponTrailFix)
-#include "depthmin_comp.h"   // SPIR-V z src/helper/depthmin.comp (hloubka pro DLSS: min 3x3 / konstanta)
 #include "reactive_comp.h"   // SPIR-V z src/helper/reactive.comp (maska reaktivity pro FSR / DLSS)
 #include "light_comp.h"      // SPIR-V z src/helper/light.comp (zmena osvetleni -> bez historie DLSS)
 #include "light2_comp.h"     // SPIR-V z src/helper/light2.comp (vystup DLSS zaostava za vstupem -> bez historie)
@@ -449,6 +436,7 @@ static struct {
     float reactiveScale = 1.0f;                    // [upscale] ReactiveScale: nasobek masky (max(RGB, A) * scale)
     float reactiveMax = 0.9f;                      // [upscale] ReactiveMax: strop hodnoty masky
     float particleReactive = 2.0f;               // [upscale] ParticleReactive: nasobek toho, co do masky pridaly castice
+    float scrollReactive = 0.4f;                 // [upscale] ScrollReactive: sila pro FSR na plochach s hodnotou BMSD_MASK_SCROLL; 1 = proxy je znaci hodnotou laseru
     bool reactiveFsr = true;                       // [upscale] ReactiveFsr: maska do FSR (reactive)
     bool reactiveTC = false;                       // [upscale] ReactiveTC: tataz maska i jako transparencyAndComposition
     bool liveScreens = true;                       // [upscale] LiveScreens (vychozi 1): obrazovky z masky proxy bez historie
@@ -465,6 +453,7 @@ static struct {
     float lightAlpha = 0.2f;                       // [dlaa] LightHistoryAlpha: vaha snimku ve stinove historii
     float lightMinMotion = 0.5f;                   // [dlaa] LightHistoryMinMotion: min. pohyb bloku v px / snimek
     float lightMaxArea = 30.0f;                    // [dlaa] LightHistoryMaxArea: % bloku v pohybu, nad tim nic
+    bool lightFlash = true;                        // [dlaa] LightFlashOnly: LightHistoryFix a LightDemod jen se svitici svitilnou; 0 = porad (1.4.5)
     float lightSteady = 0.25f;                     // [dlaa] LightHistorySteady: vaha snimku v prumeru rozdilu, 1 = znacit podle jedineho snimku
     int lightHoldMs = 1000;                        // [dlaa] LightHistoryHoldMs: metoda 1 bezi jeste tolik ms po pohybu
     bool lightDemod = true;                        // [dlaa] LightDemod: demodulace osvetleni (vstup / L, vystup * L)
@@ -477,8 +466,7 @@ static struct {
                                                    // kolem sebe (jinak lem kolem zbrane pri otaceni), 2 = a uvnitr zbrane L = uroven sceny
                                                    // (vychozi 0: prechod meni jas i ostrost DLSS na ~1-2 s, test sg7h)
     // [dlaa] WeaponTrailFix: pozadi, ktere se odkrylo zpod zbrane v ruce, dostane s DLSS MV mimo obraz (weapontrail.comp;
-    // otisky zbrane na zdi pri otaceni s presetem K). 0 = vypnuto, 1..4 = o kolik px masku zbrane rozsirit. Se zapnutou
-    // opravou se zbran nerozsiruje do pozadi ani v hloubce pro DLSS (DepthMode=1, depthmin.comp WEAPON).
+    // otisky zbrane na zdi pri otaceni s presetem K). 0 = vypnuto, 1..4 = o kolik px masku zbrane rozsirit.
     int weaponTrail = 4;
     bool weaponTrailAuto = true;                   // WeaponTrailFix=-1 (vychozi): 4 px, jen s presetem K
     int weaponTrailEdge = 3;                       // [dlaa] WeaponTrailEdge: pas 0..4 px kolem zbrane bez oznaceni (obrys)
@@ -603,6 +591,7 @@ static void LoadConfig() {
     g_cfg.reactiveScale = std::max(0.0f, IniFloat(L"ReactiveScale", 1.0f, L"upscale"));
     g_cfg.particleReactive = std::max(0.0f, IniFloat(L"ParticleReactive", 2.0f, L"upscale"));
     g_cfg.reactiveMax = std::min(1.0f, std::max(0.0f, IniFloat(L"ReactiveMax", 0.9f, L"upscale")));
+    g_cfg.scrollReactive = std::min(1.0f, std::max(0.0f, IniFloat(L"ScrollReactive", 0.4f, L"upscale")));
     g_cfg.reactiveFsr = wcstol(IniStr(L"upscale", L"ReactiveFsr", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.reactiveTC = wcstol(IniStr(L"upscale", L"ReactiveTC", L"0").c_str(), nullptr, 0) != 0;
     g_cfg.liveScreens = wcstol(IniStr(L"upscale", L"LiveScreens", L"1").c_str(), nullptr, 0) != 0;
@@ -636,10 +625,11 @@ static void LoadConfig() {
     g_cfg.demodGlobalMs = std::min(10000.0f, std::max(0.0f, IniFloat(L"LightDemodGlobalMs", 1000.0f)));
     g_cfg.demodWeapon = wcstol(IniStr(L"dlaa", L"LightDemodWeapon", L"2").c_str(), nullptr, 0);
     g_cfg.demodWeapon = std::min(2, std::max(0, g_cfg.demodWeapon));
+    g_cfg.lightFlash = IniFloat(L"LightFlashOnly", 1.0f) != 0.0f;
     g_cfg.lightSteady = std::min(1.0f, std::max(0.05f, IniFloat(L"LightHistorySteady", 0.25f)));
     g_cfg.lightHoldMs = std::min(60000, std::max(0, (int)IniFloat(L"LightHistoryHoldMs", 1000.0f)));
     g_cfg.dlssDtMs = std::min(1000.0f, std::max(0.0f, IniFloat(L"DlssFrameTimeMs", 0.0f, L"debug")));
-    Log("config [dlaa] LightHistoryMethod=2 (oboji: stinova historie + vystup DLSS proti vstupu) LightHistoryHoldMs=%d LightHistorySteady=%.2f", g_cfg.lightHoldMs, g_cfg.lightSteady);
+    Log("config [dlaa] LightHistoryMethod=2 (oboji: stinova historie + vystup DLSS proti vstupu) LightHistoryHoldMs=%d LightHistorySteady=%.2f LightFlashOnly=%d", g_cfg.lightHoldMs, g_cfg.lightSteady, (int)g_cfg.lightFlash);
     if (g_cfg.lightDemod && g_cfg.lightFix)
         Log("config [dlaa] LightDemod=1 LightDemodRadius=%d px LightDemodStrength=%.2f LightDemodMean=%d LightDemodGlobal=%.2f LightDemodGlobalMs=%.0f LightDemodWeapon=%d (demodulace osvetleni pro DLSS s LightHistoryFix; vstup HDR - InputMode 1 / 2, s K i LDR)",
             g_cfg.demodRadius * 8, g_cfg.demodStrength, (int)g_cfg.demodLinMean, g_cfg.demodGlobal, g_cfg.demodGlobalMs,
@@ -681,8 +671,9 @@ static void LoadConfig() {
         Log("config [upscale] ladeni masky: ReactiveDump=%d ReactiveDumpAfter=%d ReactiveDumpEvery=%d (rmdump_NN_*.bmp)",
             g_cfg.reactiveDump, g_cfg.reactiveDumpAfter, g_cfg.reactiveDumpEvery);
     Log("config [upscale] maska reaktivity: ReactiveScale=%g ReactiveMax=%g ReactiveFsr=%d ReactiveTC=%d "
-        "ParticleReactive=%g (zapina proxy: ParticleFix, ReactiveMask)",
-        g_cfg.reactiveScale, g_cfg.reactiveMax, (int)g_cfg.reactiveFsr, (int)g_cfg.reactiveTC, g_cfg.particleReactive);
+        "ParticleReactive=%g ScrollReactive=%g (zapina proxy: ParticleFix, ReactiveMask)",
+        g_cfg.reactiveScale, g_cfg.reactiveMax, (int)g_cfg.reactiveFsr, (int)g_cfg.reactiveTC, g_cfg.particleReactive,
+        g_cfg.scrollReactive);
     g_cfg.asyncCreate = (int)wcstol(IniStr(L"debug", L"AsyncCreate", L"3").c_str(), nullptr, 0) & 3;
     g_cfg.featureDelayMs =
         std::max(0, std::min(600000, (int)wcstol(IniStr(L"debug", L"FeatureDelayMs", L"0").c_str(), nullptr, 0)));
@@ -856,8 +847,6 @@ static VkPipeline g_sharpPipe;  // sharpen.comp (RCAS + alfa)
 static VkPipeline g_linPipe;       // linearize.comp (vstup HDR)
 static VkPipeline g_alphaHdrPipe;  // alpha.comp HDR_IN (vystup HDR -> sRGB + alfa)
 static bool g_hdrFmtOk;            // GPU umi RGBA16F storage+sampled a R16F sampled (vstup HDR)
-static VkPipeline g_depthPipe;     // depthmin.comp (hloubka pro DLSS, DepthMode 1 a 2)
-static bool g_depthFmtOk;          // GPU umi R32F storage+sampled a pipeline existuje
 static VkPipeline g_reactPipe;     // reactive.comp (maska reaktivity pro FSR / DLSS)
 static bool g_reactFmtOk;          // GPU umi R8 storage+sampled a pipeline existuje
 // downsample.comp (vystup DLSS velikosti vystupu -> W x H): [0] mala dlazdice (MAX_SRC=26, S <= kDownSmallMax),
@@ -904,18 +893,13 @@ static OwnImg g_expImg;     // expozice 1x1 R16F = 1.0 (Guide 3.9), trvale v SHA
 static bool g_hdrImgOk;
 const VkFormat kHdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 const VkFormat kExpFormat = VK_FORMAT_R16_SFLOAT;  // Guide 3.9: cte se jen prvni kanal, doporuceno R16F
-// Hloubka pro DLSS (DepthMode 1, 2): vytvari se v CreateSized (kdyz GPU umi R32F), rusi v DestroySized
-// (reimport, zmena rozliseni, konec). Kazdy snimek z UNDEFINED -> GENERAL (zapis) -> SHADER_READ_ONLY (DLSS).
-static OwnImg g_depthImg;  // R32F (binding 7)
-static bool g_depthImgOk;
-static bool g_depthPending, g_reactPending;  // obraz se vytvori az pri prvnim pouziti (EnsureDepthImg / EnsureReactImg)
+static bool g_reactPending;  // obraz se vytvori az pri prvnim pouziti (EnsureReactImg)
 // Maska reaktivity (od verze 14): R8 velikosti vstupu (binding 12) z MASK_IN (binding 11, layout GENERAL). Vytvari se
 // v CreateSized, rusi v DestroySized; kazdy snimek s maskou UNDEFINED -> GENERAL (reactive.comp) -> SHADER_READ_ONLY.
 static OwnImg g_reactImg;
 static bool g_reactImgOk;
 static VkImageView g_maskInView;
 const VkFormat kReactFormat = VK_FORMAT_R8_UNORM;
-const VkFormat kDepthFormat = VK_FORMAT_R32_SFLOAT;
 // Format sdileneho DEPTH_IN (hloubka sceny tak, jak ji vytvoril DXVK): D24_UNORM_S8_UINT na NVIDIA a Intelu,
 // D32_SFLOAT_S8_UINT na AMD. Bere se z BmsdImage::format pri importu; vsechny pohledy, NGX, FSR a snapshot hloubky FG
 // pouzivaji tento format (aspekt hloubky, shadery ctou 0 = near, 1 = far v obou).
@@ -938,11 +922,7 @@ static NVSDK_NGX_Handle* g_dlss;
 static float g_outScaleReq = 1.0f;       // pozadavek tak, jak prisel (potvrzuje se presne tato hodnota)
 static float g_outScale = 1.0f;          // S, se kterym feature bezi (1 = DLAA nebo fallback)
 static uint32_t g_inW, g_inH;            // vlastni vstupni obrazy (MV, linearni barva, hloubka R32F) = g_w x g_h
-static uint32_t g_rW, g_rH;              // render = skutecny vstup DLSS: sub-rect od (0, 0); cast A = g_w x g_h
-static uint32_t g_rReqW, g_rReqH;        // pozadavek proxy tak, jak prisel (potvrzuje se presne tato hodnota)
-static bool g_subFailPending;            // cast B: vyhodnoceni selhalo, po snimku feature uvolnit (helperRenderOk = 0)
-static bool g_subScaleLogged;            // cast B: pozadovane S > 1 se nepouziva (zalogovano jednou)
-static bool g_blitLinearOk;              // BGRA8 jde blitovat s LINEAR (roztazeni sub-rectu bez DLSS v casti B)
+static uint32_t g_rReqW, g_rReqH;        // velikost vstupu od proxy (vzdy cely obraz, jen se potvrzuje)
 // Nahrada vyhodnoceni behem tvorby na pozadi (CreateSkipEval): vstup upscaleru blitem do jeho vystupniho obrazu
 // ([0] LDR: BGRA8 COLOR_IN -> RGBA8, [1] HDR: RGBA16F -> RGBA16F). Bez podpory blitu se nenahrazuje (jako v121c).
 static bool g_skipBlitOk[2], g_skipLinear[2];
@@ -976,7 +956,7 @@ static void SkipRunIdleCheck() {
     if (!g_skipRun.on || g_upCreating[0].load() || g_upCreating[1].load()) return;
     if ((MsNow() - g_skipRun.last) * g_msK > 250.0) SkipRunEnd("tvorba skoncila, dalsi snimek mostu zatim neprisel");
 }
-static uint32_t g_outW, g_outH;          // vystup DLSS; = g_w x g_h pri S = 1 (cast A i B)
+static uint32_t g_outW, g_outH;          // vystup DLSS; = g_w x g_h pri S = 1
 static int32_t g_perfQuality = -1;       // NVSDK_NGX_PerfQuality_Value feature, -1 = zadna
 static bool g_upFailPending;             // vyhodnoceni pri S > 1 selhalo: po snimku spadnout na S = 1
 static uint32_t g_dlssPreset;            // preset, se kterym byla vytvorena (nebo naposledy pozadovana) feature
@@ -985,6 +965,10 @@ static uint32_t g_dlssInputMode;         // inputMode od proxy, naposledy zpraco
 // ostatni hodnoty bez ohledu na preset. Preset se meni za behu z menu, proto po snimcich.
 static bool DlssPresetIsK() {
     return g_dlssPreset == (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K || (g_dlssPreset == 0 && g_cfg.autoPresetK);
+}
+// Svitilna sviti (maskFlags bit 2 od proxy, i par snimku po zhasnuti). Kdyz ji proxy neumi poznat (bit 1), vzdy ano.
+static bool FlashLit() {
+    return !(g_sh->maskFlags & 2u) || (g_sh->maskFlags & 4u);
 }
 static bool LightFixActive() {
     if (!g_cfg.lightFix) return false;
@@ -999,7 +983,7 @@ static uint32_t ResolveInput(uint32_t im, uint32_t preset) {
     return im == BMSD_INPUT_LDR && k && g_scIn && g_cfg.lightFix && g_cfg.lightDemod ? (uint32_t)BMSD_INPUT_HDR : im;
 }
 // Feature K se vstupem LDR, ale cestou pres obrazy RGBA16F: LightDemod deli a nasobi v linearnim svetle, DLSS mezi tim
-// dostane hodnoty v krivce sRGB (pc.enc v linearize.comp / alpha.comp). Jen S = 1, cast A; jinak obycejny vstup LDR.
+// dostane hodnoty v krivce sRGB (pc.enc v linearize.comp / alpha.comp). Jen S = 1; jinak obycejny vstup LDR.
 static bool g_encPath;
 static int g_lightFixLogged = -1;        // posledni zalogovany stav LightFixActive (auto: zmena presetu)
 static uint32_t g_hdrMode;               // vstup, se kterym feature skutecne bezi (BMSD_INPUT_*; LDR pri fallbacku)
@@ -1009,9 +993,7 @@ static LARGE_INTEGER g_lastEvalTime, g_qpf;
 static unsigned g_dlaaFrames;
 static unsigned g_cuts;                  // pocet detekovanych strihu kamery
 static float g_loggedSharpness = -1.0f, g_loggedSignX, g_loggedSignY;  // naposledy zalogovane hodnoty
-static uint32_t g_loggedDepthMode = UINT32_MAX;  // naposledy zalogovany depthMode od proxy
 static int g_loggedMask;  // naposledy zalogovany stav masky reaktivity (0 = zatim nic)
-static uint32_t g_lastDepthMode;                 // hloubka DLSS v minulem snimku (zmena -> reset historie)
 static uint32_t g_loggedDownFilter = UINT32_MAX; // naposledy zalogovany filtr zmenseni od proxy (Alt+F1)
 static uint32_t g_lastPhases, g_lastPhasesAuto;  // fazi jitteru v minulem snimku (zmena -> log a reset historie)
 static bool g_fatal;                             // GPU nedobehla / ztracena: helper konci (proxy most vypne)
@@ -1031,14 +1013,14 @@ static PfnFfxConfigure g_ffxConfigure;   // frame generation (fg.inl) a FsrShadi
 static bool g_ffxTried;                  // nacteni ffx API pro upscaler uz probehlo (uspech = g_ffxUpOk)
 static bool g_ffxUpOk;                   // loader nacten a ffx API nabizi aspon jednu verzi upscaleru
 static bool g_fsrBroken;                 // FSR trvale nedostupne (duvod v logu)
-static bool g_fsrFailPending;            // vyhodnoceni FSR selhalo (S = 1, cast A): po snimku uvolnit, prejit na DLSS
+static bool g_fsrFailPending;            // vyhodnoceni FSR selhalo (S = 1): po snimku uvolnit, prejit na DLSS
 // Selhani vyhodnoceni FSR neni hned trvale (S5): FSR se vynecha jen do dalsi zmeny od proxy (upscaler / preset /
 // vstup / S / render, RecreateDlss); trvale (g_fsrBroken) az po kFsrMaxEvalFails selhanich bez uspesneho snimku mezi.
 static const int kFsrMaxEvalFails = 3;
 static int g_fsrEvalFails;               // selhani vyhodnoceni FSR za sebou (uspesny snimek FSR nuluje)
 static bool g_fsrSuspended;              // FSR docasne vynechano (do dalsi zmeny od proxy)
 static bool g_fsrNonLinFlags;            // kontext FSR ma vstup oznaceny jako sRGB (NON_LINEAR_COLORSPACE, S4)
-static bool g_dlssFailPending;           // vyhodnoceni DLSS selhalo (S = 1, cast A): po snimku uvolnit, zkusit FSR (D1)
+static bool g_dlssFailPending;           // vyhodnoceni DLSS selhalo (S = 1): po snimku uvolnit, zkusit FSR (D1)
 static ffxContext g_fsr;                 // FSR kontext (nullptr = zadny)
 static uint64_t g_fsrVersionId;          // ffxOverrideVersion ([upscale] FsrVersion), 0 = vyber ffx API
 static uint64_t g_fsr31Id;               // nejnovejsi verze "3.1.x" z nabidky ffx API (zaloha, kdyz vychozi nejde)
@@ -1099,7 +1081,6 @@ static VkPipeline g_light2Pipe, g_light2ScPipe;
 // (vazba 23). Bez volby se nevytvari nic (ani vazba a pipeline). Statistika slotu: pole 13, [10] = oznacene pixely,
 // [11] = pixely pasu u zbrane s MV zbrane.
 static VkPipeline g_wtPipe;
-static VkPipeline g_depthWtPipe;  // depthmin.comp WEAPON: min 3x3 bez pixelu zbrane v ruce (DepthMode=1 se zapnutou opravou)
 // WeaponTrailFix v tomto snimku: -1 (auto) jen s presetem K, stejne jako LightFixActive
 static bool WeaponTrailActive() { return g_cfg.weaponTrail && (!g_cfg.weaponTrailAuto || DlssPresetIsK()); }
 static int g_wtLogged = -1;       // posledni zalogovany stav WeaponTrailActive (auto: zmena presetu)
@@ -1202,12 +1183,6 @@ static VkResult WaitFenceLong(VkFence f, uint64_t limitNs, const char* what) {
     Log("%s: GPU %s po %.1f s (VkResult %d)", what, r == VK_SUCCESS ? "dobehla" : "NEDOBEHLA",
         (GetTickCount64() - t0) / 1000.0, (int)r);
     return r;
-}
-
-// Hloubka DLSS (BMSD_DEPTH_*), stejne nazvy jako v logu proxy
-static const char* DepthName(uint32_t m) {
-    static const char* names[BMSD_DEPTH_COUNT] = {"puvodni", "min 3x3", "konstantni (test)"};
-    return m < BMSD_DEPTH_COUNT ? names[m] : "?";
 }
 
 // Rezim DLSS (NVSDK_NGX_PerfQuality_Value), stejne nazvy jako v logu proxy
@@ -1596,14 +1571,12 @@ static bool InitCompute() {
         Log("CHYBA: GPU nepodporuje potrebne formaty (RG32F/RGBA8 storage, D24S8 nebo D32S8 a RGBA32F sampled)");
         return false;
     }
-    g_blitLinearOk = FormatHas(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-                                                             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
     {  // nahrada vyhodnoceni behem tvorby na pozadi (CreateSkipEval): blit vstupu do vystupu upscaleru
         const VkFormatFeatureFlags SRC = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT,
                                    DST = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         g_skipBlitOk[0] = FormatHas(VK_FORMAT_B8G8R8A8_UNORM, SRC) && FormatHas(kOutFormat, DST);
         g_skipBlitOk[1] = FormatHas(kHdrFormat, SRC | DST);
-        g_skipLinear[0] = g_blitLinearOk;
+        g_skipLinear[0] = FormatHas(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         g_skipLinear[1] = FormatHas(kHdrFormat, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         if (!g_skipBlitOk[0] || !g_skipBlitOk[1])
             Log("WARN: blit BGRA8 -> RGBA8 (%s) / RGBA16F (%s) nejde - behem tvorby na pozadi se DLSS / FSR nenahrazuje "
@@ -1618,22 +1591,20 @@ static bool InitCompute() {
     if (vk.vkCreateSampler(g_dev, &sci, nullptr, &g_sampler) != VK_SUCCESS) return false;
 
     // Vazby 5 a 6 (RGBA16F pro vstup HDR) se zapisuji az v EnsureHdr; shadery mv/alpha/sharpen je
-    // nepouzivaji, takze nezapsane (nebo po DestroyHdr neplatne) vazby jim nevadi. Totez vazba 7 (R32F hloubka
-    // pro DLSS, zapisuje CreateSized jen pri podpore R32F; cte ji jen depthmin.comp) a vazba 8 (vystup DLSS RGBA8
+    // nepouzivaji, takze nezapsane (nebo po DestroyHdr neplatne) vazby jim nevadi. Totez vazba 8 (vystup DLSS RGBA8
     // velikosti vystupu pri S > 1, zapisuje EnsureBig; cte ji jen downsample.comp bez HDR_IN).
     // Vazby 9 (OBJMV_IN, zapisuje CreateSized) a 10 (pocitadla MV objektu, zapsana niz) cte jen mv.comp.
     // Vazby 11 (MASK_IN) a 12 (maska R8) zapisuje CreateSized, cte / pise jen reactive.comp.
     // Vazby 15 a 16 (pole 2, stav bloku pro LightHistoryFix) a 17 (jas bloku) zapisuje EnsureLightImg, pouziva jen
     // light.comp.
     // Vazba 23 (pole 2, WeaponTrailFix) jen se zapnutou volbou: zapisuje EnsureWeaponTrailImg, pouziva weapontrail.comp.
-    VkDescriptorSetLayoutBinding b[21] = {
+    VkDescriptorSetLayoutBinding b[20] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
         {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1649,7 +1620,7 @@ static bool InitCompute() {
         {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
     VkDescriptorSetLayoutCreateInfo dlci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
-                                            g_cfg.weaponTrail ? 21u : 20u, b};
+                                            g_cfg.weaponTrail ? 20u : 19u, b};
     if (vk.vkCreateDescriptorSetLayout(g_dev, &dlci, nullptr, &g_dsl) != VK_SUCCESS) return false;
     const VkDescriptorSetLayoutBinding bMv = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     const VkDescriptorSetLayoutCreateInfo dlciMv = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1,
@@ -1688,15 +1659,6 @@ static bool InitCompute() {
                !makePipe(kAlphaHdrCompSpv, sizeof kAlphaHdrCompSpv, &g_alphaHdrPipe)) {
         g_hdrFmtOk = false;
         Log("WARN: shadery pro vstup HDR nejdou vytvorit - InputMode 1, 2, 3 pobezi jako 0 (LDR)");
-    }
-
-    // Hloubka pro DLSS (DepthMode 1, 2): bez podpory R32F storage+sampled nebo shaderu jen puvodni hloubka.
-    g_depthFmtOk = FormatHas(kDepthFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-    if (!g_depthFmtOk) {
-        Log("WARN: GPU nepodporuje R32F storage/sampled - hloubka DLSS (DepthMode 1, 2) pobezi jako 0 (puvodni)");
-    } else if (!makePipe(kDepthMinCompSpv, sizeof kDepthMinCompSpv, &g_depthPipe)) {
-        g_depthFmtOk = false;
-        Log("WARN: shader depthmin.comp nejde vytvorit - DepthMode 1, 2 pobezi jako 0 (puvodni)");
     }
 
     // Maska reaktivity: bez podpory R8 storage+sampled nebo shaderu bez masky (FSR / DLSS jako ve verzi 13)
@@ -1741,15 +1703,11 @@ static bool InitCompute() {
         g_wtPipeOk = FormatHas(kReactFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
                      makePipe(kWeaponTrailCompSpv, sizeof kWeaponTrailCompSpv, &g_wtPipe);
         if (!g_wtPipeOk) Log("WARN: shader weapontrail.comp nebo obraz R8 nejde - WeaponTrailFix nepobezi");
-        else if (g_depthFmtOk && !makePipe(kDepthMinWeaponCompSpv, sizeof kDepthMinWeaponCompSpv, &g_depthWtPipe)) {
-            g_depthWtPipe = VK_NULL_HANDLE;
-            Log("WARN: shader depthmin.comp (bez zbrane) nejde vytvorit - DepthMode=1 rozsiri do pozadi i zbran");
-        }
     }
 
     // (+ 2 a 2 + 1: vazby 15, 16 a 17, LightHistoryFix; + 2 a 2 + 1: vazby 18, 19 a 20, metoda 1)
     VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + 2 + 2},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 7 + 4 + 2 + 1 + 2 + 1 + 2 + (g_cfg.weaponTrail ? 2u : 0u)},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6 + 4 + 2 + 1 + 2 + 1 + 2 + (g_cfg.weaponTrail ? 2u : 0u)},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     // 1 hlavni set + set 1 (MV) pro g_mvImg a 3 snapshoty FG
     VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 5, 3, ps};
@@ -1785,9 +1743,9 @@ static bool InitCompute() {
         vk.vkUpdateDescriptorSets(g_dev, 1, &bw, 0, nullptr);
     }
     Log("compute shadery pripraveny (motion vektory %u B, alfa %u B, RCAS %u B SPIR-V; vstup HDR RGBA16F: %s; "
-        "hloubka DLSS R32F: %s; supersampling: %s)",
+        "supersampling: %s)",
         (unsigned)sizeof kMvCompSpv, (unsigned)sizeof kAlphaCompSpv, (unsigned)sizeof kSharpenCompSpv,
-        g_hdrFmtOk ? "ano" : "ne", g_depthFmtOk ? "ano" : "ne", g_upOk ? "ano" : "ne");
+        g_hdrFmtOk ? "ano" : "ne", g_upOk ? "ano" : "ne");
     return true;
 }
 
@@ -2057,7 +2015,7 @@ static void DestroySized() {
     ReleaseFsr();
     DestroyHdr();
     DestroyBig();
-    for (OwnImg* o : {&g_mvImg, &g_outImg, &g_sharpImg, &g_depthImg, &g_reactImg,
+    for (OwnImg* o : {&g_mvImg, &g_outImg, &g_sharpImg, &g_reactImg,
                       &g_lightImg[0], &g_lightImg[1], &g_lightBlkImg, &g_light2Img[0], &g_light2Img[1], &g_light2BlkImg,
                       &g_demImg[0], &g_demImg[1], &g_wtImg[0], &g_wtImg[1]})
         DestroyOwn(*o);
@@ -2067,7 +2025,6 @@ static void DestroySized() {
     g_light2Ok = g_light2Valid = false;  // vazby 18 az 20 taky
     g_wtOk = g_wtValid = false;          // vazba 23 taky
     StabViewsGone();
-    g_depthImgOk = false;  // vazba 7 ted ukazuje na zruseny pohled; depthmin.comp bez g_depthImgOk nebezi
     g_reactImgOk = false;  // vazby 11 a 12 taky
     if (g_maskInView) vk.vkDestroyImageView(g_dev, g_maskInView, nullptr);
     g_maskInView = VK_NULL_HANDLE;
@@ -2193,9 +2150,7 @@ static bool CreateSized() {
     vk.vkUpdateDescriptorSets(g_dev, 1, &ow, 0, nullptr);
     g_ownOk = true;
 
-    // Hloubka pro DLSS (DepthMode 1, 2) a maska reaktivity: az pri prvnim pouziti (EnsureDepthImg / EnsureReactImg
-    // v ProcessFrame) - vychozi nastaveni je nepouziva (1440p: ~18 MB VRAM)
-    g_depthPending = g_depthFmtOk;
+    // Maska reaktivity: az pri prvnim pouziti (EnsureReactImg v ProcessFrame)
     g_reactPending = g_reactFmtOk;
     g_lightPending = g_lightPipeOk && g_cfg.lightFix != 0;
     g_light2Pending = g_light2PipeOk && g_cfg.lightFix != 0;
@@ -2314,23 +2269,6 @@ static void EnsureLightImg() {
     Log("LightHistoryFix: 3 obrazy RGBA16F %ux%u (bloky 8x8 px: 2x stav, jas bloku) vytvoreny", gw, gh);
 }
 
-// Hloubka pro DLSS (DepthMode 1, 2), R32F velikosti vstupu; nefatalni - bez ni jen DepthMode 0. Volat jen s GPU
-// v klidu (meni descriptor set).
-static void EnsureDepthImg() {
-    g_depthPending = false;
-    if (MakeOwnImage(g_depthImg, kDepthFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, g_inW, g_inH)) {
-        VkDescriptorImageInfo di = {VK_NULL_HANDLE, g_depthImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet dw = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_descSet, 7, 0, 1,
-                                   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di};
-        vk.vkUpdateDescriptorSets(g_dev, 1, &dw, 0, nullptr);
-        g_depthImgOk = true;
-        Log("obraz R32F pro hloubku DLSS vytvoren (%ux%u)", g_inW, g_inH);
-    } else {
-        DestroyOwn(g_depthImg);
-        Log("WARN: obraz R32F pro hloubku DLSS nejde vytvorit - DepthMode 1, 2 pobezi jako 0 (puvodni)");
-    }
-}
-
 // Maska reaktivity (R8 velikosti vstupu + pohled na MASK_IN); nefatalni - bez ni FSR / DLSS bez masky. GPU v klidu.
 static void EnsureReactImg() {
     g_reactPending = false;
@@ -2416,8 +2354,7 @@ static bool EnsureHdr(uint32_t outW, uint32_t outH) {
     // nahrada vyhodnoceni behem tvorby na pozadi: vstup -> vystup blitem (CreateSkipEval)
     const VkImageUsageFlags skipSrc = g_skipBlitOk[1] ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u;
     const VkImageUsageFlags skipDst = g_skipBlitOk[1] ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u;
-    // (vstup i DST: v casti B se pred blitem kopiruje okraj sub-rectu o texel dal)
-    if (!MakeOwnImage(g_linImg, kHdrFormat, hdrUsage | skipSrc | skipDst, g_inW, g_inH) ||
+    if (!MakeOwnImage(g_linImg, kHdrFormat, hdrUsage | skipSrc, g_inW, g_inH) ||
         !MakeOwnImage(g_hdrOutImg, kHdrFormat, hdrUsage | skipDst, outW, outH) ||
         !MakeOwnImage(g_expImg, kExpFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1, 1)) {
         DestroyHdr();
@@ -2507,7 +2444,6 @@ static void LogVram(const char* when) {
 // Mereni GPU casu (casova razitka)
 // ---------------------------------------------------------------------------
 // Precte vysledky slotu s (volat az kdyz je jeho fence signalizovana).
-static void TlAdd(char t, uint64_t id, uint64_t a, uint64_t b);  // fg.inl (ladici casova osa GPU)
 static void CollectTimestamps(int s) {
     const uint32_t m = g_tsMask[s];
     g_tsMask[s] = 0;
@@ -2539,7 +2475,6 @@ static void CollectTimestamps(int s) {
                 prev = i;
             }
         const double tot = seg(kTsStart, kTsEnd);
-        TlAdd('S', 0, t[kTsStart], t[kTsEnd]);
         g_profMs[6] += tot;
         g_profMax = std::max(g_profMax, tot);
         ++g_profN;
@@ -2731,14 +2666,9 @@ static void TimingFlush(bool force) {
     if (g_tsN) {
         char down[48] = "-";
         if (g_tsNDown) snprintf(down, sizeof down, "%.2f ms", g_tsDownMs / g_tsNDown);
-        if (g_rW != g_w || g_rH != g_h)
-            Log("%s: %.2f ms, downsample: %s, S=%s (cast B: vstup %ux%u -> vystup %ux%u, %s, snimku %u)",
-                g_upActive == BMSD_UPSCALER_FSR ? "fsr" : "dlss", g_tsDlssMs / g_tsN, down, ScaleStr(g_outScale).c_str(), g_rW, g_rH, g_outW, g_outH,
-                PerfName(g_perfQuality), g_tsN);
-        else
-            Log("%s: %.2f ms, downsample: %s, S=%s (vystup %ux%u, %s, snimku %u)",
-                g_upActive == BMSD_UPSCALER_FSR ? "fsr" : "dlss", g_tsDlssMs / g_tsN, down,
-                ScaleStr(g_outScale).c_str(), g_outW, g_outH, PerfName(g_perfQuality), g_tsN);
+        Log("%s: %.2f ms, downsample: %s, S=%s (vystup %ux%u, %s, snimku %u)",
+            g_upActive == BMSD_UPSCALER_FSR ? "fsr" : "dlss", g_tsDlssMs / g_tsN, down,
+            ScaleStr(g_outScale).c_str(), g_outW, g_outH, PerfName(g_perfQuality), g_tsN);
     }
     if (g_profN) {
         const double f = 1.0 / g_profN;
@@ -2820,8 +2750,7 @@ static NVSDK_NGX_Result GetOptimalSettings(NVSDK_NGX_Parameter* p, unsigned outW
     return r;
 }
 
-// Vyber rezimu DLSS pro vystup outW x outH a vstup (render) g_rW x g_rH, kdyz se lisi: supersampling S > 1 (vstup
-// W x H, vetsi vystup) nebo cast B (mensi vstup, vystup W x H). NGX_DLSS_GET_OPTIMAL_SETTINGS vraci
+// Vyber rezimu DLSS pro vystup outW x outH vetsi nez vstup g_w x g_h (S > 1). NGX_DLSS_GET_OPTIMAL_SETTINGS vraci
 // pro kazdy rezim optimalni vstup a povoleny rozsah [min, max] (Guide 3.2.2, vcetne mezi); vstup mimo rozsah by
 // vyhodnoceni odmitlo (FAIL_InvalidParameter). Z rezimu, jejichz rozsah vstup obsahuje, vyhraje ten s optimalnim
 // vstupem nejblize nasemu (tedy podle pomeru). Vysledek pro stejne rozmery se pamatuje (log jen jednou).
@@ -2830,15 +2759,15 @@ static bool PickPerfQuality(uint32_t outW, uint32_t outH, int32_t* perf, std::st
     static bool s_ok;
     static int32_t s_perf;
     static std::string s_why;
-    if (outW == s_outW && outH == s_outH && g_rW == s_inW && g_rH == s_inH) {
+    if (outW == s_outW && outH == s_outH && g_w == s_inW && g_h == s_inH) {
         *perf = s_perf;
         *why = s_why;
         return s_ok;
     }
     s_outW = outW;
     s_outH = outH;
-    s_inW = g_rW;
-    s_inH = g_rH;
+    s_inW = g_w;
+    s_inH = g_h;
     s_ok = false;
     s_perf = -1;
     s_why.clear();
@@ -2847,7 +2776,7 @@ static bool PickPerfQuality(uint32_t outW, uint32_t outH, int32_t* perf, std::st
         NVSDK_NGX_PerfQuality_Value_MaxQuality, NVSDK_NGX_PerfQuality_Value_Balanced,
         NVSDK_NGX_PerfQuality_Value_MaxPerf, NVSDK_NGX_PerfQuality_Value_UltraPerformance,
         NVSDK_NGX_PerfQuality_Value_UltraQuality};
-    Log("rezimy DLSS pro vystup %ux%u (vstup %ux%u, NGX_DLSS_GET_OPTIMAL_SETTINGS):", outW, outH, g_rW, g_rH);
+    Log("rezimy DLSS pro vystup %ux%u (vstup %ux%u, NGX_DLSS_GET_OPTIMAL_SETTINGS):", outW, outH, g_w, g_h);
     uint64_t best = UINT64_MAX;
     for (NVSDK_NGX_PerfQuality_Value m : kModes) {
         unsigned optW = 0, optH = 0, maxW = 0, maxH = 0, minW = 0, minH = 0;
@@ -2862,12 +2791,12 @@ static bool PickPerfQuality(uint32_t outW, uint32_t outH, int32_t* perf, std::st
             Log("  %-17s: nedostupny (0x0)", PerfName(m));
             continue;
         }
-        const bool fits = minW <= g_rW && g_rW <= maxW && minH <= g_rH && g_rH <= maxH;
+        const bool fits = minW <= g_w && g_w <= maxW && minH <= g_h && g_h <= maxH;
         Log("  %-17s: optimalni %ux%u (%.3f), rozsah %ux%u .. %ux%u -> vstup %s", PerfName(m), optW, optH,
             (double)optW / outW, minW, minH, maxW, maxH, fits ? "ano" : "mimo rozsah");
         if (!fits) continue;
-        const uint64_t dist = (uint64_t)std::abs((int64_t)optW - (int64_t)g_rW) +
-                              (uint64_t)std::abs((int64_t)optH - (int64_t)g_rH);
+        const uint64_t dist = (uint64_t)std::abs((int64_t)optW - (int64_t)g_w) +
+                              (uint64_t)std::abs((int64_t)optH - (int64_t)g_h);
         if (dist < best) {
             best = dist;
             s_perf = m;
@@ -2877,7 +2806,7 @@ static bool PickPerfQuality(uint32_t outW, uint32_t outH, int32_t* perf, std::st
     if (s_ok)
         Log("  -> rezim %s", PerfName(s_perf));
     else
-        s_why = "zadny rezim DLSS nebere vstup " + std::to_string(g_rW) + "x" + std::to_string(g_rH) +
+        s_why = "zadny rezim DLSS nebere vstup " + std::to_string(g_w) + "x" + std::to_string(g_h) +
                 " pro vystup " + std::to_string(outW) + "x" + std::to_string(outH);
     *perf = s_perf;
     *why = s_why;
@@ -2891,29 +2820,6 @@ static const char* const kPresetHints[] = {
     NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
     NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
     NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality};
-
-// Pozadavek proxy na render (vstup DLSS, BmsdShared::renderWidth/Height): 0 nebo hodnota mimo sdileny obraz = cely
-// obraz (cast A). Vola se po importu (g_w x g_h zname) a pri zmene pozadavku.
-static void SetRender(uint32_t rw, uint32_t rh) {
-    g_rReqW = rw;
-    g_rReqH = rh;
-    g_rW = rw && rw < g_w ? rw : g_w;
-    g_rH = rh && rh < g_h ? rh : g_h;
-}
-
-// Cast B: DLSS pro vstup g_rW x g_rH nejde (zadny rezim, vytvoreni feature, vyhodnoceni). Neni to trvale selhani
-// (g_dlaaBroken ani dlaaStatus se nemeni): helper hlasi helperRenderOk = 0, proxy v casti B most nespousti a obraz
-// roztahne engine. Novy pokus pri dalsi zmene renderu (take presetu nebo vstupu) a pri reimportu.
-static void SubFail(const char* fmt, ...) {
-    char buf[200], msg[256];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    snprintf(msg, sizeof msg, "cast B: DLSS pro vstup %ux%u nebezi: %s", g_rW, g_rH, buf);
-    Log("%s - obraz roztahne engine (novy pokus pri zmene renderu)", msg);
-    SetHelperMsg(msg);
-}
 
 // ---------------------------------------------------------------------------
 // Tvorba DLSS feature / FSR kontextu na pozadi (pracovni vlakno). Prvni vytvoreni varianty (preset, vstup LDR / HDR,
@@ -3089,15 +2995,11 @@ static void AsyncDrop(const char* why) {
     if (!strncmp(g_sh->helperMsg, "tvorba na pozadi:", 17)) SetHelperMsg("");  // hlaska z AsyncStart uz neplati
 }
 
-// DLSS feature: vstup (render) g_rW x g_rH, vystup podle tryScale (1 = vystup W x H; S > 1 = vystup
-// round(W*S) x round(H*S)). Rezim: vstup = vystup -> DLAA, jinak podle pomeru (PickPerfQuality): S > 1 v casti A,
-// mensi render v casti B. Dva nezavisle priznaky (viz docs\advokat-upscaling-B2.md, D2): "up" (vystup != finalni
-// obraz) zapina obrazy velikosti vystupu a zmenseni, "modeUp" (vstup != vystup) jen vyber rezimu - cast B pri S = 1
-// tak jde vetvi DLAA (alfa / RCAS) bez zmenseni. V casti B se nesupersampluje (S se bere jako 1).
-// Vola se pri importu, zmene presetu, vstupu, S nebo renderu (proxy ceka, frameValue = 0) a pri fallbacku po selhanem
-// vyhodnoceni; GPU nic nezpracovava. Obrazy velikosti vystupu (g_hdrOutImg, g_bigImg) si prizpusobi samo. Kdyz S > 1
-// nejde (zadny rezim, obraz, vytvoreni), bezi S = 1: DLSS nedostupne (g_dlaaBroken; docasne DlssTempFail, trvale
-// DlaaFail) je jen kdyz selze S = 1 s plnym vstupem. Selhani v casti B se resi zvlast (SubFail).
+// DLSS feature: vstup W x H, vystup podle tryScale (1 = W x H, DLAA; S > 1 = round(W*S) x round(H*S), rezim podle
+// pomeru, PickPerfQuality). Vola se pri importu, zmene presetu, vstupu nebo S (proxy ceka, frameValue = 0) a pri fallbacku
+// po selhanem vyhodnoceni; GPU nic nezpracovava. Obrazy velikosti vystupu (g_hdrOutImg, g_bigImg) si prizpusobi samo.
+// Kdyz S > 1 nejde (zadny rezim, obraz, vytvoreni), bezi S = 1: DLSS nedostupne (g_dlaaBroken; docasne DlssTempFail,
+// trvale DlaaFail) je jen kdyz selze S = 1.
 static void CreateDlss(float tryScale) {
     // g_dlssPreset a g_dlssInputMode (pozadavek) nastavil CreateUpscaler
     g_hdrMode = BMSD_INPUT_LDR;
@@ -3107,16 +3009,13 @@ static void CreateDlss(float tryScale) {
     g_outH = g_h;
     g_perfQuality = -1;
     if (!g_ngxParams || g_dlaaBroken) return;
-    const bool sub = g_rW != g_w || g_rH != g_h;  // cast B
     if (!g_ownOk) {
-        if (sub) return SubFail("chybi compute shader nebo vlastni obrazy (viz vyse)");  // netrvale, viz SubFail
         if (!g_computeOk || !FormatHas(g_depthFmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
             return DlaaFail("chybi compute shader nebo vlastni obrazy (viz vyse)");
         return DlssTempFail("chybi vlastni obrazy (viz vyse)");
     }
-    if (g_rW < 32 || g_rH < 32) {
-        if (sub) return SubFail("vstup je pro DLSS moc maly");
-        DlaaFail("rozliseni %ux%u je pro DLSS moc male", g_rW, g_rH);
+    if (g_w < 32 || g_h < 32) {
+        DlaaFail("rozliseni %ux%u je pro DLSS moc male", g_w, g_h);
         g_dlssTemp = true;  // bez casovace: znovu az pri importu (jine rozliseni) nebo zmene v menu
         return;
     }
@@ -3131,17 +3030,6 @@ static void CreateDlss(float tryScale) {
         upWhy = "chybi shader zmenseni (viz vyse)";
         scale = 1.0f;
     }
-    if (sub && scale > 1.0f) {
-        // Cast B je kvuli uspore: supersampling by ji snedl (cena DLSS roste s vystupem). Pozadavek zustava
-        // potvrzeny a plati zase pri plnem renderu.
-        if (!g_subScaleLogged) {
-            g_subScaleLogged = true;
-            Log("cast B: OutputScale %sx se pri zmensenem renderu nepouziva (vystup DLSS = %ux%u), plati zase pri "
-                "plnem renderu",
-                ScaleStr(scale).c_str(), g_w, g_h);
-        }
-        scale = 1.0f;
-    }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     double adoptMs = -1.0;  // >= 0: feature prevzata z tvorby na pozadi (doba tvorby na pracovnim vlakne)
@@ -3151,13 +3039,11 @@ static void CreateDlss(float tryScale) {
     int32_t perf = NVSDK_NGX_PerfQuality_Value_DLAA;
     const bool testFail = !g_job.dlss && DlssTestCreateFail();
     for (;;) {
-        const bool up = scale > 1.0f;   // vystup DLSS != finalni obraz: obrazy velikosti vystupu + zmenseni
-        const bool modeUp = up || sub;  // vstup != vystup: rezim podle pomeru misto DLAA
+        const bool up = scale > 1.0f;  // vystup DLSS != finalni obraz: obrazy velikosti vystupu + zmenseni
         outW = g_w;
         outH = g_h;
         perf = NVSDK_NGX_PerfQuality_Value_DLAA;
         if (up) {
-            // vystup vztazeny k finalnimu obrazu (W x H = sdilene obrazy), v casti A = vstup
             outW = (uint32_t)lround((double)g_w * scale);
             outH = (uint32_t)lround((double)g_h * scale);
             if (outW > 16384 || outH > 16384) {
@@ -3166,8 +3052,7 @@ static void CreateDlss(float tryScale) {
                 continue;
             }
         }
-        if (modeUp && !PickPerfQuality(outW, outH, &perf, &upWhy)) {
-            if (!up) return SubFail("%s", upWhy.c_str());  // cast B (S = 1): bez DLSS, roztahne engine
+        if (up && !PickPerfQuality(outW, outH, &perf, &upWhy)) {
             scale = 1.0f;
             continue;
         }
@@ -3175,7 +3060,7 @@ static void CreateDlss(float tryScale) {
         // neni): jinak by po selhani S > 1 (casto nedostatek VRAM) RGBA8 / RGBA16F vystupu S > 1 drzely pamet i pri
         // pokusu o S = 1 a fallback by zbytecne koncil trvalou ztratou DLSS. RGBA8 jen pro S > 1 se vstupem LDR
         // (selze-li HDR, EnsureBig ho vytvori), RGBA16F jen se vstupem HDR (EnsureHdr ho pri jine velikosti vytvori znovu).
-        enc = wantMode == BMSD_INPUT_LDR && !g_scIn && !up && !sub && DlssPresetIsK() && LightFixActive() && g_cfg.lightDemod &&
+        enc = wantMode == BMSD_INPUT_LDR && !g_scIn && !up && DlssPresetIsK() && LightFixActive() && g_cfg.lightDemod &&
               g_demPipeOk && g_hdrFmtOk;
         if (!(up && !FpPath(wantMode))) DestroyBig();
         if (!FpPath(wantMode) && !enc) DestroyHdr();
@@ -3190,8 +3075,8 @@ static void CreateDlss(float tryScale) {
             Log("vstup DLSS: %s nejde - pouzivam LDR", InputName(mode));
             mode = BMSD_INPUT_LDR;
         }
-        // Preset 0 (vychozi): K i pro Performance / Ultra Performance (SDK by dal M / L - se supersamplem 2x / 3x a
-        // v usporne casti B ploty blikaji vic, viz README). [dlaa] AutoPresetK=0 = vychozi SDK.
+        // Preset 0 (vychozi): K i pro Performance / Ultra Performance (SDK by dal M / L - se supersamplem 2x / 3x
+        // ploty blikaji vic, viz README). [dlaa] AutoPresetK=0 = vychozi SDK.
         const uint32_t presetHint =
             g_dlssPreset ? g_dlssPreset : g_cfg.autoPresetK ? (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K : 0u;
         for (const char* h : kPresetHints) NVSDK_NGX_Parameter_SetUI(g_ngxParams, h, presetHint);
@@ -3199,8 +3084,8 @@ static void CreateDlss(float tryScale) {
         cp = {};
         // Vstup = skutecny (a nejvetsi) vstup, i kdyz optimalni vstup rezimu je jiny: lezi v povolenem rozsahu
         // (PickPerfQuality) a presety L/M alokuji podle rozmeru pri vytvoreni (Guide 3.2.2.1, bod 3).
-        cp.Feature.InWidth = g_rW;
-        cp.Feature.InHeight = g_rH;
+        cp.Feature.InWidth = g_w;
+        cp.Feature.InHeight = g_h;
         cp.Feature.InTargetWidth = outW;
         cp.Feature.InTargetHeight = outH;
         cp.Feature.InPerfQualityValue = (NVSDK_NGX_PerfQuality_Value)perf;
@@ -3249,14 +3134,11 @@ static void CreateDlss(float tryScale) {
         if (!up) {
             DestroyBig();  // DLSS nebezi: obrazy velikosti vystupu nedrzet
             DestroyHdr();
-            if (sub)  // cast B: netrvale (zadne DlaaFail), viz SubFail
-                return SubFail("vytvoreni DLSS feature (%s) -> %ux%u selhalo: %s", PerfName(perf), outW, outH,
-                               NgxStr(r).c_str());
-            if (NgxFinal(r)) return DlaaFail("vytvoreni DLSS feature %ux%u selhalo: %s", g_rW, g_rH, NgxStr(r).c_str());
-            return DlssTempFail("vytvoreni DLSS feature %ux%u selhalo: %s", g_rW, g_rH, NgxStr(r).c_str());
+            if (NgxFinal(r)) return DlaaFail("vytvoreni DLSS feature %ux%u selhalo: %s", g_w, g_h, NgxStr(r).c_str());
+            return DlssTempFail("vytvoreni DLSS feature %ux%u selhalo: %s", g_w, g_h, NgxStr(r).c_str());
         }
-        upWhy = std::string("vytvoreni DLSS feature (") + PerfName(perf) + ") " + std::to_string(g_rW) + "x" +
-                std::to_string(g_rH) + " -> " + std::to_string(outW) + "x" + std::to_string(outH) +
+        upWhy = std::string("vytvoreni DLSS feature (") + PerfName(perf) + ") " + std::to_string(g_w) + "x" +
+                std::to_string(g_h) + " -> " + std::to_string(outW) + "x" + std::to_string(outH) +
                 " selhalo: " + NgxStr(r);
         Log("%s", upWhy.c_str());
         scale = 1.0f;
@@ -3275,7 +3157,6 @@ static void CreateDlss(float tryScale) {
         ReleaseDlss();
         DestroyBig();
         DestroyHdr();
-        if (sub) return SubFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);  // netrvale, viz SubFail
         if (vr == VK_ERROR_DEVICE_LOST) return DlaaFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);
         return DlssTempFail("odeslani prikazu pro vytvoreni DLSS selhalo (%d)", vr);
     }
@@ -3295,16 +3176,13 @@ static void CreateDlss(float tryScale) {
     char adoptNote[80] = "";  // feature z pracovniho vlakna: cas = jen prevzeti, tvorba zvlast
     if (adoptMs >= 0.0) snprintf(adoptNote, sizeof adoptNote, " (prevzata z tvorby na pozadi, tvorba %.0f ms)", adoptMs);
     if (scale > 1.0f)
-        Log("DLSS feature (%s) vytvorena: vstup %ux%u -> vystup %ux%u, flags 0x%X, %.0f ms%s", PerfName(perf), g_rW,
-            g_rH, outW, outH, (unsigned)cp.InFeatureCreateFlags, ms, adoptNote);
-    else if (sub)
-        Log("DLSS feature (%s) vytvorena: vstup %ux%u (sub-rect %ux%u) -> vystup %ux%u, flags 0x%X, %.0f ms%s",
-            PerfName(perf), g_rW, g_rH, g_w, g_h, outW, outH, (unsigned)cp.InFeatureCreateFlags, ms, adoptNote);
+        Log("DLSS feature (%s) vytvorena: vstup %ux%u -> vystup %ux%u, flags 0x%X, %.0f ms%s", PerfName(perf), g_w,
+            g_h, outW, outH, (unsigned)cp.InFeatureCreateFlags, ms, adoptNote);
     else
-        Log("DLSS feature (DLAA) vytvorena: %ux%u, flags 0x%X, %.0f ms%s", g_rW, g_rH,
+        Log("DLSS feature (DLAA) vytvorena: %ux%u, flags 0x%X, %.0f ms%s", g_w, g_h,
             (unsigned)cp.InFeatureCreateFlags, ms, adoptNote);
     Log("vystup DLSS: %ux%u (%sx, %s)", outW, outH, ScaleStr(scale).c_str(), PerfName(perf));
-    if (reqScale > 1.0f && scale == 1.0f && !sub) {
+    if (reqScale > 1.0f && scale == 1.0f) {
         char msg[256];
         snprintf(msg, sizeof msg, "vystup DLSS %sx nejde: %s - bezi 1.0x (DLAA)", ScaleStr(reqScale).c_str(),
                  upWhy.c_str());
@@ -3336,8 +3214,6 @@ static void CreateDlss(float tryScale) {
         g_dlssVersion = LoadedNgxVersion(L"nvngx_dlss.dll", L"dlss", "DLSS");
         Log("DLSS verze: %s", g_dlssVersion.empty() ? "nezjistena" : g_dlssVersion.c_str());
     }
-    // zprava o drivejsim (netrvalem) selhani v casti B uz neplati
-    if (!strncmp(g_sh->helperMsg, "cast B:", 7)) SetHelperMsg("");
     MemoryBarrier();
     g_sh->dlaaStatus = 1;
 }
@@ -3610,8 +3486,8 @@ static const char* FsrModeName(int32_t perf) {
     return perf == NVSDK_NGX_PerfQuality_Value_DLAA ? "Native AA" : PerfName(perf);
 }
 
-// FSR kontext: vstup (render) g_rW x g_rH, vystup podle tryScale - stejna pravidla jako CreateDlss (S > 1 jen v casti A,
-// v casti B vystup W x H; kdyz S > 1 nejde, bezi 1.0x). FSR nema pevne rezimy: bere libovolny pomer 1.0 az 3.0
+// FSR kontext: vstup W x H, vystup podle tryScale - stejna pravidla jako CreateDlss (kdyz S > 1 nejde, bezi 1.0x).
+// FSR nema pevne rezimy: bere libovolny pomer 1.0 az 3.0
 // (Native AA = 1.0, Quality 1.5, Balanced 1.7, ...). GPU nic nezpracovava, zadna feature ani kontext neexistuje.
 // false = FSR pro tuto konfiguraci nejde (trvale jen kdyz LoadFfx nastavilo g_fsrBroken).
 static bool CreateFsr(float tryScale) {
@@ -3622,26 +3498,19 @@ static bool CreateFsr(float tryScale) {
     g_outH = g_h;
     g_perfQuality = -1;
     if (!LoadFfx()) return false;
-    const bool sub = g_rW != g_w || g_rH != g_h;
     if (!g_ownOk) return Log("FSR: chybi compute shader nebo vlastni obrazy (viz vyse)"), false;
-    if (g_rW < 32 || g_rH < 32) return Log("FSR: vstup %ux%u je moc maly", g_rW, g_rH), false;
+    if (g_w < 32 || g_h < 32) return Log("FSR: vstup %ux%u je moc maly", g_w, g_h), false;
     // Vstup FSR nezavisi na InputMode (Alt+Insert, ladeni DLSS): harness (test fsr hdr) - LDR (sRGB tak, jak je) je
     // nejblize referenci (26,4 dB), linearni vstup 20,1 dB (presvetlene hrany), inverzni tone mapping (InputMode 3)
     // s HDR 14,1 dB (auto expozice FSR rusi kompresi ITM, tenke svetle cary tloustnou). [upscale] FsrInput=1 =
     // linearni vstup (jako InputMode 2) pro pokusy.
     const uint32_t wantMode = g_cfg.fsrLinear ? BMSD_INPUT_HDR_AUTO : BMSD_INPUT_LDR;
-    const float reqScale = SanitizeScale(g_rW == g_w && g_rH == g_h ? tryScale : 1.0f);
+    const float reqScale = SanitizeScale(tryScale);
     float scale = reqScale;
     std::string upWhy;
     if (scale > 1.0f && !g_upOk) {
         upWhy = "chybi shader zmenseni (viz vyse)";
         scale = 1.0f;
-    }
-    if (sub && SanitizeScale(tryScale) > 1.0f && !g_subScaleLogged) {
-        g_subScaleLogged = true;
-        Log("cast B: OutputScale %sx se pri zmensenem renderu nepouziva (vystup FSR = %ux%u), plati zase pri plnem "
-            "renderu",
-            ScaleStr(SanitizeScale(tryScale)).c_str(), g_w, g_h);
     }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
@@ -3653,10 +3522,10 @@ static bool CreateFsr(float tryScale) {
         const bool up = scale > 1.0f;
         outW = up ? (uint32_t)lround((double)g_w * scale) : g_w;
         outH = up ? (uint32_t)lround((double)g_h * scale) : g_h;
-        ratio = std::max((double)outW / g_rW, (double)outH / g_rH);
+        ratio = std::max((double)outW / g_w, (double)outH / g_h);
         if (outW > 16384 || outH > 16384 || ratio > 3.0001) {  // FSR: nejvyse Ultra Performance (3.0x)
             char b[128];
-            snprintf(b, sizeof b, "vstup %ux%u -> vystup %ux%u (pomer %.3f) FSR neumi (max 3.0)", g_rW, g_rH, outW,
+            snprintf(b, sizeof b, "vstup %ux%u -> vystup %ux%u (pomer %.3f) FSR neumi (max 3.0)", g_w, g_h, outW,
                      outH, ratio);
             upWhy = b;
             if (up) {
@@ -3700,7 +3569,7 @@ static bool CreateFsr(float tryScale) {
         ffxCreateContextDescUpscale cd = {};
         cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         cd.flags = flags;
-        cd.maxRenderSize = {g_rW, g_rH};
+        cd.maxRenderSize = {g_w, g_h};
         cd.maxUpscaleSize = {outW, outH};
         cd.fpMessage = FfxMsg;
         cd.header.pNext = &ver.header;
@@ -3709,7 +3578,7 @@ static bool CreateFsr(float tryScale) {
         g_fsr = nullptr;
         double preMs = 0.0;
         bool pre31 = false;
-        if (AsyncTakeFsr(flags, g_rW, g_rH, outW, outH, &g_fsr, &pre31, &preMs)) {
+        if (AsyncTakeFsr(flags, g_w, g_h, outW, outH, &g_fsr, &pre31, &preMs)) {
             used31 = pre31;  // hotovy kontext z pracovniho vlakna (stejne parametry, stejna volba verze)
             adoptMs = preMs;
             break;
@@ -3733,7 +3602,7 @@ static bool CreateFsr(float tryScale) {
         if (r == FFX_API_RETURN_OK && g_fsr) break;
         g_fsr = nullptr;
         char b[160];
-        snprintf(b, sizeof b, "ffxCreateContext (vstup %ux%u -> vystup %ux%u, flags 0x%X) selhal: kod %u", g_rW, g_rH,
+        snprintf(b, sizeof b, "ffxCreateContext (vstup %ux%u -> vystup %ux%u, flags 0x%X) selhal: kod %u", g_w, g_h,
                  outW, outH, flags, (unsigned)r);
         Log("FSR: %s", b);
         if (up) {
@@ -3767,8 +3636,8 @@ static bool CreateFsr(float tryScale) {
         used31 ? "zaloha 3.1 - verze od ffx API nesla" : !g_fsrVersionId ? "vybrala ffx API" : "[upscale] FsrVersion");
     char adoptNote[80] = "";
     if (adoptMs >= 0.0) snprintf(adoptNote, sizeof adoptNote, " (prevzaty z tvorby na pozadi, tvorba %.0f ms)", adoptMs);
-    Log("FSR kontext (%s) vytvoren: vstup %ux%u%s -> vystup %ux%u, flags 0x%X, %.0f ms%s", FsrModeName(g_perfQuality),
-        g_rW, g_rH, sub ? " (sub-rect, cast B)" : "", outW, outH, flags,
+    Log("FSR kontext (%s) vytvoren: vstup %ux%u -> vystup %ux%u, flags 0x%X, %.0f ms%s", FsrModeName(g_perfQuality),
+        g_w, g_h, outW, outH, flags,
         (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpf.QuadPart, adoptNote);
     Log("vystup FSR: %ux%u (%sx, %s, pomer %.3f)", outW, outH, ScaleStr(scale).c_str(), FsrModeName(g_perfQuality),
         ratio);
@@ -3786,7 +3655,6 @@ static bool CreateFsr(float tryScale) {
     else
         Log("vstup FSR: LDR (sRGB) - linearni vstup nejde (viz vyse)");
     LogVram("po vytvoreni FSR kontextu");
-    if (!strncmp(g_sh->helperMsg, "cast B:", 7)) SetHelperMsg("");
     MemoryBarrier();
     g_sh->dlaaStatus = 1;
     return true;
@@ -3802,8 +3670,7 @@ static void NoUpscaler(const char* msg) {
 
 // Upscaler podle pozadavku proxy (BmsdShared::upscaler): vytvori DLSS feature nebo FSR kontext. Poradi pri selhani:
 // pozadovany -> DLSS -> FSR. Z DLSS se na FSR prechazi jen kdyz je DLSS nedostupne (g_dlaaBroken: trvale, napr. GPU
-// bez DLSS, nebo do dalsiho pokusu); netrvale selhani DLSS (cast B, SubFail) zustava jako dosud (proxy nic nedela,
-// roztahuje engine).
+// bez DLSS, nebo do dalsiho pokusu).
 // XeSS zatim neni (bere se jako nedostupny). Vola se misto CreateDlss: import, zmena presetu / vstupu / S / renderu /
 // upscaleru, fallback po selhanem vyhodnoceni. GPU nic nezpracovava, zadna feature ani kontext neexistuje.
 // fixed = pozadavek prijaty drive (vymena po tvorbe na pozadi); nullptr = aktualni pozadavek ze sdilene pameti.
@@ -3848,11 +3715,11 @@ static void CreateUpscalerImpl(float tryScale, const UpReq* fixed) {
     for (int i = 0; i < n && g_upActive == BMSD_UPSCALER_OFF; ++i) {
         if (order[i] == BMSD_UPSCALER_DLSS) {
             CreateDlss(tryScale);  // pri trvale nedostupnem DLSS hned konci
+            if (g_fatal) return;   // GPU nedobehla a novy prikazovy buffer nejde: helper konci, FSR uz nezkouset
             if (g_dlss) {
                 g_upActive = BMSD_UPSCALER_DLSS;
                 break;
             }
-            if (!g_dlaaBroken && g_ngxParams) break;  // netrvale selhani (cast B) - dalsi upscaler nezkouset
         } else if (!g_fsrBroken && !g_fsrSuspended && CreateFsr(tryScale)) {
             g_upActive = BMSD_UPSCALER_FSR;
         }
@@ -3878,10 +3745,9 @@ static void CreateUpscalerImpl(float tryScale, const UpReq* fixed) {
         SetHelperMsg(msg);
         return;
     }
-    // Nic nebezi. DLSS pouzitelne = netrvale selhani v casti B: dlaaStatus zustava, helperRenderOk = 0 (engine).
+    // Nic nebezi.
     DestroyBig();
     DestroyHdr();
-    if (!g_dlaaBroken && g_ngxParams) return;
     char msg[256];
     snprintf(msg, sizeof msg, "zadny upscaler nejde (pozadovano %s; duvody v bms_dlss_helper.log) - most jen kopiruje",
              UpscalerName(req));
@@ -4119,14 +3985,13 @@ static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
     else if (req == BMSD_UPSCALER_AUTO && (dlssOk || fsrOk)) j.kind = dlssOk ? BMSD_UPSCALER_DLSS : BMSD_UPSCALER_FSR;
     else return false;
     if (!(g_cfg.asyncCreate & (j.kind == BMSD_UPSCALER_DLSS ? 1 : 2))) return false;
-    if (g_rW < 32 || g_rH < 32) return false;
-    const bool sub = g_rW != g_w || g_rH != g_h;
+    if (g_w < 32 || g_h < 32) return false;
     char b[200];
     if (j.kind == BMSD_UPSCALER_DLSS) {
         const uint32_t wantMode = ResolveInput(rq.inputMode < BMSD_INPUT_COUNT ? rq.inputMode : BMSD_INPUT_LDR, rq.preset);
         if (wantMode != BMSD_INPUT_LDR && !g_hdrFmtOk) return false;  // obvykla tvorba prejde na LDR (s logem)
         float scale = SanitizeScale(rq.outScale);
-        if (scale > 1.0f && (!g_upOk || sub)) scale = 1.0f;  // jako CreateDlss: bez shaderu zmenseni / cast B
+        if (scale > 1.0f && !g_upOk) scale = 1.0f;  // jako CreateDlss: bez shaderu zmenseni
         uint32_t outW = g_w, outH = g_h;
         int32_t perf = NVSDK_NGX_PerfQuality_Value_DLAA;
         std::string why;
@@ -4143,8 +4008,7 @@ static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
                     continue;
                 }
             }
-            if ((up || sub) && !PickPerfQuality(outW, outH, &perf, &why)) {
-                if (!up) return false;  // cast B bez rezimu: SubFail udela obvykla cesta
+            if (up && !PickPerfQuality(outW, outH, &perf, &why)) {
                 scale = 1.0f;
                 continue;
             }
@@ -4152,8 +4016,8 @@ static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
         }
         j.presetHint = rq.preset ? rq.preset : g_cfg.autoPresetK ? (uint32_t)NVSDK_NGX_DLSS_Hint_Render_Preset_K : 0u;
         j.cp = {};
-        j.cp.Feature.InWidth = g_rW;
-        j.cp.Feature.InHeight = g_rH;
+        j.cp.Feature.InWidth = g_w;
+        j.cp.Feature.InHeight = g_h;
         j.cp.Feature.InTargetWidth = outW;
         j.cp.Feature.InTargetHeight = outH;
         j.cp.Feature.InPerfQualityValue = (NVSDK_NGX_PerfQuality_Value)perf;
@@ -4162,12 +4026,12 @@ static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
         if (wantMode == BMSD_INPUT_HDR_AUTO || wantMode == BMSD_INPUT_HDR_ITM)
             j.cp.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
         snprintf(b, sizeof b, "DLSS feature (%s) vstup %ux%u -> vystup %ux%u, flags 0x%X, preset %s", PerfName(perf),
-                 g_rW, g_rH, outW, outH, (unsigned)j.cp.InFeatureCreateFlags, PresetName(j.presetHint).c_str());
+                 g_w, g_h, outW, outH, (unsigned)j.cp.InFeatureCreateFlags, PresetName(j.presetHint).c_str());
     } else {
         if (!LoadFfx()) return false;  // FSR nedostupne (log a helperMsg uz zapsal LoadFfx)
         const uint32_t wantMode = g_cfg.fsrLinear ? BMSD_INPUT_HDR_AUTO : BMSD_INPUT_LDR;
         if (wantMode != BMSD_INPUT_LDR && !g_hdrFmtOk) return false;
-        float scale = SanitizeScale(sub ? 1.0f : rq.outScale);
+        float scale = SanitizeScale(rq.outScale);
         if (scale > 1.0f && !g_upOk) scale = 1.0f;
         uint32_t outW = g_w, outH = g_h;
         double ratio = 1.0;
@@ -4175,7 +4039,7 @@ static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
             const bool up = scale > 1.0f;
             outW = up ? (uint32_t)lround((double)g_w * scale) : g_w;
             outH = up ? (uint32_t)lround((double)g_h * scale) : g_h;
-            ratio = std::max((double)outW / g_rW, (double)outH / g_rH);
+            ratio = std::max((double)outW / g_w, (double)outH / g_h);
             if (outW > 16384 || outH > 16384 || ratio > 3.0001) {
                 if (!up) return false;
                 scale = 1.0f;
@@ -4186,12 +4050,12 @@ static bool AsyncPlan(const UpReq& rq, AsyncJob& j) {
         j.fsrFlags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
         if (wantMode == BMSD_INPUT_LDR && g_cfg.fsrNonLinear) j.fsrFlags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
         if (g_cfg.fsrDebug) j.fsrFlags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
-        j.fsrRW = g_rW;
-        j.fsrRH = g_rH;
+        j.fsrRW = g_w;
+        j.fsrRH = g_h;
         j.fsrOutW = outW;
         j.fsrOutH = outH;
         snprintf(b, sizeof b, "FSR kontext (%s) vstup %ux%u -> vystup %ux%u, flags 0x%X",
-                 FsrModeName(PerfFromRatio(ratio)), g_rW, g_rH, outW, outH, j.fsrFlags);
+                 FsrModeName(PerfFromRatio(ratio)), g_w, g_h, outW, outH, j.fsrFlags);
     }
     j.what = b;
     return true;
@@ -4474,16 +4338,16 @@ static bool AsyncApply() {
     return true;
 }
 
-// Proxy zmenila preset (Alt+F9), vstup DLSS (Alt+Insert), vystup DLSS (Alt+F3), render (cast B, zmena
-// mat_viewportscale) nebo upscaler (menu, od verze 11): pockat na GPU, uvolnit feature / kontext a vytvorit znovu
-// (obrazy velikosti vystupu si CreateDlss / CreateFsr prizpusobi, deskriptory prepise). Zmena renderu nic neimportuje
-// ani nevytvari vlastni obrazy (vsechny W x H). Bez zmeny renderu a s bezicim upscalerem se nova feature / kontext
-// tvori na pozadi (AsyncStart) a vymeni az po dokonceni (AsyncApply); zmena renderu zustava na hlavnim vlakne.
+// Proxy zmenila preset (Alt+F9), vstup DLSS (Alt+Insert), vystup DLSS (Alt+F3) nebo upscaler (menu, od verze 11):
+// pockat na GPU, uvolnit feature / kontext a vytvorit znovu (obrazy velikosti vystupu si CreateDlss / CreateFsr
+// prizpusobi, deskriptory prepise). S bezicim upscalerem se nova feature / kontext tvori na pozadi (AsyncStart) a
+// vymeni az po dokonceni (AsyncApply).
 static void RecreateDlss() {
     BusyScope busy;
     const uint32_t p = g_sh->preset, im = g_sh->inputMode;
     const float os = g_sh->outScale;
-    const uint32_t rw = g_sh->renderWidth, rh = g_sh->renderHeight;
+    g_rReqW = g_sh->renderWidth;
+    g_rReqH = g_sh->renderHeight;
     const uint32_t ups = g_sh->upscaler, upv = g_sh->upscalerValid;
     if (g_fsrSuspended) {  // S5: po docasnem selhani FSR zkusit znovu pri kazde zmene od proxy (menu, klavesy)
         g_fsrSuspended = false;
@@ -4494,26 +4358,17 @@ static void RecreateDlss() {
     if (g_sh->upscaler != g_upReqRaw || g_sh->upscalerValid != g_upReqValid)
         Log("zmena upscaleru: %s -> %s (bezel %s)", g_upReqValid ? UpscalerName(g_upReqRaw) : "DLSS (bez volby)",
             g_sh->upscalerValid ? UpscalerName(g_sh->upscaler) : "DLSS (bez volby)", UpscalerName(g_upActive));
-    // Novy render plati az po vypsani casu dosavadni feature (TimingCollectAll pise i dosavadni render)
-    auto applyRender = [&]() {
-        if (rw == g_rReqW && rh == g_rReqH) return;
-        const uint32_t ow = g_rW, oh = g_rH;
-        SetRender(rw, rh);
-        Log("zmena renderu (vstup DLSS): %ux%u -> %ux%u v obrazech %ux%u%s", ow, oh, g_rW, g_rH, g_w, g_h,
-            g_rW != g_w || g_rH != g_h ? " (cast B)" : "");
-    };
     if (p != g_dlssPreset) Log("zmena presetu: %s -> %s", PresetName(g_dlssPreset).c_str(), PresetName(p).c_str());
     if (im != g_dlssInputMode) Log("zmena vstupu DLSS: %s -> %s", InputName(g_dlssInputMode), InputName(im));
     if (os != g_outScaleReq)
         Log("zmena vystupu DLSS: pozadovano %sx -> %sx", ScaleStr(SanitizeScale(g_outScaleReq)).c_str(),
             ScaleStr(SanitizeScale(os)).c_str());
     g_outScaleReq = os;
-    // Tvorba na pozadi (render beze zmeny): bezi-li uz, novy pozadavek jen prijmout (potvrzeni pro proxy) - po jejim
+    // Tvorba na pozadi: bezi-li uz, novy pozadavek jen prijmout (potvrzeni pro proxy) - po jejim
     // dokonceni ho vyridi AsyncApply (vysledek zahodi a tvori pro posledni pozadavek). Jinak ji zkusit spustit:
     // dosavadni feature / kontext bezi dal, vymena az po dokonceni.
-    const UpReq rq = {p, im, ups, upv, os, rw, rh};
-    const bool renderSame = rw == g_rReqW && rh == g_rReqH;
-    if (renderSame && g_job.state != ASYNC_IDLE) {
+    const UpReq rq = {p, im, ups, upv, os, g_rReqW, g_rReqH};
+    if (g_job.state != ASYNC_IDLE) {
         g_dlssPreset = p;
         g_dlssInputMode = im;
         g_upReqRaw = ups;
@@ -4522,19 +4377,15 @@ static void RecreateDlss() {
             g_job.state == ASYNC_RUNNING ? "bezi" : "ceka na vymenu", (GetTickCount64() - g_job.t0) / 1000.0);
         return;
     }
-    AsyncSettle("zmena renderu");  // render se meni hned: nejdriv tvorbu na pozadi dokoncit (vysledek pak nesedi)
-    if (renderSame && AsyncStart(rq)) return;
-    // Bez vlastnich obrazu (nebo jeste pred importem) - jen zapamatovat; CreateUpscaler jen ohlasi selhani podle casti
-    // (A trvale, B SubFail), GPU nic nedela. Jinak (i bez feature po selhani v casti B nebo pri trvale nedostupnem
-    // DLSS - muze jit FSR) se zkousi znovu.
+    if (AsyncStart(rq)) return;
+    // Bez vlastnich obrazu (nebo jeste pred importem) - jen zapamatovat; CreateUpscaler jen ohlasi selhani, GPU nic
+    // nedela. Jinak (i pri trvale nedostupnem DLSS - muze jit FSR) se zkousi znovu.
     if (!g_dlss && !g_fsr && !g_ownOk) {
-        applyRender();
         CreateUpscaler(g_outScaleReq);
         return;
     }
     if (!DrainGpu("zmena feature DLSS")) return;
     TimingCollectAll();  // casy patri jeste k dosavadni feature
-    applyRender();
     ReleaseDlss();
     ReleaseFsr();
     CreateUpscaler(g_outScaleReq);
@@ -4582,22 +4433,7 @@ static void FallbackToNative() {
     if (g_dlss || g_fsr) SetHelperMsg(msg);
 }
 
-// Cast B: vyhodnoceni DLSS selhalo (ProcessFrame, snimek uz odesel roztazeny blitem): feature uvolnit, dal bez DLSS
-// (helperRenderOk = 0 -> proxy most nespousti, roztahuje engine). Neni trvale, viz SubFail.
-static void SubEvalFail() {
-    BusyScope busy;
-    AsyncSettle("cast B bez DLSS");
-    AsyncDrop("cast B bez DLSS");  // novy pokus az pri dalsi zmene renderu (SubFail)
-    if (!DrainGpu("cast B bez DLSS")) return;
-    TimingCollectAll();
-    ReleaseDlss();
-    ReleaseFsr();
-    DestroyHdr();  // RGBA16F vstupu HDR nedrzet (CreateDlss je pri dalsim pokusu vytvori znovu)
-    g_perfQuality = -1;
-    SubFail("vyhodnoceni %s selhalo (viz vyse)", g_upActive == BMSD_UPSCALER_FSR ? "FSR" : "DLSS");
-}
-
-// Vyhodnoceni FSR selhalo (S = 1, cast A; snimek uz odesel jako kopie): FSR uvolnit a zkusit dalsi upscaler (DLSS).
+// Vyhodnoceni FSR selhalo (S = 1; snimek uz odesel jako kopie): FSR uvolnit a zkusit dalsi upscaler (DLSS).
 // Netrvale (S5): prechodny nedostatek pameti nebo deskriptoru nesmi FSR vypnout do restartu hry (na AMD by pak
 // nebezel zadny upscaler). FSR se zkusi znovu pri dalsi zmene od proxy (RecreateDlss); trvale vypnuti az po
 // kFsrMaxEvalFails selhanich za sebou.
@@ -4622,7 +4458,7 @@ static void FsrEvalFail() {
     CreateUpscaler(g_outScaleReq);
 }
 
-// Vyhodnoceni DLSS selhalo trikrat za sebou (S = 1, cast A; snimek uz odesel jako kopie, DlssTempFail uz DLSS vypnul
+// Vyhodnoceni DLSS selhalo trikrat za sebou (S = 1; snimek uz odesel jako kopie, DlssTempFail uz DLSS vypnul
 // a naplanoval novy pokus): feature uvolnit (nedrzet VRAM) a zkusit FSR, symetricky s FsrEvalFail (D1). CreateUpscaler
 // pri g_dlaaBroken DLSS preskoci.
 static void DlssEvalFail() {
@@ -4724,11 +4560,9 @@ static bool ImportResources() {
     }
     g_inW = g_w;  // vlastni vstupni obrazy (MV, linearni barva, hloubka R32F) maji vzdy plnou velikost
     g_inH = g_h;
-    // Render (vstup DLSS): cast A = cely sdileny obraz, cast B = sub-rect. Proxy ho zapisuje pred generation,
-    // feature tak vznikne rovnou s nim.
-    SetRender(g_sh->renderWidth, g_sh->renderHeight);
+    g_rReqW = g_sh->renderWidth;
+    g_rReqH = g_sh->renderHeight;
     Log("obrazy importovany: %ux%u (generace %d)", g_w, g_h, g_sh->generation);
-    if (g_rW != g_w || g_rH != g_h) Log("render (vstup DLSS): %ux%u v obrazech %ux%u (cast B)", g_rW, g_rH, g_w, g_h);
 
     // Nefatalni: bez nich jen nejde DLAA a ladeni MV. S posila proxy spolu s novymi zdroji (pred generation),
     // feature tak vznikne rovnou s aktualnim S.
@@ -4861,7 +4695,7 @@ struct DownPush {  // musi odpovidat bloku push_constant v downsample.comp (std4
 static_assert(sizeof(DownPush) == 20, "DownPush");
 
 // Push konstanty alpha.comp (a = k inverzniho tone mappingu, jen HDR_IN) a sharpen.comp (a = con): std430 float na
-// offsetu 0, vec2 na offsetu 8. scale = velikost vstupu (sub-rect COLOR_IN) / velikost vystupu: odkud cist alfu.
+// offsetu 0, vec2 na offsetu 8. scale = velikost vstupu / velikost obrazu, odkud cist alfu (vzdy 1).
 struct AlphaPush {
     float a;
     float pad;
@@ -4923,7 +4757,7 @@ static FfxApiResource FfxImage(VkImage img, VkFormat fmt, uint32_t w, uint32_t h
 //             1 jednotka Source = 1 palec (viewSpaceToMetersFactor 0.0254),
 //   expozice auto (kontext), preExposure 1, ostreni FSR vypnute (RCAS dela helper sam podle [dlaa] Sharpness).
 //   maska reaktivity (od verze 14) = reactive (castice, kour, ohen, jiskry z proxy, src/reactive.inl).
-static ffxReturnCode_t DispatchFsr(VkCommandBuffer cmd, VkImage color, VkFormat colorFmt, VkImage depth, bool depthR32,
+static ffxReturnCode_t DispatchFsr(VkCommandBuffer cmd, VkImage color, VkFormat colorFmt, VkImage depth,
                                    VkImage out, VkFormat outFmt, float jx, float jy, bool reset, float dtMs,
                                    VkImage reactive, VkImage mv) {
     const uint32_t READ = FFX_API_RESOURCE_STATE_COMPUTE_READ;
@@ -4931,9 +4765,8 @@ static ffxReturnCode_t DispatchFsr(VkCommandBuffer cmd, VkImage color, VkFormat 
     d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
     d.commandList = cmd;
     d.color = FfxImage(color, colorFmt, g_inW, g_inH, FFX_API_RESOURCE_USAGE_READ_ONLY, READ);
-    d.depth = depthR32 ? FfxImage(depth, kDepthFormat, g_inW, g_inH, FFX_API_RESOURCE_USAGE_READ_ONLY, READ)
-                       : FfxImage(depth, g_depthFmt, g_inW, g_inH,
-                                  FFX_API_RESOURCE_USAGE_DEPTHTARGET | FFX_API_RESOURCE_USAGE_STENCILTARGET, READ);
+    d.depth = FfxImage(depth, g_depthFmt, g_inW, g_inH,
+                       FFX_API_RESOURCE_USAGE_DEPTHTARGET | FFX_API_RESOURCE_USAGE_STENCILTARGET, READ);
     d.motionVectors = FfxImage(mv, kMvFormat, g_inW, g_inH, FFX_API_RESOURCE_USAGE_READ_ONLY, READ);
     d.output = FfxImage(out, outFmt, g_outW, g_outH, FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
     // exposure: zadny obraz. reactive (a s [upscale] ReactiveTC i transparencyAndComposition): maska reaktivity
@@ -4944,7 +4777,7 @@ static ffxReturnCode_t DispatchFsr(VkCommandBuffer cmd, VkImage color, VkFormat 
     }
     d.jitterOffset = {jx, jy};
     d.motionVectorScale = {g_cfg.mvScaleX, g_cfg.mvScaleY};
-    d.renderSize = {g_rW, g_rH};  // cast B: sub-rect od (0, 0) v obrazech W x H (FSR prepocita UV podle popisu obrazu)
+    d.renderSize = {g_w, g_h};
     d.upscaleSize = {g_outW, g_outH};
     d.enableSharpening = false;
     d.sharpness = 0.0f;
@@ -5099,7 +4932,7 @@ static void RmDumpWrite(VkFence fence, uint64_t N, bool fsr, bool maskUsed) {
         fwrite((const uint8_t*)g_rmdPtr + one * k, 1, one, fp);
         fclose(fp);
     }
-    Log("maska: dump %d (N %llu, render %ux%u, %s, maska %s, %u draw) %s", g_rmdIdx, (unsigned long long)N, g_rW, g_rH,
+    Log("maska: dump %d (N %llu, render %ux%u, %s, maska %s, %u draw) %s", g_rmdIdx, (unsigned long long)N, g_w, g_h,
         fsr ? "FSR" : "DLSS", maskUsed ? "pouzita" : "nepouzita", g_sh->maskDraws, ok ? "ulozen" : "SELHAL");
     ++g_rmdIdx;
     --g_rmdLeft;
@@ -5357,7 +5190,7 @@ static VkImage StabPass(VkCommandBuffer cmd, VkImage finalImg, uint64_t N, bool 
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.pipe);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stab.layout, 0, 1, &g_stab.set[si], 0, nullptr);
     const StabPush sp = {(int32_t)(g_stab.frame % P), (int32_t)P, g_stab.sinceReset < P ? 1 : 0, mask ? 1 : 0, g_stab.lo, g_stab.hi, g_stab.strength,
-                         0.25f, (int32_t)g_rW, (int32_t)g_rH};
+                         0.25f, (int32_t)g_w, (int32_t)g_h};
     vk.vkCmdPushConstants(cmd, g_stab.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
     vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
     ++g_stab.frame;
@@ -5502,8 +5335,7 @@ static VkImage StabMovePass(VkCommandBuffer cmd, VkImage finalImg, VkImageView f
     vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 5, b);
     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.pipeA);
     vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_stm.layA, 0, 1, &g_stm.setA[slot], 0, nullptr);
-    const float sx = (float)g_w / (float)std::max(1u, g_rW), sy = (float)g_h / (float)std::max(1u, g_rH);
-    const StabmPushA pa = {{sx, sy}, {1.0f / sx, 1.0f / sy}, g_stab.moveAlpha, g_stab.moveLo, g_stab.moveHi, g_stab.moveMax, rst ? 1 : 0, g_cfg.viewmodelDepth,
+    const StabmPushA pa = {{1.0f, 1.0f}, {1.0f, 1.0f}, g_stab.moveAlpha, g_stab.moveLo, g_stab.moveHi, g_stab.moveMax, rst ? 1 : 0, g_cfg.viewmodelDepth,
                            g_stab.darkLo, g_stab.darkHi};
     vk.vkCmdPushConstants(cmd, g_stm.layA, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pa, &pa);
     const uint32_t cw = (g_w + 7) / 8, ch = (g_h + 7) / 8;
@@ -5560,9 +5392,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     const Img& depth = g_img[BMSD_IMG_DEPTH_IN];
     const Img& out = g_img[BMSD_IMG_COLOR_OUT];
 
-    // Cast B (od verze 10): platny vstup je jen sub-rect g_rW x g_rH sdilenych obrazu, vystup je cely g_w x g_h
-    const bool sub = g_rW != g_w || g_rH != g_h;
-    // Co se skutecne provede (DLAA bez NGX a ladeni MV bez shaderu = kopie, v casti B roztazeni sub-rectu)
+    // Co se skutecne provede (DLAA bez NGX a ladeni MV bez shaderu = kopie)
     // Upscaler: DLSS feature nebo FSR kontext (od verze 11); vse ostatni (vstupy, alfa, RCAS, zmenseni) je spolecne
     const bool fsrOn = g_fsr != nullptr && !g_fsrBroken;
     // Barva sceny RGBA16F (g_scIn): jen s obrazy RGBA16F a variantami SC shaderu (finalni obrazy jsou RGBA16F); jinak kopie
@@ -5578,54 +5408,26 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     const uint32_t scEnc = g_scIn && g_hdrMode == BMSD_INPUT_LDR ? (fsrOn ? 2u : 1u) : 0u;
     const float itmK = hdr && g_hdrMode == BMSD_INPUT_HDR_ITM ? g_cfg.itmStrength : 0.0f;  // linearize/alpha HDR_IN
     // Supersampling (S > 1): vystup DLSS (g_hdrOutImg u HDR, jinak g_bigImg) je vetsi nez finalni obraz, zmensuje ho
-    // downsample.comp (u HDR vcetne prevodu do sRGB) misto alpha.comp. Pri S = 1 presne puvodni cesta DLAA - i v casti
-    // B (vystup DLSS = finalni obraz, zadne zmenseni; rezim podle pomeru vybral uz CreateDlss).
+    // downsample.comp (u HDR vcetne prevodu do sRGB) misto alpha.comp. Pri S = 1 presne puvodni cesta DLAA.
     const bool up = dlaa && (g_outW != g_w || g_outH != g_h);
-    // Hloubka pro DLSS (Alt+F5): bez obrazu R32F jen puvodni. Zmena za behu = jen jiny zdroj pro DLSS (feature
-    // se nemeni, format hloubky se predava pri kazdem vyhodnoceni), historie se ale resetuje.
-    // V casti B se DepthMode 1 a 2 nepodporuji (pokus pro L/M; depthmin.comp pocita pres cely obraz): vzdy puvodni.
-    const uint32_t depthReq = g_sh->depthMode < BMSD_DEPTH_COUNT ? g_sh->depthMode : BMSD_DEPTH_RAW;
-    // Obrazy hloubky / masky az pri prvnim pouziti: GPU nejdriv dobehnout (zmena descriptor setu)
+    // Obraz masky az pri prvnim pouziti: GPU nejdriv dobehnout (zmena descriptor setu)
     {
-        const bool wantDepth = g_depthPending && dlaa && !sub && depthReq != BMSD_DEPTH_RAW;
         // LiveScreens: mv.comp cte MASK_IN z vazby 11, kterou zapisuje EnsureReactImg
         const bool wantReact = g_reactPending && dlaa && g_sh->maskDraws > 0 &&
                                ((fsrOn && g_cfg.reactiveFsr) || g_cfg.liveScreens ||
                                 g_cfg.waterDlss || g_stab.on != 0) &&
                                FullInput(BMSD_IMG_MASK_IN);
-        if ((wantDepth || wantReact) && DrainGpu("novy obraz hloubky / masky")) {
-            if (wantDepth) EnsureDepthImg();
-            if (wantReact) EnsureReactImg();
-        }
+        if (wantReact && DrainGpu("novy obraz masky")) EnsureReactImg();
         if (g_lightPending && dlaa && !fsrOn && DrainGpu("obrazy LightHistoryFix")) EnsureLightImg();
         if (g_light2Pending && dlaa && DrainGpu("obrazy LightHistoryFix (metoda 1)")) EnsureLight2Img();
         if (g_demPending && dlaa && !fsrOn && DrainGpu("obrazy LightDemod")) EnsureDemImg();
         if (g_wtPending && dlaa && !fsrOn && WeaponTrailActive() && DrainGpu("obrazy WeaponTrailFix")) EnsureWeaponTrailImg();
     }
-    const bool depthSubOff = sub && depthReq != BMSD_DEPTH_RAW;
-    const uint32_t depthMode = g_depthImgOk && !sub ? depthReq : BMSD_DEPTH_RAW;
-    const bool depthPass = dlaa && depthMode != BMSD_DEPTH_RAW;
-    // [dlaa] WeaponTrailFix: min 3x3 bez pixelu zbrane (zbran si necha svou hloubku a do pozadi se nerozsiri). Podle
-    // volby a presetu, ne podle toho, zda oprava bezi prave v tomto snimku - zdroj hloubky se nesmi stridat.
-    const bool depthNoWeapon = depthPass && depthMode == BMSD_DEPTH_MIN3 && !fsrOn && g_depthWtPipe && g_wtPipeOk &&
-                               WeaponTrailActive();
     if (dlaa && !fsrOn && g_cfg.weaponTrail && (int)WeaponTrailActive() != g_wtLogged) {
         g_wtLogged = (int)WeaponTrailActive();
         Log("WeaponTrailFix%s: preset %s - oprava %s", g_cfg.weaponTrailAuto ? " auto" : "",
             g_dlssPreset ? PresetName(g_dlssPreset).c_str() : "K (vychozi)",
             g_wtLogged ? "zapnuta" : "vypnuta (jen preset K)");
-    }
-    const uint32_t depthLogKey = depthReq | (depthSubOff ? 0x100u : 0u);
-    if (depthLogKey != g_loggedDepthMode) {
-        g_loggedDepthMode = depthLogKey;
-        if (depthMode == depthReq)
-            Log("hloubka DLSS: %s", DepthName(depthReq));
-        else if (depthSubOff)
-            Log("hloubka DLSS: %s (pozadovano %s - v casti B se nepodporuje)", DepthName(depthMode),
-                DepthName(depthReq));
-        else
-            Log("hloubka DLSS: %s (pozadovano %s, obraz R32F neni - viz vyse)", DepthName(depthMode),
-                DepthName(depthReq));
     }
     // Maska reaktivity (od verze 14): proxy ji v tomto snimku poslala (maskDraws > 0) a FSR ji ma dostat
     // ([upscale] ReactiveFsr). Jinak presne cesta verze 13 (zadny obraz, zadny pruchod).
@@ -5641,9 +5443,6 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             g_loggedMask = key;
         }
     }
-    const uint32_t depthKey = depthMode | (depthNoWeapon ? 0x100u : 0u);
-    const bool depthChanged = dlaa && depthKey != g_lastDepthMode;
-    if (dlaa) g_lastDepthMode = depthKey;
     // Filtr zmenseni (Alt+F1) jen jina push konstanta; pocet fazi jitteru (Alt+F2 nebo auto podle S): jina sekvence
     // jitteru -> reset historie DLSS. 0 = proxy pocet neposila.
     const uint32_t downFilter = g_sh->downsampleFilter < BMSD_DOWN_COUNT ? g_sh->downsampleFilter : g_cfg.downsampleFilter;
@@ -5663,10 +5462,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         g_lastPhasesAuto = phasesAuto;
     }
     if (mode != g_lastMode) {
-        Log("rezim %u -> %u (%s%s)", g_lastMode, mode,
-            dlaa ? (fsrOn ? (sub || up ? "FSR" : "FSR Native AA") : sub ? "DLSS" : "DLAA")
-            : mvDebug ? "ladeni MV" : mode == BMSD_MODE_MIRROR && !sub ? "zrcadleni" : "kopie",
-            sub ? (dlaa ? ", cast B" : ", cast B: roztazeni sub-rectu") : "");
+        Log("rezim %u -> %u (%s)", g_lastMode, mode,
+            dlaa ? (fsrOn ? (up ? "FSR" : "FSR Native AA") : "DLAA")
+            : mvDebug ? "ladeni MV" : mode == BMSD_MODE_MIRROR ? "zrcadleni" : "kopie");
     }
     // Reprojekce kamery (jen pro DLAA a ladeni MV); bez platne kamery jsou MV nulove a historie se resetuje.
     MvPush pc = {};
@@ -5685,7 +5483,22 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         }
     }
     // (g_evalSkipped: minuly snimek nahradilo roztazeni - historie upscaleru na nej nenavazuje)
-    const bool reset = !camOk || cut || g_sh->resetHint || g_lastMode != BMSD_MODE_DLAA || g_dlssFresh || depthChanged ||
+    // LightDemod jen se svitilnou: pri zapnuti a vypnuti je v historii DLSS obraz deleny osvetlenim a neda se pouzit
+    const bool flashNow = FlashLit();
+    // [dlaa] LightDemod: vstup HDR (linearni, IsHDR) nebo K se vstupem LDR (encPath), DLAA bez zmenseni a FSR
+    const bool demodOn = g_demOk && LightFixActive() && (flashNow || !g_cfg.lightFlash) && g_cfg.demodStrength > 0.0f && hdr && !up && !fsrOn &&
+                         !mvDebug && (g_hdrMode == BMSD_INPUT_HDR || g_hdrMode == BMSD_INPUT_HDR_AUTO || encPath);
+    static int s_demodPrev = -1;
+    const bool flashCut = dlaa && s_demodPrev >= 0 && s_demodPrev != (int)demodOn;
+    if (dlaa) s_demodPrev = (int)demodOn;
+    if (flashCut) {
+        static int s_lines;
+        if (s_lines < 20) {
+            ++s_lines;
+            Log("LightDemod: %s (svitilna %s) -> reset historie DLSS", demodOn ? "zapnut" : "vypnut", flashNow ? "sviti" : "nesviti");
+        }
+    }
+    const bool reset = !camOk || cut || flashCut || g_sh->resetHint || g_lastMode != BMSD_MODE_DLAA || g_dlssFresh ||
                        phasesChanged || g_evalSkipped;
     // MV pohyblivych objektu (od verze 9): proxy je v tomto snimku prehrala do OBJMV_IN (objMvCount > 0). Bez platne
     // kamery se nepouziji (MV jsou nulove a historie DLSS se stejne resetuje).
@@ -5745,59 +5558,21 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
     }
     PB(cmd, ALL, ALL, BMSD_IMG_COUNT, acq);
 
-    // Alfa po DLSS se cte z COLOR_IN: cast A stejny pixel (meritko presne 1), cast B v meritku sub-rectu
-    const float alphaSx = (float)g_rW / (float)g_w, alphaSy = (float)g_rH / (float)g_h;
-    // Bez zpracovani: COLOR_IN -> COLOR_OUT (oba v GENERAL). Cast A: kopie 1:1. Cast B: vstup je jen v sub-rectu,
-    // kopie by dala obraz 1:1 v rohu a mimo nej stary obsah -> roztahnout sub-rect na cely vystup jako engine
-    // (LINEAR). Jen pro rezim kopie a snimek, ktery uz je ve fronte (selhane vyhodnoceni, DLSS pro tento vstup
-    // nebezi); proxy jinak v casti B bez DLSS most nespousti a roztahuje engine.
+    // Alfa po DLSS se cte z COLOR_IN ze stejneho pixelu (meritko presne 1)
+    const float alphaSx = 1.0f, alphaSy = 1.0f;
+    // Bez zpracovani: COLOR_IN -> COLOR_OUT 1:1 (oba v GENERAL): rezim kopie a snimek se selhanym vyhodnocenim
     auto copyIn = [&]() {
-        if (!sub) {
-            VkImageCopy c = {};
-            c.srcSubresource = {COLOR, 0, 0, 1};
-            c.dstSubresource = {COLOR, 0, 0, 1};
-            c.extent = {g_w, g_h, 1};
-            vk.vkCmdCopyImage(cmd, in.img, GEN, out.img, GEN, 1, &c);
-            return;
-        }
-        // LINEAR blit cte u praveho a dolniho okraje i texel tesne za sub-rectem (stary obsah): okraj sub-rectu
-        // nejdriv zopakovat o 1 texel dal (= clamp). Dve kopie po sobe (zdroj radku zahrnuje cil sloupce).
-        const VkPipelineStageFlags XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        const VkAccessFlags RW = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        VkImageMemoryBarrier eb = IB(in.img, in.aspect, VK_ACCESS_TRANSFER_READ_BIT, RW, GEN, GEN);
-        PB(cmd, ALL, XFER, 1, &eb);
-        eb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        VkImageCopy e = {};
-        e.srcSubresource = {COLOR, 0, 0, 1};
-        e.dstSubresource = {COLOR, 0, 0, 1};
-        if (g_rW < g_w) {
-            e.srcOffset = {(int32_t)g_rW - 1, 0, 0};
-            e.dstOffset = {(int32_t)g_rW, 0, 0};
-            e.extent = {1, g_rH, 1};
-            vk.vkCmdCopyImage(cmd, in.img, GEN, in.img, GEN, 1, &e);
-            PB(cmd, XFER, XFER, 1, &eb);
-        }
-        if (g_rH < g_h) {
-            e.srcOffset = {0, (int32_t)g_rH - 1, 0};
-            e.dstOffset = {0, (int32_t)g_rH, 0};
-            e.extent = {std::min(g_rW + 1, g_w), 1, 1};
-            vk.vkCmdCopyImage(cmd, in.img, GEN, in.img, GEN, 1, &e);
-            PB(cmd, XFER, XFER, 1, &eb);
-        }
-        VkImageBlit blit = {};
-        blit.srcSubresource = {COLOR, 0, 0, 1};
-        blit.srcOffsets[1] = {(int32_t)g_rW, (int32_t)g_rH, 1};
-        blit.dstSubresource = {COLOR, 0, 0, 1};
-        blit.dstOffsets[1] = {(int32_t)g_w, (int32_t)g_h, 1};
-        vk.vkCmdBlitImage(cmd, in.img, GEN, out.img, GEN, 1, &blit,
-                          g_blitLinearOk ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        VkImageCopy c = {};
+        c.srcSubresource = {COLOR, 0, 0, 1};
+        c.dstSubresource = {COLOR, 0, 0, 1};
+        c.extent = {g_w, g_h, 1};
+        vk.vkCmdCopyImage(cmd, in.img, GEN, out.img, GEN, 1, &c);
     };
 
     if (dlaa || mvDebug) {
         // Vstupy pro cteni ve shaderech (NGX ocekava "sampled" stav), vlastni obrazy pro zapis.
         // Stary obsah vlastnich obrazu se zahazuje (UNDEFINED); bariera ALL->ALL ceka i na minuly snimek.
         // Vstup HDR: linearni vstup (pise linearize.comp) a vystup DLSS (RGBA16F, pise NGX) taky z UNDEFINED.
-        // Hloubka DLSS R32F (pise depthmin.comp) taky; DLSS ji minuly snimek cetl v SHADER_READ_ONLY.
         // S > 1 se vstupem LDR: vystup DLSS RGBA8 velikosti vystupu (pise NGX, cte downsample.comp) taky.
         // Obraz MV tohoto snimku: s FG primo obraz snapshotu B % 3 (FgMvTarget), jinak g_mvImg
         VkDescriptorSet mvSet = g_mvSet;
@@ -5830,7 +5605,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             Log("LightHistoryFix auto: preset %s - oprava %s", g_dlssPreset ? PresetName(g_dlssPreset).c_str() : "K (vychozi)",
                 lightFixNow ? "zapnuta" : "vypnuta (jen preset K)");
         }
-        const bool lightAct = lightFixNow && g_lightOk && dlaa && !fsrOn && camOk && !fgCopiesMv;
+        const bool lightNow = lightFixNow && (flashNow || !g_cfg.lightFlash);
+        const bool lightAct = lightNow && g_lightOk && dlaa && !fsrOn && camOk && !fgCopiesMv;
         // Stinova historie bezi i ve snimcich bez pohybu kamery do LightHistoryHoldMs po pohybu
         // (mys s nizsi frekvenci nez FPS dava snimky bez pohybu i uprostred otaceni a stav by se po 100 ms zahodil)
         const bool lightOn = lightAct && (camMoved || lightInHold);
@@ -5847,7 +5623,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         // zastaveni; mys s nizsi frekvenci nez FPS dava snimky bez pohybu i uprostred otaceni). Oznaceni (MV mimo obraz)
         // pred DLSS podle mereni minuleho snimku - jen DLSS, ne pri resetu a ne kdyz si generator snimku MV kopiruje
         // z g_mvImg. Bez pohybu a po LightHistoryHoldMs nic nebezi (zadna cena).
-        const bool light2Act = g_light2Ok && dlaa && camOk && !mvDebug && !fsrOn && lightInHold && lightFixNow;
+        const bool light2Act = g_light2Ok && dlaa && camOk && !mvDebug && !fsrOn && lightInHold && lightNow;
         const bool light2Mark = light2Act && !fgCopiesMv && g_light2Valid && !reset;
         if (!light2Act) g_light2Valid = false;
         // [dlaa] WeaponTrailFix (weapontrail.comp): pozadi odkryte zpod zbrane v ruce dostane v MV pro DLSS MV mimo obraz.
@@ -5877,8 +5653,6 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             pre[nPre++] = IB(g_hdrOutImg.img, COLOR, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                              VK_IMAGE_LAYOUT_UNDEFINED, GEN);
         }
-        if (depthPass)
-            pre[nPre++] = IB(g_depthImg.img, COLOR, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN);
         if (maskPass)
             pre[nPre++] = IB(g_reactImg.img, COLOR, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN);
         if (up && !hdr)
@@ -5886,11 +5660,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                              VK_IMAGE_LAYOUT_UNDEFINED, GEN);
         PB(cmd, ALL, ALL, nPre, pre);
 
-        // MV a linearizace jen v renderu (cast A: cely obraz; cast B: sub-rect od (0, 0) - viewport hry zacina
-        // v rohu, takze pixel p odpovida NDC 2p / render - 1 a MV vychazi v pixelech renderu). Ladeni MV pise do
-        // g_outImg taky jen sub-rect, na cely obraz ho roztahne az zaverecny blit.
-        pc.size[0] = (float)g_rW;
-        pc.size[1] = (float)g_rH;
+        pc.size[0] = (float)g_w;
+        pc.size[1] = (float)g_h;
         pc.jitter[0] = g_sh->jitterX;  // skutecny posun obrazu (znamenka z ini plati jen pro DLSS)
         pc.jitter[1] = g_sh->jitterY;
         pc.debugScale = mvDebug ? 0.5f / g_cfg.mvDebugRange : 0.0f;
@@ -5932,7 +5703,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
         vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &mvSet, 0, nullptr);
         vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+        vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
         if (waterSplit) {
             // druhy vypocet pro DLSS: se znackou hladiny (bit 4), bez pocitadel, mereni zbrane a ladiciho obrazu (bit 5)
             auto pc2 = pc;
@@ -5940,7 +5711,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             pc2.debugScale = 0.0f;
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc2, &pc2);
-            vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+            vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
         }
         if (lightOn) {
             // LightHistoryFix: pruchod 1a (jas bloku), 1b (jas vyhlazeny po plose, stav, rozdil proti stinove historii)
@@ -5949,7 +5720,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             // pruchody bloku.
             const bool fresh = reset || !g_lightValid;
             if (fresh) ++g_lightNew;
-            const uint32_t gw = (g_rW + 7) / 8, gh = (g_rH + 7) / 8;
+            const uint32_t gw = (g_w + 7) / 8, gh = (g_h + 7) / 8;
             VkImageMemoryBarrier lb[4] = {
                 IB(g_mvImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                    GEN, GEN),
@@ -5970,8 +5741,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             lp.steady = g_cfg.lightSteady;
             static_assert(sizeof lp <= 120, "LightPush");
             memcpy(lp.rows, pc.rows, sizeof lp.rows);
-            lp.size[0] = (float)g_rW;
-            lp.size[1] = (float)g_rH;
+            lp.size[0] = (float)g_w;
+            lp.size[1] = (float)g_h;
             lp.jitter[0] = g_sh->jitterX;
             lp.jitter[1] = g_sh->jitterY;
             lp.prevJitter[0] = g_lightPrevJit[0];
@@ -5986,7 +5757,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             memset(g_objStatPtr + (size_t)s * kObjStatPerSlot + 11 * kObjStatBuckets, 0,
                    3 * kObjStatBuckets * sizeof(uint32_t));
             g_lightSlotUsed[s] = !fresh;
-            g_lightSlotPx[s] = g_rW * g_rH;
+            g_lightSlotPx[s] = g_w * g_h;
             g_lightSlotBlk[s] = gw * gh;
             vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_lightPipe);
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
@@ -6011,7 +5782,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                                         &lmb, 0, nullptr, 2, lb2);
                 lp.flags = (lp.flags & ~64u) | 1u;
                 vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
-                vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+                vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
             }
             g_lightPar ^= 1u;
             g_lightValid = true;
@@ -6028,8 +5799,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         Light2Push l2p = {};
         if (light2Act) {
             memcpy(l2p.rows, pc.rows, sizeof l2p.rows);
-            l2p.size[0] = (float)g_rW;
-            l2p.size[1] = (float)g_rH;
+            l2p.size[0] = (float)g_w;
+            l2p.size[1] = (float)g_h;
             l2p.jitter[0] = g_sh->jitterX;
             l2p.jitter[1] = g_sh->jitterY;
             l2p.prevJitter[0] = g_light2PrevJit[0];
@@ -6045,7 +5816,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             // statistika slotu (pole 13, [4] az [9]); pocitadla mezi snimky (tailBase) CPU nenuluje
             memset(g_objStatPtr + (size_t)s * kObjStatPerSlot + 13 * kObjStatBuckets + 4, 0, 6 * sizeof(uint32_t));
             g_light2SlotMark[s] = light2Mark;
-            g_light2SlotPx[s] = g_rW * g_rH;
+            g_light2SlotPx[s] = g_w * g_h;
         }
         if (light2Mark) {
             // LightHistoryFix metoda 1, pruchod M: stav minuleho snimku (g_light2Img[par ^ 1]) reprojektovany podle MV,
@@ -6065,7 +5836,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof mp, &mp);
-            vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+            vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
             static int s_loggedL2 = -1;
             if (s_loggedL2 != (int)waterSplit) {
                 s_loggedL2 = (int)waterSplit;
@@ -6092,8 +5863,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 float edge;
             } wp = {};
             static_assert(sizeof wp == 44, "weapontrail push");
-            wp.size[0] = (float)g_rW;
-            wp.size[1] = (float)g_rH;
+            wp.size[0] = (float)g_w;
+            wp.size[1] = (float)g_h;
             wp.jitter[0] = g_sh->jitterX;
             wp.jitter[1] = g_sh->jitterY;
             wp.prevJitter[0] = g_wtPrevJit[0];
@@ -6109,7 +5880,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 0, 1, &g_descSet, 0, nullptr);
             vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeLayout, 1, 1, &g_mvSet, 0, nullptr);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof wp, &wp);
-            vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+            vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
             g_wtPar ^= 1u;
             g_wtValid = true;
             g_wtInit = false;
@@ -6137,11 +5908,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                                     &hostRead, 0, nullptr, 0, nullptr);
         }
         const float demPw = g_cfg.demodStrength;
-        // [dlaa] LightDemod: vstup HDR (linearni, IsHDR) nebo K se vstupem LDR (encPath), DLAA v casti A bez zmenseni a FSR
-        const bool demodOn = g_demOk && lightFixNow && demPw > 0.0f && hdr && !up && !sub && !fsrOn && !mvDebug &&
-                             (g_hdrMode == BMSD_INPUT_HDR || g_hdrMode == BMSD_INPUT_HDR_AUTO || encPath);
         if (hdr) {
-            const uint32_t dgw = (g_rW + 7) / 8, dgh = (g_rH + 7) / 8;
+            const uint32_t dgw = (g_w + 7) / 8, dgh = (g_h + 7) / 8;
             if (demodOn) {
                 // [dlaa] LightDemod: L = 2^rozmazani(log2 jasu bloku) aktualniho snimku z COLOR_IN (demod.comp pred
                 // linearize.comp), linearize.comp DEM pak vstup DLSS rovnou deli L^s a alpha.comp DEM vystup nasobi.
@@ -6163,7 +5931,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 PB(cmd, ALL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 2, db0);
                 g_demInit = false;
                 vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_demPipe);
-                DemPush dmp = {1u, (int32_t)dgw, (int32_t)dgh, g_cfg.demodRadius, (int32_t)g_rW, (int32_t)g_rH,
+                DemPush dmp = {1u, (int32_t)dgw, (int32_t)dgh, g_cfg.demodRadius, (int32_t)g_w, (int32_t)g_h,
                                demGa, g_cfg.demodGlobal, g_cfg.viewmodelDepth};
                 const VkMemoryBarrier dmb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
@@ -6198,7 +5966,6 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             // zacatek MvPush az po dispatchi mv.comp, ten uz ma hodnoty zaznamenane.
             vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  demodOn ? (g_scIn ? g_linScDemPipe : g_linDemPipe) : g_scIn ? g_linScPipe : g_linPipe);
-            // (v casti B jen skupiny pokryvajici sub-rect; DLSS cte jen sub-rect)
             if (demodOn) {  // linearize.comp DEM: k, kodovani (SC_IN) / vypln, mrizka a sila
                 const struct {
                     float k;
@@ -6220,38 +5987,18 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 } lp = {itmK, encK};
                 vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lp, &lp);
             }
-            vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
-        }
-        if (depthPass) {
-            // DEPTH_IN (uz v SHADER_READ_ONLY z bariery "pre") -> R32F min 3x3 / konstanta 1.0 pro DLSS.
-            // Jen cteni sdilene hloubky a zapis do vlastniho obrazu, bez zavislosti na predchozich dispatchich.
-            // Push konstanta mode prepise zacatek MvPush az po jejich dispatchich (hodnoty uz zaznamenane).
-            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, depthNoWeapon ? g_depthWtPipe : g_depthPipe);
-            if (depthNoWeapon) {  // depthmin.comp WEAPON
-                const struct {
-                    uint32_t mode;
-                    float vm;
-                } dp = {depthMode, g_cfg.viewmodelDepth};
-                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dp, &dp);
-                static bool s_loggedNoWeapon;
-                if (!s_loggedNoWeapon) {
-                    s_loggedNoWeapon = true;
-                    Log("hloubka DLSS: min 3x3 bez zbrane v ruce (WeaponTrailFix)");
-                }
-            } else {
-                vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof depthMode, &depthMode);
-            }
-            vk.vkCmdDispatch(cmd, (g_inW + 7) / 8, (g_inH + 7) / 8, 1);
+            vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
         }
         if (maskPass) {
-            // MASK_IN (GENERAL, prevzaty od DXVK) -> R8 maska pro FSR, jen render. Push konstanty jako u depthmin.
+            // MASK_IN (GENERAL, prevzaty od DXVK) -> R8 maska pro FSR, jen render. Push konstanty prepisi zacatek MvPush az po dispatchi mv.comp.
             struct {
                 uint32_t w, h;
-                float scale, maxValue, particleScale, mark;
-            } rp = {g_rW, g_rH, g_cfg.reactiveScale, g_cfg.reactiveMax, g_cfg.particleReactive, g_sh->maskMark - 0.01f};
+                float scale, maxValue, particleScale, mark, scrollCode, scrollValue;
+            } rp = {g_w, g_h, g_cfg.reactiveScale, g_cfg.reactiveMax, g_cfg.particleReactive, g_sh->maskMark - 0.01f,
+                    g_cfg.scrollReactive < 1.0f ? BMSD_MASK_SCROLL : -1.0f, g_cfg.scrollReactive};
             vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_reactPipe);
             vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rp, &rp);
-            vk.vkCmdDispatch(cmd, (g_rW + 7) / 8, (g_rH + 7) / 8, 1);
+            vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
         }
 
         // Zapisy compute -> cteni v DLSS (vstupy v "sampled" stavu, Guide 3.4)
@@ -6261,8 +6008,6 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         if (waterSplit)
             mid[nMid++] = IB(g_mvImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, SRO);
         if (hdr) mid[nMid++] = IB(g_linImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, SRO);
-        if (depthPass)
-            mid[nMid++] = IB(g_depthImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, SRO);
         if (maskPass)
             mid[nMid++] = IB(g_reactImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, SRO);
         if (mvDebug)
@@ -6277,20 +6022,16 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             const VkImageSubresourceRange depthRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
             // Vstup HDR: barva = linearni RGBA16F, vystup = RGBA16F (Guide 3.3: libovolny format, IsHDR pri
             // linearnich barvach, 3.1.2), expozice 1x1 = 1.0 jen v InputMode 1 (v 2 a 3 pocita DLSS sam, 3.10).
-            // Vstupy (barva, hloubka, MV) jsou obrazy plne velikosti W x H, platny je sub-rect g_rW x g_rH od (0, 0)
-            // (InRenderSubrectDimensions; cast A: cely obraz). Vystup g_outW x g_outH (= g_w x g_h pri S = 1):
+            // Vstupy (barva, hloubka, MV) jsou obrazy plne velikosti W x H. Vystup g_outW x g_outH (= g_w x g_h pri S = 1):
             // LDR do g_outImg (S = 1) nebo g_bigImg (S > 1), HDR do g_hdrOutImg.
             NVSDK_NGX_Resource_VK rColor =
                 hdr ? NVSDK_NGX_Create_ImageView_Resource_VK(g_linImg.view, g_linImg.img, colorRange, kHdrFormat, g_inW,
                                                              g_inH, false)
                     : NVSDK_NGX_Create_ImageView_Resource_VK(g_colorInView, in.img, colorRange,
                                                              VK_FORMAT_B8G8R8A8_UNORM, g_inW, g_inH, false);
-            // Hloubka: DEPTH_IN (D24, aspekt hloubky) nebo R32F z depthmin.comp (stejny rozsah 0 = near, 1 = far)
-            NVSDK_NGX_Resource_VK rDepth =
-                depthPass ? NVSDK_NGX_Create_ImageView_Resource_VK(g_depthImg.view, g_depthImg.img, colorRange,
-                                                                   kDepthFormat, g_inW, g_inH, false)
-                          : NVSDK_NGX_Create_ImageView_Resource_VK(g_depthInView, depth.img, depthRange,
-                                                                   g_depthFmt, g_inW, g_inH, false);
+            // Hloubka: DEPTH_IN (aspekt hloubky, 0 = near, 1 = far)
+            NVSDK_NGX_Resource_VK rDepth = NVSDK_NGX_Create_ImageView_Resource_VK(g_depthInView, depth.img, depthRange,
+                                                                                  g_depthFmt, g_inW, g_inH, false);
             NVSDK_NGX_Resource_VK rMv = NVSDK_NGX_Create_ImageView_Resource_VK(mvUp->view, mvUp->img, colorRange,
                                                                                kMvFormat, g_inW, g_inH, false);
             const OwnImg& dlssOut = hdr ? g_hdrOutImg : up ? g_bigImg : g_outImg;
@@ -6315,7 +6056,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             // proxy posouva obraz o (+jitterX, +jitterY). Znamenka lze otocit v ini a za behu (Ctrl+F11).
             ep.InJitterOffsetX = signX * g_sh->jitterX;
             ep.InJitterOffsetY = signY * g_sh->jitterY;
-            ep.InRenderSubrectDimensions = {g_rW, g_rH};  // cast B: sub-rect (feature je vytvorena presne pro nej)
+            ep.InRenderSubrectDimensions = {g_w, g_h};
             ep.InReset = reset ? 1 : 0;
             ep.InMVScaleX = g_cfg.mvScaleX;
             ep.InMVScaleY = g_cfg.mvScaleY;
@@ -6353,7 +6094,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             }
             if (skipEval) {
                 // Vstup: HDR linearni RGBA16F (po linearize.comp), jinak COLOR_IN; oba ted v SHADER_READ_ONLY. Vystup
-                // upscaleru je od bariery "pre" v GENERAL. Vstup jen v renderu (cast B: sub-rect), vystup cely.
+                // upscaleru je od bariery "pre" v GENERAL.
                 const VkImage srcImg = hdr ? g_linImg.img : in.img;
                 const VkImageAspectFlags srcAsp = hdr ? COLOR : in.aspect;
                 const VkAccessFlags XRW = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -6361,33 +6102,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                     IB(srcImg, srcAsp, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, XRW, SRO, GEN),
                     IB(dlssOut.img, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, GEN, GEN)};
                 PB(cmd, ALL, VK_PIPELINE_STAGE_TRANSFER_BIT, 2, sb);
-                if (sub) {
-                    // Cast B: LINEAR blit cte u praveho a dolniho okraje i texel tesne za sub-rectem (COLOR_IN: stary
-                    // obsah; g_linImg: linearize.comp ho pri g_rW % 8 == 0 nezapsal) - okraj sub-rectu nejdriv zopakovat
-                    // o 1 texel dal (= clamp), stejne jako copyIn. Dve kopie po sobe (zdroj radku zahrnuje cil sloupce).
-                    const VkPipelineStageFlags XFER = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                    const VkImageMemoryBarrier eb = IB(srcImg, srcAsp, VK_ACCESS_TRANSFER_WRITE_BIT, XRW, GEN, GEN);
-                    VkImageCopy e = {};
-                    e.srcSubresource = {COLOR, 0, 0, 1};
-                    e.dstSubresource = {COLOR, 0, 0, 1};
-                    if (g_rW < g_w) {
-                        e.srcOffset = {(int32_t)g_rW - 1, 0, 0};
-                        e.dstOffset = {(int32_t)g_rW, 0, 0};
-                        e.extent = {1, g_rH, 1};
-                        vk.vkCmdCopyImage(cmd, srcImg, GEN, srcImg, GEN, 1, &e);
-                        PB(cmd, XFER, XFER, 1, &eb);
-                    }
-                    if (g_rH < g_h) {
-                        e.srcOffset = {0, (int32_t)g_rH - 1, 0};
-                        e.dstOffset = {0, (int32_t)g_rH, 0};
-                        e.extent = {std::min(g_rW + 1, g_w), 1, 1};
-                        vk.vkCmdCopyImage(cmd, srcImg, GEN, srcImg, GEN, 1, &e);
-                        PB(cmd, XFER, XFER, 1, &eb);
-                    }
-                }
                 VkImageBlit sbl = {};
                 sbl.srcSubresource = {COLOR, 0, 0, 1};
-                sbl.srcOffsets[1] = {(int32_t)g_rW, (int32_t)g_rH, 1};
+                sbl.srcOffsets[1] = {(int32_t)g_w, (int32_t)g_h, 1};
                 sbl.dstSubresource = {COLOR, 0, 0, 1};
                 sbl.dstOffsets[1] = {(int32_t)g_outW, (int32_t)g_outH, 1};
                 vk.vkCmdBlitImage(cmd, srcImg, GEN, dlssOut.img, GEN, 1, &sbl,
@@ -6413,7 +6130,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
             } else if (fsrOn) {
                 const ffxReturnCode_t fr =
                     DispatchFsr(cmd, hdr ? g_linImg.img : in.img, hdr ? kHdrFormat : VK_FORMAT_B8G8R8A8_UNORM,
-                                depthPass ? g_depthImg.img : depth.img, depthPass, dlssOut.img,
+                                depth.img, dlssOut.img,
                                 hdr ? kHdrFormat : kOutFormat, ep.InJitterOffsetX, ep.InJitterOffsetY, reset, dtMs,
                                 maskPass ? g_reactImg.img : VK_NULL_HANDLE, mvUp->img);
                 if (guard) g_upInEval[gk].store(0);
@@ -6457,13 +6174,8 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 Log("vyhodnoceni %s (vystup %ux%u, %s) selhalo: %s - prechazim na 1.0x", upName, g_outW, g_outH,
                     PerfName(g_perfQuality), evalErr.c_str());
                 g_upFailPending = true;
-            } else if (!evalOk && sub) {
-                // Cast B nesmi DLSS vypnout natrvalo: tento snimek jde roztazeny blitem, po nem SubEvalFail
-                Log("vyhodnoceni %s (cast B: vstup %ux%u -> %ux%u, %s) selhalo: %s - snimek roztahuji bilinearne",
-                    upName, g_rW, g_rH, g_outW, g_outH, PerfName(g_perfQuality), evalErr.c_str());
-                g_subFailPending = true;
             } else if (!evalOk && fsrOn) {
-                // FSR v casti A pri S = 1: tento snimek jde jako kopie, po nem FsrEvalFail (FSR vypnout, zkusit DLSS)
+                // FSR pri S = 1: tento snimek jde jako kopie, po nem FsrEvalFail (FSR vypnout, zkusit DLSS)
                 Log("vyhodnoceni FSR selhalo: %s - snimek jde jako kopie", evalErr.c_str());
                 g_fsrFailPending = true;
             } else if (!evalOk) {
@@ -6501,7 +6213,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                         IB(g_outImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN);
                     PB(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &enc);
                     vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_scIn ? g_sharpScPipe : g_sharpPipe);
-                    // jako nize (FSR 2); alfa z COLOR_IN na finalni mrizce (S > 1 je jen v casti A: meritko 1)
+                    // jako nize (FSR 2); alfa z COLOR_IN na finalni mrizce (meritko 1)
                     const AlphaPush sp = {exp2f(-(2.0f - 2.0f * sharpness)), 0.0f, {alphaSx, alphaSy}};
                     vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof sp, &sp);
                     vk.vkCmdDispatch(cmd, (g_w + 7) / 8, (g_h + 7) / 8, 1);
@@ -6511,16 +6223,13 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 outReady = true;
                 g_dlssFresh = false;
                 if (++g_dlaaFrames == 1 || g_dlaaFrames % 3000 == 0)
-                    Log("%s snimku: %u (vystup %ux%u %sx %s, jitter %.3f,%.3f px, reset %d, kamera %s, vstup %s, "
-                        "hloubka %s)",
+                    Log("%s snimku: %u (vystup %ux%u %sx %s, jitter %.3f,%.3f px, reset %d, kamera %s, vstup %s)",
                         upName, g_dlaaFrames, g_outW, g_outH, ScaleStr(g_outScale).c_str(), PerfName(g_perfQuality),
                         ep.InJitterOffsetX, ep.InJitterOffsetY, ep.InReset, camOk ? "ok" : "neplatna",
-                        InputName(hdr ? g_hdrMode : BMSD_INPUT_LDR), DepthName(depthMode));
+                        InputName(hdr ? g_hdrMode : BMSD_INPUT_LDR));
             } else {
                 // Alfa vystupu DLSS je nesmysl (Guide 3.16): vratit alfu ze vstupu sceny. S doostrenim to
                 // dela RCAS (do vlastniho obrazu, cte sousedy), bez nej levny pruchod primo ve vystupu.
-                // Cast B: vystup W x H, alfa z COLOR_IN v sub-rectu (AlphaPush::scale = render / W; odpovida
-                // roztazeni, ktere by udelal engine). V casti A je meritko 1 = stejny pixel.
                 // Vstup HDR: nejdriv alpha.comp HDR_IN (linearni RGBA16F -> sRGB RGBA8 + alfa do g_outImg),
                 // RCAS pak pracuje v sRGB stejne jako u LDR.
                 // NGX meni stav cmd bufferu, proto znovu navazat pipeline i descriptor set.
@@ -6549,7 +6258,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                             float scale[2];
                             int32_t gw, gh;
                             float pw;
-                        } hp = {itmK, encBits, {alphaSx, alphaSy}, (int32_t)((g_rW + 7) / 8), (int32_t)((g_rH + 7) / 8),
+                        } hp = {itmK, encBits, {alphaSx, alphaSy}, (int32_t)((g_w + 7) / 8), (int32_t)((g_h + 7) / 8),
                                 demPw};
                         vk.vkCmdPushConstants(cmd, g_pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof hp, &hp);
                     } else if (g_scIn) {  // alpha.comp SC_OUT: na miste vyplne kodovani vystupu upscaleru
@@ -6588,17 +6297,9 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
                 outReady = true;
                 g_dlssFresh = false;
                 if (++g_dlaaFrames == 1 || g_dlaaFrames % 3000 == 0) {
-                    if (sub)
-                        Log("%s snimku: %u (cast B: vstup %ux%u -> vystup %ux%u %s, jitter %.3f,%.3f px, reset %d, "
-                            "kamera %s, vstup %s, hloubka %s)",
-                            upName, g_dlaaFrames, g_rW, g_rH, g_outW, g_outH, PerfName(g_perfQuality), ep.InJitterOffsetX,
-                            ep.InJitterOffsetY, ep.InReset, camOk ? "ok" : "neplatna",
-                            InputName(hdr ? g_hdrMode : BMSD_INPUT_LDR), DepthName(depthMode));
-                    else
-                        Log("%s snimku: %u (jitter %.3f,%.3f px, reset %d, kamera %s, vstup %s, hloubka %s)",
-                            fsrOn ? "FSR Native AA" : "DLAA", g_dlaaFrames, ep.InJitterOffsetX, ep.InJitterOffsetY, ep.InReset,
-                            camOk ? "ok" : "neplatna", InputName(hdr ? g_hdrMode : BMSD_INPUT_LDR),
-                            DepthName(depthMode));
+                    Log("%s snimku: %u (jitter %.3f,%.3f px, reset %d, kamera %s, vstup %s)",
+                        fsrOn ? "FSR Native AA" : "DLAA", g_dlaaFrames, ep.InJitterOffsetX, ep.InJitterOffsetY, ep.InReset,
+                        camOk ? "ok" : "neplatna", InputName(hdr ? g_hdrMode : BMSD_INPUT_LDR));
                 }
             }
         }
@@ -6607,7 +6308,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         // prevodu do sRGB) proti vstupu po blocich 8 x 8 px -> stav pro oznaceni v dalsim snimku. Vstupy (barva, hloubka)
         // jsou jeste v SHADER_READ_ONLY. NGX meni stav cmd bufferu: pipeline a sety znovu.
         if (light2Act && outReady && !mvDebug) {
-            const uint32_t gw = (g_rW + 7) / 8, gh = (g_rH + 7) / 8;
+            const uint32_t gw = (g_w + 7) / 8, gh = (g_h + 7) / 8;
             const VkImageLayout from = g_light2Init ? VK_IMAGE_LAYOUT_UNDEFINED : GEN;
             const VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -6696,13 +6397,10 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         }
 
         if (outReady) {
-            // RGBA8 -> BGRA8: blit prevadi format (kopie by prohodila kanaly). Vystup DLSS je vzdy W x H. Ladeni MV
-            // v casti B: vizualizace je jen v sub-rectu g_outImg -> roztahnout na cely obraz (NEAREST, at jsou
-            // videt pixely renderu); v casti A je zdroj = cil.
-            const bool stretch = sub && !dlaa;
+            // RGBA8 -> BGRA8: blit prevadi format (kopie by prohodila kanaly). Zdroj i cil W x H.
             VkImageBlit blit = {};
             blit.srcSubresource = {COLOR, 0, 0, 1};
-            blit.srcOffsets[1] = {(int32_t)(stretch ? g_rW : g_w), (int32_t)(stretch ? g_rH : g_h), 1};
+            blit.srcOffsets[1] = {(int32_t)g_w, (int32_t)g_h, 1};
             blit.dstSubresource = {COLOR, 0, 0, 1};
             blit.dstOffsets[1] = {(int32_t)g_w, (int32_t)g_h, 1};
             vk.vkCmdBlitImage(cmd, finalImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.img, GEN, 1, &blit,
@@ -6710,7 +6408,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
         } else {
             copyIn();
         }
-    } else if (mode == BMSD_MODE_MIRROR && !sub) {  // zrcadleni se v casti B nepodporuje (jde jako kopie)
+    } else if (mode == BMSD_MODE_MIRROR) {
         VkImageBlit blit = {};
         blit.srcSubresource = {COLOR, 0, 0, 1};
         blit.srcOffsets[1] = {(int32_t)g_w, (int32_t)g_h, 1};
@@ -6763,7 +6461,7 @@ static bool ProcessFrame(uint64_t N, uint32_t mode) {
 
 // Potvrzeni a skutecny stav pro proxy (po kazde zprave a po fallbacku). Potvrzuje se presne prijaty pozadavek,
 // i kdyz nesel (proxy na skutecnou hodnotu necheka, jen ji cte - pocet fazi jitteru, mip bias, log).
-// Poradi: nejdriv skutecny stav (vcetne helperRenderOk), bariera, pak vsechna potvrzeni a potvrzeni renderu uplne
+// Poradi: nejdriv skutecny stav (vcetne helperRenderOk), bariera, pak vsechna potvrzeni a potvrzeni vstupu uplne
 // posledni - proxy po shode potvrzeni hned cte stav, nesmi videt potvrzeni presetu se starym stavem.
 static void PublishState() {
     const bool on = g_dlss != nullptr || g_fsr != nullptr;
@@ -6867,23 +6565,15 @@ static bool BridgeMessage() {
         if (g_fatal) return false;
         PublishState();
     }
-    if (g_subFailPending) {
-        // Cast B: vyhodnoceni selhalo, snimek N uz odesel roztazeny blitem. Feature uvolnit a nahlasit
-        // helperRenderOk = 0 (pripadny dalsi snimek, ktery proxy mezitim zaradila, pujde taky blitem).
-        g_subFailPending = false;
-        SubEvalFail();
-        if (g_fatal) return false;
-        PublishState();
-    }
     if (g_fsrFailPending) {
-        // FSR (cast A, S = 1): vyhodnoceni selhalo, snimek N uz odesel jako kopie. FSR vypnout, zkusit DLSS.
+        // FSR (S = 1): vyhodnoceni selhalo, snimek N uz odesel jako kopie. FSR vypnout, zkusit DLSS.
         g_fsrFailPending = false;
         FsrEvalFail();
         if (g_fatal) return false;
         PublishState();
     }
     if (g_dlssFailPending) {
-        // DLSS (cast A, S = 1): vyhodnoceni selhalo, snimek N uz odesel jako kopie. Feature uvolnit, zkusit FSR.
+        // DLSS (S = 1): vyhodnoceni selhalo, snimek N uz odesel jako kopie. Feature uvolnit, zkusit FSR.
         g_dlssFailPending = false;
         DlssEvalFail();
         if (g_fatal) return false;
@@ -6894,10 +6584,9 @@ static bool BridgeMessage() {
         if (g_fatal) return false;
     }
     // Novy pokus po docasnem selhani DLSS. Jen kdyz ho uzivatel chce (ne s vybranym FSR nebo vypnutym modem; bez vlastnich
-    // obrazu ale nebezi ani FSR), kdyz GPU dokoncila predchozi nedobehlou tvorbu a mimo cast B (tam by neuspech - SubFail -
-    // vzal i bezici FSR); jinak pocka.
+    // obrazu ale nebezi ani FSR), kdyz GPU dokoncila predchozi nedobehlou tvorbu; jinak pocka.
     if (g_dlssReviveAt && GetTickCount64() >= g_dlssReviveAt && g_job.state == ASYNC_IDLE && g_abandoned.empty() &&
-        g_sh->generation == g_gen && g_sh->mode == BMSD_MODE_DLAA && g_rW == g_w && g_rH == g_h &&
+        g_sh->generation == g_gen && g_sh->mode == BMSD_MODE_DLAA &&
         (DlssWanted(g_upReqRaw, g_upReqValid) || !g_ownOk)) {
         DlssTimedRetry();
         if (g_fatal) return false;
@@ -6905,9 +6594,6 @@ static bool BridgeMessage() {
     }
     return true;
 }
-
-// Spike S2 (src/helper/present.cpp): prezentacni instance "<pid> present" ([present] HelperPresent=1 v proxy)
-int PresentMain(unsigned long pid, const wchar_t* dir);
 
 // Rozpoznani DPI: helper prezentuje (FG) do okna procesu hry, ktery je od nacteni Qt per-monitor DPI aware. Bez
 // toho by Windows souradnice cizich oken pro helper pri skalovani != 100 % virtualizovalo (GetClientRect 1707x960
@@ -7027,7 +6713,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {
     if (wchar_t* p = wcsrchr(dir, L'\\')) *p = 0;
     if (!wcsncmp(cmdLine, L"relaunch ", 9)) return RelaunchMain(cmdLine + 9, dir);
     SetupDpiAwareness();
-    if (wcsstr(cmdLine, L" present")) return PresentMain(wcstoul(cmdLine, nullptr, 10), dir);  // vlastni log
     g_dir = dir;
     g_mainTid = GetCurrentThreadId();
     // Log minuleho spusteni se zachova jako .prev.

@@ -28,11 +28,6 @@ static struct FgCfg {
     int matrixTranspose = 1;  // matice kamery predat transponovane (guide: row-major, "post-multiplication")
     int dumpFrames = 0;       // ulozit tolik dvojic interp / real (BMP vedle logu) kvuli overeni
     int dumpAfter = 300;      // ... az po tolika vygenerovanych snimcich
-    float sharpenGen = 0.0f;  // [fg] SharpenGen 0..1: RCAS generovanych snimku (0 = vypnuto), v25i
-    int dlssgUir = 0;
-    int dlssgUiAlpha = 0;     // [fg] DlssgUiAlpha: maska UI z rozdilu snimek - HUD-less + UIR (pokus v25u)
-    float uiAlphaThr = 3.0f;  // [fg] UiAlphaThreshold: prah rozdilu v 1/255
-    int uiAlphaWeapon = 1;    // [fg] UiAlphaWeapon: zbran v ruce (hloubka <= ViewmodelDepth) take do masky UI (v25w)         // [fg] DlssgUir: UserInterfaceRecompositionEnabled pri vytvoreni DLSS-G (pokus v25t: preset B?)
     int dlssgVmEdge = 2;      // [fg] DlssgWeaponEdge: 0 = vyp; 1..4 = pixelum pozadi do tolika px od zbrane v ruce dat pro
                               // DLSS-G MV nejblizsiho pixelu zbrane (vyhlazeny okraj zbrane jinak odjede s pozadim)
     int dlssgVmEdgeDepth = 1; // [fg] DlssgWeaponEdgeDepth: 1 = stejne rozsirit i hloubku (R32F misto snapshotu hloubky)
@@ -40,7 +35,7 @@ static struct FgCfg {
     int dumpTrigger = 0;      // [fg] DumpTrigger=1: dump zacne az po vytvoreni souboru fgdump_go vedle helperu
     int dumpDepth = 0;        // [fg] DumpDepth (ladeni): 1 = k dumpu i hloubka snapshotu (fgdump_NN_depth.bin),
                               // 2 = i MV (fgdump_NN_mv.bin); obrazy snapshotu pak maji navic TRANSFER_SRC
-    int dynRes = 1;           // DynamicResolutionScaling pri vytvoreni feature (cast B: sub-rect MV a hloubky)
+    int dynRes = 1;           // DynamicResolutionScaling pri vytvoreni feature
     int menuDetect = 0;       // menuDetectionEnabled (spike K0 overil 0; snimky menu hry se stejne negeneruji)
     std::string fsrVersion;   // [fg] FsrVersion: cast nazvu verze FSR FG z nabidky ffx API ("3.1"); "" = vybere ffx API
     int log = 0;              // 1 = podrobny log kazdeho snimku (ladeni)
@@ -259,7 +254,7 @@ static LONGLONG g_ptLastPresQpc;     // konec posledniho vkQueuePresentKHR (stat
 static LONGLONG g_ptLastCallQpc;     // zacatek posledniho vkQueuePresentKHR (rozvrh: volani presentu trva ~0.5 ms a
                                      // rozvrh podle jeho konce by kazdy snimek o tuto dobu zpozdil)
 static LONGLONG g_ptNextInterpQpc;  // cil pristiho generovaneho snimku (vyrovnani kolisani), 0 = zadny
-// v103k41r: rezerva rozvrhu pevneho nasobku 3x / 4x s primym ctenim, rizena rozdelenim zpozdeni generatoru (abFlags 4096 = vypnuto).
+// v103k41r: rezerva rozvrhu pevneho nasobku 3x / 4x s primym ctenim, rizena rozdelenim zpozdeni generatoru.
 // Zbytek nerovnomernosti u 3x / 4x: snimek hry obcas odejde o 3-4 ms pozde (~2 % polozek), generator pak skonci pozde a prvni
 // generovany obraz dalsi polozky prijde po dlouhem intervalu (docs/cena-fg-2.md kap. 22). Pro kazdou polozku se meri rezerva =
 // rozvrh prvniho generovaneho obrazu - (generator hotov + predstih); kdyz 0,5. percentil za poslednich ~512 polozek (~6 s) klesne
@@ -508,7 +503,7 @@ static VkPresentModeKHR FgPickMode(uint32_t interval) {
 }
 
 // Swapchain na prezentacnim okne podle jeho aktualni velikosti. false = ted neprezentovat (okno 0x0, obsazene, chyba).
-// Prevzato ze spiku S2 (src/helper/present.cpp) vcetne pojistek (zmena okna, pauza ve snimcich, 1.5 s po startu).
+// Pojistky (zmena okna, pauza ve snimcich, 1.5 s po startu).
 static bool FgPtEnsureSwapchain() {
     if (!IsWindow(g_ptWnd)) {  // hra konci, nebo proxy presla na zalohu a okno znicila: tise prestat prezentovat
         Log("prezentace: prezentacni okno %p uz neexistuje - konec prezentace", (void*)g_ptWnd);
@@ -869,9 +864,6 @@ static struct {
     VkImage src;
     uint64_t seq;
 } g_gpPreQ[BMSD_GP_IMAGES];
-static VkQueryPool g_ptQpool;   // ladici casova osa GPU (TlAdd): kopie pro zobrazeni
-static uint64_t g_ptTsSeq[kPtCmd];
-static void TlAdd(char t, uint64_t id, uint64_t a, uint64_t b);
 static int g_gpPreN;
 
 // Kopie src -> gpImg[seq]. wait = false: kdyz obraz nebo prikaz neni volny, vratit 0 hned. Vraci seq (0 = nejde).
@@ -904,27 +896,11 @@ static uint64_t GpBlit(VkImage src, uint32_t sw, uint32_t sh_, bool wait) {
         vk.vkResetFences(g_dev, 1, &g_ptFence[c]);
         g_ptFenceUsed[c] = false;
     }
-    if (g_ptTsSeq[c]) {
-        uint64_t t[2] = {};
-        if (vk.vkGetQueryPoolResults(g_dev, g_ptQpool, c * 2, 2, sizeof t, t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-            TlAdd('K', g_ptTsSeq[c], t[0], t[1]);
-        g_ptTsSeq[c] = 0;
-    }
-    const bool tl = g_ps && (g_ps->abFlags & 256u);
-    if (tl && !g_ptQpool) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, kPtCmd * 2};
-        vk.vkCreateQueryPool(g_dev, &qi, nullptr, &g_ptQpool);
-    }
     VkCommandBuffer cmd = g_ptCmd[c];
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk.vkResetCommandBuffer(cmd, 0);
     vk.vkBeginCommandBuffer(cmd, &bi);
-    if (tl && g_ptQpool) {
-        vk.vkCmdResetQueryPool(cmd, g_ptQpool, c * 2, 2);
-        vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g_ptQpool, c * 2);
-        g_ptTsSeq[c] = seq;
-    }
     const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL, DST = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const uint32_t EXT = VK_QUEUE_FAMILY_EXTERNAL;
@@ -944,7 +920,6 @@ static uint64_t GpBlit(VkImage src, uint32_t sw, uint32_t sh_, bool wait) {
     vk.vkCmdBlitImage(cmd, src, GEN, dst, DST, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     VkImageMemoryBarrier post = IB(dst, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, DST, GEN, g_qf, EXT);  // predat proxy
     PB(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 1, &post);
-    if (tl && g_ptQpool) vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ptQpool, c * 2 + 1);
     vk.vkEndCommandBuffer(cmd);
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     ti.signalSemaphoreValueCount = 1;
@@ -1412,7 +1387,7 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
         // Nikdy driv nez 0.9 * I/m po minulem presentu.
         LONGLONG ti = tReady;
         if (g_ps && g_ps->genLeadUs && !catchup) ti += (LONGLONG)((double)g_ps->genLeadUs * (double)g_qpf.QuadPart / 1e6);
-        const bool rsv = GpDirect() && g_ps && !(g_ps->abFlags & 4096u) && (m == 3 || m == 4);
+        const bool rsv = GpDirect() && g_ps && (m == 3 || m == 4);
         g_ptRsvOn = rsv;
         if (rsv && !catchup && g_ptNextInterpQpc) {
             const double sl = FgMs(ti, g_ptNextInterpQpc);
@@ -1463,7 +1438,7 @@ static void FgPtPresentItem(const FgItem& it, bool behind) {  // behind: s Catch
                 break;
             }
             // rozvrh od ZACATKU volani presentu (ne od jeho konce)
-            if (!g) g_ptNextInterpQpc = g_ptLastCallQpc + (LONGLONG)((rsv ? g_ptDec : GpDirect() && !(g_ps->abFlags & 512u) ? 0.999 : 0.98) * (double)m * (double)stepQ);
+            if (!g) g_ptNextInterpQpc = g_ptLastCallQpc + (LONGLONG)((rsv ? g_ptDec : GpDirect() ? 0.999 : 0.98) * (double)m * (double)stepQ);
         }
         if (all) FgPtWaitFor(g_ptLastCallQpc + stepQ);
     } else {
@@ -1869,272 +1844,6 @@ static bool FgCreateSnaps() {
     return true;
 }
 
-// Doostreni generovanych snimku ([fg] SharpenGen, v25i): generovane snimky DLSS-G jsou na jemnem detailu o 16-18 %
-// mekci nez skutecne, obraz pak pulzuje a ploty pri kazdem skutecnem snimku cuknou (mereni 2026-11-22, fgflick.ps1).
-// Generovany snimek (BGRA8 - do toho shader psat neumi) -> kopie g_fsA (sampler) -> fgsharp.comp (RCAS) -> g_fsB RGBA8
-// -> blit zpet do generovaneho snimku. Vlastni descriptor set, zapsany jednou pri vytvoreni.
-static VkDescriptorSetLayout g_fsDsl;
-static VkPipelineLayout g_fsPl;
-static VkPipeline g_fsPipe;
-static VkDescriptorPool g_fsPool;
-static VkDescriptorSet g_fsSet;
-static OwnImg g_fsA, g_fsB;
-static bool g_fsOk;
-static void FgSharpDestroy() {
-    g_fsOk = false;
-    DestroyOwn(g_fsA);
-    DestroyOwn(g_fsB);
-    if (g_fsPipe) vk.vkDestroyPipeline(g_dev, g_fsPipe, nullptr);
-    if (g_fsPool) vk.vkDestroyDescriptorPool(g_dev, g_fsPool, nullptr);
-    if (g_fsPl) vk.vkDestroyPipelineLayout(g_dev, g_fsPl, nullptr);
-    if (g_fsDsl) vk.vkDestroyDescriptorSetLayout(g_dev, g_fsDsl, nullptr);
-    g_fsPipe = VK_NULL_HANDLE;
-    g_fsPool = VK_NULL_HANDLE;
-    g_fsPl = VK_NULL_HANDLE;
-    g_fsDsl = VK_NULL_HANDLE;
-    g_fsSet = VK_NULL_HANDLE;
-}
-static void FgSharpCreate() {
-    FgSharpDestroy();
-    if (g_fgCfg.sharpenGen <= 0.0f) return;
-    const char* why = nullptr;
-    if (!FormatHas(g_fgFmt, VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
-        why = "format generovanych snimku neumi blit / sampler";
-    else if (!FormatHas(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT))
-        why = "RGBA8 neumi storage / blit";
-    else if (!MakeOwnImage(g_fsA, g_fgFmt, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, g_fgBbW, g_fgBbH) ||
-             !MakeOwnImage(g_fsB, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                           g_fgBbW, g_fgBbH))
-        why = "pomocne obrazy nejdou vytvorit";
-    if (!why) {
-        const VkDescriptorSetLayoutBinding b[2] = {
-            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-        const VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
-        const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
-        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &g_fsDsl;
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &pr;
-        const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
-        const VkDescriptorPoolCreateInfo dp = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, ps};
-        const VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof kFgSharpCompSpv,
-                                             kFgSharpCompSpv};
-        VkShaderModule mod = VK_NULL_HANDLE;
-        bool ok = vk.vkCreateDescriptorSetLayout(g_dev, &dl, nullptr, &g_fsDsl) == VK_SUCCESS &&
-                  vk.vkCreatePipelineLayout(g_dev, &pl, nullptr, &g_fsPl) == VK_SUCCESS &&
-                  vk.vkCreateDescriptorPool(g_dev, &dp, nullptr, &g_fsPool) == VK_SUCCESS &&
-                  vk.vkCreateShaderModule(g_dev, &sm, nullptr, &mod) == VK_SUCCESS;
-        if (ok) {
-            VkComputePipelineCreateInfo cp = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"};
-            cp.layout = g_fsPl;
-            ok = vk.vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cp, nullptr, &g_fsPipe) == VK_SUCCESS;
-        }
-        if (mod) vk.vkDestroyShaderModule(g_dev, mod, nullptr);
-        if (ok) {
-            const VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_fsPool, 1, &g_fsDsl};
-            ok = vk.vkAllocateDescriptorSets(g_dev, &ai, &g_fsSet) == VK_SUCCESS;
-        }
-        if (ok) {
-            const VkDescriptorImageInfo ii[2] = {{g_sampler, g_fsA.view, VK_IMAGE_LAYOUT_GENERAL},
-                                                 {VK_NULL_HANDLE, g_fsB.view, VK_IMAGE_LAYOUT_GENERAL}};
-            const VkWriteDescriptorSet w[2] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_fsSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[0]},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_fsSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[1]}};
-            vk.vkUpdateDescriptorSets(g_dev, 2, w, 0, nullptr);
-        } else {
-            why = "pipeline fgsharp.comp nejde vytvorit";
-        }
-    }
-    if (why) {
-        FgSharpDestroy();
-        Log("WARN: doostreni generovanych snimku (SharpenGen) nepobezi: %s", why);
-        return;
-    }
-    g_fsOk = true;
-    Log("FG: doostreni generovanych snimku zapnuto (SharpenGen %.2f, RCAS, pomocne obrazy %ux%u)", g_fgCfg.sharpenGen,
-        g_fgBbW, g_fgBbH);
-}
-// Do cmd: generovany snimek (GENERAL, prave zapsany generatorem) doostrit na miste
-static void FgSharpRecord(VkCommandBuffer cmd, VkImage img) {
-    const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
-    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL;
-    const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, XFER = VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    const VkAccessFlags MEM = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    VkImageMemoryBarrier b1[2] = {IB(img, COLOR, MEM, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN),
-                                  IB(g_fsA.img, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
-    PB(cmd, ALL, XFER, 2, b1);
-    VkImageCopy rc = {};
-    rc.srcSubresource = {COLOR, 0, 0, 1};
-    rc.dstSubresource = {COLOR, 0, 0, 1};
-    rc.extent = {g_fgBbW, g_fgBbH, 1};
-    vk.vkCmdCopyImage(cmd, img, GEN, g_fsA.img, GEN, 1, &rc);
-    VkImageMemoryBarrier b2[2] = {IB(g_fsA.img, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN),
-                                  IB(g_fsB.img, COLOR, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
-    PB(cmd, XFER | ALL, CS, 2, b2);
-    const float con = exp2f(-(2.0f - 2.0f * g_fgCfg.sharpenGen));
-    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsPipe);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsPl, 0, 1, &g_fsSet, 0, nullptr);
-    vk.vkCmdPushConstants(cmd, g_fsPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &con);
-    vk.vkCmdDispatch(cmd, (g_fgBbW + 7) / 8, (g_fgBbH + 7) / 8, 1);
-    VkImageMemoryBarrier b3[2] = {IB(g_fsB.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, GEN, GEN),
-                                  IB(img, COLOR, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, GEN, GEN)};
-    PB(cmd, CS | XFER, XFER, 2, b3);
-    VkImageBlit bl = {};
-    bl.srcSubresource = {COLOR, 0, 0, 1};
-    bl.srcOffsets[1] = {(int32_t)g_fgBbW, (int32_t)g_fgBbH, 1};
-    bl.dstSubresource = {COLOR, 0, 0, 1};
-    bl.dstOffsets[1] = {(int32_t)g_fgBbW, (int32_t)g_fgBbH, 1};
-    vk.vkCmdBlitImage(cmd, g_fsB.img, GEN, img, GEN, 1, &bl, VK_FILTER_NEAREST);
-    VkImageMemoryBarrier b4 = IB(img, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT, MEM, GEN, GEN);
-    PB(cmd, XFER, ALL, 1, &b4);
-}
-
-// Maska UI pro DLSS-G ([fg] DlssgUiAlpha, pokus v25u): uialpha.comp z backbufferu a HUD-less (oba v SHADER_READ_ONLY
-// pri vyhodnoceni) -> g_uaImg R8 (alfa UI) -> DLSSG.UIAlpha + UserInterfaceRecompositionEnabled. Descriptor set na
-// kazdy slot mostu k (pohledy vznikaji pri importu, pak se nemeni).
-static VkDescriptorSetLayout g_uaDsl;
-static VkPipelineLayout g_uaPl;
-static VkPipeline g_uaPipe;
-static VkDescriptorPool g_uaPool;
-static VkDescriptorSet g_uaSet[kFgK][kFgSnap];
-static VkImageView g_uaDepthView[kFgK][kFgSnap];  // pohled hloubky zapsany ve vazbe 3 (snapshot se muze znovu vytvorit)
-static OwnImg g_uaImg;
-static bool g_uaOk;
-static void FgUiaDestroy() {
-    g_uaOk = false;
-    DestroyOwn(g_uaImg);
-    if (g_uaPipe) vk.vkDestroyPipeline(g_dev, g_uaPipe, nullptr);
-    if (g_uaPool) vk.vkDestroyDescriptorPool(g_dev, g_uaPool, nullptr);
-    if (g_uaPl) vk.vkDestroyPipelineLayout(g_dev, g_uaPl, nullptr);
-    if (g_uaDsl) vk.vkDestroyDescriptorSetLayout(g_dev, g_uaDsl, nullptr);
-    g_uaPipe = VK_NULL_HANDLE;
-    g_uaPool = VK_NULL_HANDLE;
-    g_uaPl = VK_NULL_HANDLE;
-    g_uaDsl = VK_NULL_HANDLE;
-    for (auto& row : g_uaSet)
-        for (VkDescriptorSet& s : row) s = VK_NULL_HANDLE;
-    for (auto& row : g_uaDepthView)
-        for (VkImageView& v : row) v = VK_NULL_HANDLE;
-}
-static void FgUiaCreate() {
-    FgUiaDestroy();
-    if (!g_fgCfg.dlssgUiAlpha) return;
-    const char* why = nullptr;
-    if (!g_fgHlOk || g_fgHlNoDlssg) why = "chybi HUD-less";
-    else if (!FormatHas(g_fgFmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) why = "backbuffer neumi sampler";
-    else if (!FormatHas(VK_FORMAT_R8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
-        why = "R8 neumi storage";
-    else if (!MakeOwnImage(g_uaImg, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                           g_fgBbW, g_fgBbH))
-        why = "obraz masky nejde vytvorit";
-    for (int k = 0; k < kFgK && !why; ++k)
-        if (!g_fgPresView[k] || !g_fgHlView[k]) why = "chybi pohled na obraz mostu";
-    if (!why) {
-        const VkDescriptorSetLayoutBinding b[4] = {
-            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
-            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler},
-            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &g_sampler}};
-        const VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b};
-        const VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
-        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &g_uaDsl;
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &pr;
-        const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kFgK * kFgSnap},
-                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFgK * kFgSnap}};
-        const VkDescriptorPoolCreateInfo dp = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kFgK * kFgSnap, 2, ps};
-        const VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof kUiAlphaCompSpv,
-                                             kUiAlphaCompSpv};
-        VkShaderModule mod = VK_NULL_HANDLE;
-        bool ok = vk.vkCreateDescriptorSetLayout(g_dev, &dl, nullptr, &g_uaDsl) == VK_SUCCESS &&
-                  vk.vkCreatePipelineLayout(g_dev, &pl, nullptr, &g_uaPl) == VK_SUCCESS &&
-                  vk.vkCreateDescriptorPool(g_dev, &dp, nullptr, &g_uaPool) == VK_SUCCESS &&
-                  vk.vkCreateShaderModule(g_dev, &sm, nullptr, &mod) == VK_SUCCESS;
-        if (ok) {
-            VkComputePipelineCreateInfo cp = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"};
-            cp.layout = g_uaPl;
-            ok = vk.vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cp, nullptr, &g_uaPipe) == VK_SUCCESS;
-        }
-        if (mod) vk.vkDestroyShaderModule(g_dev, mod, nullptr);
-        for (int k = 0; k < kFgK && ok; ++k)
-            for (int s = 0; s < kFgSnap && ok; ++s) {
-                const VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_uaPool, 1,
-                                                        &g_uaDsl};
-                VkDescriptorSet set = VK_NULL_HANDLE;
-                ok = vk.vkAllocateDescriptorSets(g_dev, &ai, &set) == VK_SUCCESS;
-                if (!ok) break;
-                g_uaSet[k][s] = set;
-                // vazba 3 zatim HUD-less (platny popisovac; hloubka se zapise pred prvnim pouzitim, FgUiaRecord)
-                const VkDescriptorImageInfo ii[4] = {{g_sampler, g_fgPresView[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                                     {g_sampler, g_fgHlView[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                                     {VK_NULL_HANDLE, g_uaImg.view, VK_IMAGE_LAYOUT_GENERAL},
-                                                     {g_sampler, g_fgHlView[k], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-                const VkWriteDescriptorSet w[4] = {
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[0]},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[1]},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[2]},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[3]}};
-                vk.vkUpdateDescriptorSets(g_dev, 4, w, 0, nullptr);
-            }
-        if (!ok) why = "pipeline uialpha.comp nejde vytvorit";
-    }
-    if (why) {
-        FgUiaDestroy();
-        Log("WARN: maska UI pro DLSS-G (DlssgUiAlpha) nepobezi: %s", why);
-        return;
-    }
-    g_uaOk = true;
-    Log("FG: maska UI pro DLSS-G zapnuta (DlssgUiAlpha, prah %.1f/255, %ux%u R8) - UIR", g_fgCfg.uiAlphaThr, g_fgBbW, g_fgBbH);
-}
-// Do cmd pred vyhodnocenim DLSS-G (backbuffer a HUD-less slotu k uz v SHADER_READ_ONLY). Bez HUD-less tohoto snimku
-// (hl = false, DLSS-G pak dostane jako HUD-less backbuffer) prazdna maska - DLSS-G ji ma "vzdy" (jinak MissingInput).
-static void FgUiaRecord(VkCommandBuffer cmd, int k, bool hl, const FgSnap& sn) {
-    const VkImageAspectFlags COLOR = VK_IMAGE_ASPECT_COLOR_BIT;
-    const VkImageLayout GEN = VK_IMAGE_LAYOUT_GENERAL;
-    const VkPipelineStageFlags ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    if (!hl) {
-        VkImageMemoryBarrier c1 = IB(g_uaImg.img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                                     VK_IMAGE_LAYOUT_UNDEFINED, GEN);
-        PB(cmd, ALL, VK_PIPELINE_STAGE_TRANSFER_BIT, 1, &c1);
-        const VkClearColorValue zero = {};
-        const VkImageSubresourceRange rr = {COLOR, 0, 1, 0, 1};
-        vk.vkCmdClearColorImage(cmd, g_uaImg.img, GEN, &zero, 1, &rr);
-        VkImageMemoryBarrier c2 = IB(g_uaImg.img, COLOR, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN);
-        PB(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, ALL, 1, &c2);
-        return;
-    }
-    VkImageMemoryBarrier b1 = IB(g_uaImg.img, COLOR, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                                 VK_IMAGE_LAYOUT_UNDEFINED, GEN);
-    PB(cmd, ALL, CS, 1, &b1);
-    // snapshot hloubky (v SHADER_READ_ONLY po FgSnapshot): pohled zapsat do setu, kdyz se zmenil (novy snapshot
-    // vznika jen pri vytvoreni feature, po klidu GPU - set se tedy nemeni, zatimco je v letu)
-    const int s = (int)(&sn - g_fgSnap);
-    const bool vmOn = g_fgCfg.uiAlphaWeapon && g_cfg.viewmodelDepth > 0.0f && s >= 0 && s < kFgSnap && sn.depth.view;
-    VkDescriptorSet set = g_uaSet[k][s >= 0 && s < kFgSnap ? s : 0];
-    if (vmOn && g_uaDepthView[k][s] != sn.depth.view) {
-        g_uaDepthView[k][s] = sn.depth.view;
-        const VkDescriptorImageInfo di = {g_sampler, sn.depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        const VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1,
-                                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di};
-        vk.vkUpdateDescriptorSets(g_dev, 1, &w, 0, nullptr);
-    }
-    const float pcv[2] = {g_fgCfg.uiAlphaThr / 255.0f, vmOn && g_uaDepthView[k][s] ? g_cfg.viewmodelDepth : 0.0f};
-    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_uaPipe);
-    vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_uaPl, 0, 1, &set, 0, nullptr);
-    vk.vkCmdPushConstants(cmd, g_uaPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pcv);
-    vk.vkCmdDispatch(cmd, (g_fgBbW + 7) / 8, (g_fgBbH + 7) / 8, 1);
-    VkImageMemoryBarrier b2 = IB(g_uaImg.img, COLOR, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GEN, GEN);
-    PB(cmd, CS, ALL, 1, &b2);
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Adaptivni DLSS-G: hlidani vybranych mezisnimku za behu. Skutecny snimek (vystup "real") a zobrazene mezisnimky se
 // na GPU zmensi na 64 x 36 (retez polovicnich blitu = prumer bloku), miniatury se o par snimku pozdeji prectou a na
@@ -2511,8 +2220,6 @@ static void FgDestroyOut() {
             g_expH[s][i] = nullptr;
             g_expMem[s][i] = VK_NULL_HANDLE;
         }
-    FgSharpDestroy();
-    FgUiaDestroy();
     FgDgWatchDestroy();
     g_dw.failed = false;
     for (FgOut& o : g_fgOut) {
@@ -2664,8 +2371,6 @@ static bool FgImport() {
     FgExportOut(usage);
     g_fgImgOk = true;
     g_fgFresh = true;
-    FgSharpCreate();
-    FgUiaCreate();
     Log("prezentace: obrazy importovany %ux%u x%d, VkFormat %d, usage 0x%X (generace %d)%s; vystupy x%d (generovane "
         "x%d = nasobek zatim az %dx, dalsi podle potreby)%s",
         g_fgBbW, g_fgBbH, kFgK, (int)g_fgFmt, ps->img[0].usage, gen, g_fgHlOk ? g_fgHlNoDlssg ? " + HUD-less (jen FSR FG)" : " + HUD-less" : " bez HUD-less", kFgOut,
@@ -2836,8 +2541,7 @@ static void FgQueryAvailFsr() {
     if (!g_ffgAvail) Log("FG: %s", g_ffgAvailWhy.c_str());
 }
 
-// Kontext FSR FG: displaySize = backbuffer, maxRenderSize = velikost obrazu MV a hloubky (most g_w x g_h; mensi
-// render casti B je sub-rect a predava se az v PrepareV2::renderSize). Priznaky 0 = hloubka 0 near .. 1 far, konecna
+// Kontext FSR FG: displaySize = backbuffer, maxRenderSize = velikost obrazu MV a hloubky (most g_w x g_h). Priznaky 0 = hloubka 0 near .. 1 far, konecna
 // far, LDR, MV v rozliseni renderu bez jitteru. Popisy jsou staticke (ffx_api.h: ukazatele ziji do ffxDestroyContext).
 // Prvni vytvoreni trva stovky ms (preklad pipeline), dalsi desitky ms. false = selhalo (FgFail).
 static bool FgCreateFsr() {
@@ -3093,25 +2797,20 @@ static void FgEnsureFeature(uint32_t mode) {
         cp.Width = g_fgBbW;
         cp.Height = g_fgBbH;
         cp.NativeBackbufferFormat = (unsigned)g_fgFmt;
-        cp.RenderWidth = g_w;   // obrazy MV a hloubky (cast B: platny sub-rect se predava pri vyhodnoceni)
+        cp.RenderWidth = g_w;   // obrazy MV a hloubky
         cp.RenderHeight = g_h;
         cp.DynamicResolutionScaling = dyn;
         // HUD-less (K5): s obrazy od proxy se predava vzdy (snimek bez platneho HUD-less = backbuffer)
         const unsigned hlFlag = NVSDK_NGX_DLSSG_ResourceFlags_HUDLess;
-        const bool uia = g_uaOk && FgHlGenD();  // maska UI (DlssgUiAlpha, v25u)
-        const unsigned uaFlag = NVSDK_NGX_DLSSG_ResourceFlags_UIAlpha;
         const unsigned always = NVSDK_NGX_DLSSG_ResourceFlags_Backbuffer | NVSDK_NGX_DLSSG_ResourceFlags_MVecs |
                                 NVSDK_NGX_DLSSG_ResourceFlags_Depth | NVSDK_NGX_DLSSG_ResourceFlags_OutputInterpolated |
-                                NVSDK_NGX_DLSSG_ResourceFlags_OutputReal | (FgHlGenD() ? hlFlag : 0u) | (uia ? uaFlag : 0u);
-        const unsigned never = NVSDK_NGX_DLSSG_ResourceFlags_UI | (uia ? 0u : uaFlag) |
+                                NVSDK_NGX_DLSSG_ResourceFlags_OutputReal | (FgHlGenD() ? hlFlag : 0u);
+        const unsigned never = NVSDK_NGX_DLSSG_ResourceFlags_UI | NVSDK_NGX_DLSSG_ResourceFlags_UIAlpha |
                                NVSDK_NGX_DLSSG_ResourceFlags_BidirectionalDistortionField | (FgHlGenD() ? 0u : hlFlag);
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_ResourceAlwaysProvided_Flags, always);
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_ResourceNeverProvided_Flags, never);
-        // UIR (skladani UI z HUD-less a UI barva/alfa): UI barvu/alfu nedodavame; DlssgUir=1 jen pokus, zda ovladac
-        // pak prijme preset B v NVIDIA App (v25t)
-        const unsigned uir = g_fgCfg.dlssgUir || uia ? 1u : 0u;
-        NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, uir);
-        if (uir) Log("FG: DLSS-G UserInterfaceRecompositionEnabled = 1 (%s)", uia ? "maska UI DlssgUiAlpha" : "[fg] DlssgUir, pokus");
+        // UIR (skladani UI z HUD-less a UI barva/alfa) vypnuto: UI barvu/alfu nedodavame
+        NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, 0);
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_AsyncCreateEnabled, 0);
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_Width, g_fgBbW);  // jinak varovani "deprecated Width/Height"
         NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_Height, g_fgBbH);
@@ -3132,7 +2831,7 @@ static void FgEnsureFeature(uint32_t mode) {
         if (g_dlssg && vr == VK_SUCCESS) NVSDK_NGX_VULKAN_ReleaseFeature(g_dlssg);
         g_dlssg = nullptr;
         if (vr != VK_SUCCESS || !dyn) break;
-        dyn = false;  // druhy pokus bez dynamickeho rozliseni (v casti B pak FG stoji)
+        dyn = false;  // druhy pokus bez dynamickeho rozliseni
     }
     FgResume();
     if (!g_dlssg) {
@@ -3205,11 +2904,7 @@ static NVSDK_NGX_Result FgRecordDlssg(VkCommandBuffer cmd, int k, int j, const F
     NVSDK_NGX_Resource_VK rHl = hl ? NVSDK_NGX_Create_ImageView_Resource_VK(g_fgHlView[k], g_fgHl[k].img, colorRange,
                                                                             g_fgFmt, g_fgBbW, g_fgBbH, false)
                                    : rBB;
-    const VkImageSubresourceRange uaRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    NVSDK_NGX_Resource_VK rUa = NVSDK_NGX_Create_ImageView_Resource_VK(g_uaImg.view, g_uaImg.img, uaRange,
-                                                                       VK_FORMAT_R8_UNORM, g_fgBbW, g_fgBbH, false);
-    const bool uia = g_uaOk && FgHlGenD();  // i bez HUD-less snimku (prazdna maska, FgUiaRecord)
-    NVSDK_NGX_VK_DLSSG_Eval_Params ep = {&rBB, &rDep, &rMv, FgHlGenD() ? &rHl : nullptr, nullptr, uia ? &rUa : nullptr,
+    NVSDK_NGX_VK_DLSSG_Eval_Params ep = {&rBB, &rDep, &rMv, FgHlGenD() ? &rHl : nullptr, nullptr, nullptr,
                                          nullptr, &rInt, &rReal, nullptr};
     NVSDK_NGX_DLSSG_Opt_Eval_Params op = NVSDK_NGX_DLSSG_Opt_Eval_Params{};
     op.multiFrameCount = (unsigned)count;
@@ -3324,7 +3019,7 @@ static ffxReturnCode_t FgRecordFsr(VkCommandBuffer cmd, int k, int j, const FgSn
     p.frameID = g_fgFrameId;
     p.flags = 0;
     p.commandList = cmd;
-    p.renderSize = {sn.rW, sn.rH};  // cast B: sub-rect od (0, 0) v obrazech g_w x g_h
+    p.renderSize = {sn.rW, sn.rH};
     p.jitterOffset = {0.0f, 0.0f};  // backbuffer i MV jsou bez jitteru
     p.motionVectorScale = {g_cfg.mvScaleX, g_cfg.mvScaleY};
     p.frameTimeDelta = (float)g_fgIntervalMs;
@@ -3377,7 +3072,7 @@ static ffxReturnCode_t FgRecordFsr(VkCommandBuffer cmd, int k, int j, const FgSn
 }
 
 // Snapshot vstupu generatoru pro snimek mostu B: vola ProcessFrame po bariere "post" (MV v SHADER_READ_ONLY, DEPTH_IN
-// v GENERAL, oba platne v sub-rectu g_rW x g_rH). Bez FG (g_fgSnapWanted = false) nic.
+// v GENERAL). Bez FG (g_fgSnapWanted = false) nic.
 // Obraz MV snimku mostu B (vola ProcessFrame pred mv.comp, jen DLAA s presenterem): se snapshotem rovnou obraz MV
 // snapshotu B % 3 a jeho set 1 - FgSnapshot pak MV nekopiruje. Jinak beze zmeny (g_mvImg).
 static void FgMvTarget(uint64_t B, OwnImg** img, VkDescriptorSet* set) {
@@ -3404,7 +3099,7 @@ static void FgSnapshot(VkCommandBuffer cmd, uint64_t B, bool camOk, bool reset) 
         IB(s.mv.img, COLOR, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, DST)};
     PB(cmd, ALL, XFER, mvDirect ? 1 : 3, pre);
     VkImageCopy c = {};
-    c.extent = {g_rW, g_rH, 1};
+    c.extent = {g_w, g_h, 1};
     if (!mvDirect) {
         c.srcSubresource = {COLOR, 0, 0, 1};
         c.dstSubresource = {COLOR, 0, 0, 1};
@@ -3423,8 +3118,8 @@ static void FgSnapshot(VkCommandBuffer cmd, uint64_t B, bool camOk, bool reset) 
     s.camOk = camOk;
     memcpy(s.cam, g_sh->cam, sizeof s.cam);
     memcpy(s.prevCam, g_sh->prevCam, sizeof s.prevCam);
-    s.rW = g_rW;
-    s.rH = g_rH;
+    s.rW = g_w;
+    s.rH = g_h;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3614,34 +3309,6 @@ static void FgCostSample(double ms, uint32_t mode) {
     ps->fgCostCount = g_fcCount;
 }
 
-// Ladici casova osa GPU (priznak 256 planu [debug] AbPlan): surove znacky do bms_dlss_tl_h.csv
-struct TlRec {
-    char t;
-    uint64_t id, a, b;
-};
-static std::vector<TlRec> g_tl;
-static std::mutex g_tlMx;
-static void TlAdd(char t, uint64_t id, uint64_t a, uint64_t b) {
-    if (!g_ps || !(g_ps->abFlags & 256u)) return;
-    std::lock_guard<std::mutex> lk(g_tlMx);
-    if (g_tl.size() < 60000) g_tl.push_back({t, id, a, b});
-}
-static void TlFlush() {
-    if (!g_ps || (g_ps->abFlags & 256u)) return;
-    std::lock_guard<std::mutex> lk(g_tlMx);
-    if (g_tl.empty()) return;
-    static int s_n;
-    wchar_t p[MAX_PATH];
-    GetModuleFileNameW(nullptr, p, MAX_PATH);
-    wchar_t* sl = wcsrchr(p, L'\\');
-    if (sl) swprintf(sl + 1, 40, L"bms_dlss_tl_h%d.csv", s_n++);
-    if (FILE* f = _wfopen(p, L"w")) {
-        for (const TlRec& r : g_tl) fprintf(f, "%c,%llu,%llu,%llu\n", r.t, (unsigned long long)r.id, (unsigned long long)r.a, (unsigned long long)r.b);
-        fclose(f);
-    }
-    g_tl.clear();
-}
-
 static void FgCollectTs(int c) {
     if (!g_fgTsUsed[c] || !g_fgQpool) return;
     g_fgTsUsed[c] = false;
@@ -3651,7 +3318,6 @@ static void FgCollectTs(int c) {
         return;
     if (t[1] >= t[0]) {
         const double ms = (double)(t[1] - t[0]) * g_tsPeriod * 1e-6;
-        TlAdd('F', g_fgLastN, t[0], t[1]);
         g_fgSt.eval.add(ms);
         if (g_fgTsGen[c] >= 0 && ms < 100.0)  // adaptivni rezimy: cena generatoru na skutecny snimek (vypnuti zbytecneho)
             g_ad.genMsEma = g_ad.genMsEma > 0.0 ? g_ad.genMsEma + 0.05 * (ms - g_ad.genMsEma) : ms;
@@ -3671,7 +3337,6 @@ static void FgCollectTs(int c) {
 static void FgPublishStats(LONGLONG now) {
     BmsdPresentShared* ps = g_ps;
     if (!ps) return;
-    TlFlush();
     if (!g_fgStatQpc) g_fgStatQpc = now;
     const double el = FgMs(g_fgStatQpc, now);
     if (el < 5000.0) return;
@@ -3987,11 +3652,6 @@ static void FgTryAttach() {
         g_fgDead = true;
         return;
     }
-    if (!ps->presenterInMain) {  // S2: prezentuje druha instance helperu, tady nic
-        Log("prezentace: kanal patri druhe instanci helperu (HelperPresent=1) - hlavni helper neprezentuje");
-        g_fgDead = true;
-        return;
-    }
     swprintf(name, 128, L"Local\\bms_dlss_%lu_pframe", g_fgPid);
     g_fgEvFrame = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name);
     swprintf(name, 128, L"Local\\bms_dlss_%lu_pdone", g_fgPid);
@@ -4046,15 +3706,10 @@ static void FgInit(DWORD pid) {
             Log("config [debug]: SelfCheckTest=%d - TEST: adaptivni rezimy se podle odhadu ceny generatoru nevypinaji",
                 g_fgCfg.scTest);
     }
-    g_fgCfg.sharpenGen = std::max(0.0f, std::min(1.0f, IniFloat(L"SharpenGen", 0.0f, L"fg")));
     g_fgCfg.dlssgVmEdge = std::max(0, std::min(4, num(L"DlssgWeaponEdge", 2)));
     g_fgCfg.dlssgVmEdgeDepth = num(L"DlssgWeaponEdgeDepth", 1) ? 1 : 0;
     Log("config [fg]: DlssgWeaponEdge=%d DlssgWeaponEdgeDepth=%d%s", g_fgCfg.dlssgVmEdge, g_fgCfg.dlssgVmEdgeDepth,
         g_fgCfg.dlssgVmEdge ? "" : " (vypnuto)");
-    g_fgCfg.dlssgUir = num(L"DlssgUir", 0) ? 1 : 0;
-    g_fgCfg.dlssgUiAlpha = num(L"DlssgUiAlpha", 0) ? 1 : 0;
-    g_fgCfg.uiAlphaThr = std::max(0.5f, std::min(64.0f, IniFloat(L"UiAlphaThreshold", 3.0f, L"fg")));
-    g_fgCfg.uiAlphaWeapon = num(L"UiAlphaWeapon", 1) ? 1 : 0;
     g_fgCfg.dynRes = num(L"DynamicRes", 1) != 0;
     g_fgCfg.menuDetect = num(L"MenuDetection", 0) != 0;
     g_fgCfg.fsrVersion = Narrow(IniStr(L"fg", L"FsrVersion", L"").c_str());
@@ -4880,9 +4535,7 @@ static void FgOnPresentMsg(LONGLONG tWake) {
         const FgSnap& c = g_fgSnap[B % kFgSnap];
         if (c.valid && c.B == B && g_fgPresView[k]) sn = &c;
     }
-    // (FSR FG bere sub-rect renderu vzdy - PrepareV2::renderSize)
-    const bool subOk = !sn || fsrGen || (adapt && !dgAdapt) || g_fgCfg.dynRes || (sn->rW == g_w && sn->rH == g_h);
-    bool gen = sn && subOk && !ps->fgPause && windowOk;
+    bool gen = sn && !ps->fgPause && windowOk;
     bool reset = false;
     // FSR FG: po zaseknuti hry (interval skutecnych snimku aspon 3x delsi nez obvykly a nad 40 ms) se mezisnimek
     // nedela - pres velky skok kamery ho FSR sklada spatne (pokrouceny obraz i HUD); bere se jako reset historie.
@@ -5061,7 +4714,6 @@ static void FgOnPresentMsg(LONGLONG tWake) {
             } else {
                 // nasobek > 2: nGen vyhodnoceni za sebou (idx 1..nGen) do jednoho command bufferu
                 NVSDK_NGX_Result er = NVSDK_NGX_Result_Success;
-                if (g_uaOk && FgHlGenD()) FgUiaRecord(cmd, k, hl, *sn);  // maska UI (DlssgUiAlpha) + zbran (v25w)
                 FgVmdRecord(cmd, *sn);  // okraj zbrane (DlssgWeaponEdge); bez volby nic
                 if (dgAdapt) {  // volani podle planu (posledni je uzaviraci); reset jen u jedineho volani (1,1)
                     for (int q = 0; q < apl.nCalls && NVSDK_NGX_SUCCEED(er); ++q)
@@ -5094,11 +4746,6 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                     gen = false;
                     continue;
                 }
-            }
-            // [fg] SharpenGen: generovane snimky doostrit (vsechny rezimy generatoru)
-            if (g_fsOk) {
-                const int nS = afg ? apl.n : fsrGen ? 1 : nGen;
-                for (int g = 0; g < nS; ++g) FgSharpRecord(cmd, g_fgOut[j].interp[g].img);
             }
             if (ts) {
                 vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_fgQpool, c * 2 + 1);
@@ -5267,7 +4914,6 @@ static void FgOnPresentMsg(LONGLONG tWake) {
                           : !have            ? "ceka se na obrazy mostu (DLSS / FSR musi bezet)"
                           : !B               ? "snimek bez mostu (menu hry, nacitani, nebo je mod vypnuty)"
                           : !sn              ? "pro snimek nejsou MV (upscaler DLSS / FSR nebezi)"
-                          : !subOk           ? "zmenseny render (cast B) bez DynamicRes"
                           : hitch            ? "zaseknuti hry (dlouhy interval snimku)"
                           : reset            ? "reset historie (strih, prvni snimek)"
                                              : "";

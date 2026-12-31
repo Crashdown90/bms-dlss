@@ -65,7 +65,6 @@ DWORD g_gpRefreshMode = 4; // [fg] LiveRefreshMode: 1 = novy swapchain, 2 = okno
                            // (oboji po LiveRefreshMs), 4 = WS_EX_LAYERED hned pri zapnuti (present.cpp)
 int g_gpRefreshStage;
 LONG g_gpScLost;  // swapchain presenteru vznikl pri g_atLostTop (alttab.inl); jen vlakno presenteru
-volatile LONG g_gpRefreshKick;  // hlavni vlakno: obnovu swapchainu presenteru provest hned ([fg] OffWindow)
 // Vlakno hry (ScHealComposed): swapchain presenteru i s povrchem znovu - zobrazeni jde pres kompozici DWM, ackoli
 // okno hry je v popredi a zabira cely monitor (swapchain vznikl, kdyz okno v popredi nebylo; v102x)
 volatile LONG g_gpRecreateReq;
@@ -157,26 +156,6 @@ static volatile float g_gpRyMed, g_gpRyP99, g_gpRyLong;  // median, p99 (ms), % 
 static volatile LONGLONG g_gpRyFrom;                     // zacatek intervalu (QPC)
 // v103k: rytmus podle skutecneho casu, kdy obraz muze na displej: pozdejsi z volani present a konce kopie na GPU (casova
 // znacka). Interval volani present na CPU (g_gpIvBuf) pri plnem GPU neukaze, ze kopie jeste ceka.
-static volatile double g_abOutCap;  // [debug] AbPlan oN: strop vystupu (napodobeni RTSS / V-Sync v ovladaci)
-// Slepy test plynulosti ([debug] BlindTest, blind.inl): podil obrazu (miliontiny) posunutych o g_blUs; jen kdyz test bezi
-static volatile LONG g_blOn, g_blPpm, g_blUs, g_blShown, g_blHit;
-static CRITICAL_SECTION g_blCs;
-static std::vector<float> g_blIv;
-static LONGLONG BlindShift(LONGLONG target) {
-    if (!g_blOn || !target) return target;
-    static LONGLONG s_prev;
-    static double s_iv;
-    static uint32_t s_x;
-    if (!s_x) s_x = (uint32_t)Qpc() | 1u;
-    const double iv = s_prev ? Ms(s_prev, target) : 0.0;
-    s_prev = target;
-    if (iv > 0.5 && iv < 60.0) s_iv = s_iv > 0.0 ? s_iv + 0.02 * (iv - s_iv) : iv;
-    InterlockedIncrement(&g_blShown);
-    s_x ^= s_x << 13, s_x ^= s_x >> 17, s_x ^= s_x << 5;
-    if ((LONG)(s_x % 1000000u) >= g_blPpm) return target;
-    InterlockedIncrement(&g_blHit);
-    return target + (LONGLONG)(std::min((double)g_blUs / 1000.0, 0.9 * s_iv) * (double)g_qpf.QuadPart / 1000.0);
-}
 // Rezim nizke latence ovladace (NVCP) uspava vlakno uvnitr vkQueuePresentKHR (0,5-10 ms u ~3 % presentu pri plnem GPU), i kdyz je kopie
 // hotova - obrazy pak vychazeji pozde. Fronty oznacene jako "mimo poradi" (VK_NV_low_latency2, vkQueueNotifyOutOfBandNV; presne pro
 // generovani snimku) to nemaji: dlouhych presentu 288 -> 9 z 9400, mimo pasmo 4x 2,0 -> 0,7 % (docs/cena-fg-2.md kap. 15).
@@ -187,9 +166,6 @@ static LONGLONG BlindShift(LONGLONG target) {
 static int g_gpLowLat = -1;
 static bool g_gpEngDxvk = true;  // [debug] PresentEngineDxvk: jmeno enginu instance presenteru (1 = "DXVK", 0 = jako do 1.4.4)
 static bool g_gpLlOk;
-static int g_abLead = -1;  // [debug] AbPlan lN: pevny predstih (us), -1 = podle mereni
-static volatile LONG g_tlOn;  // ladici casova osa GPU (abplan.inl)
-static void TlAdd(char t, uint64_t id, uint64_t a, uint64_t b);
 static void GpQualPush(float iv, LONGLONG now);
 // Nova cesta zobrazeni (prime cteni vystupu, REALTIME) prave bezi
 static bool GpPathOn() { return g_sh && g_sh->gpQueue && (g_sh->abFlags & BMSD_GPF_DIRECT); }
@@ -242,7 +218,7 @@ static void GpLeadPush(const GpE3& r, LONGLONG g1, LONGLONG e) {
     if (need > g_gpLead) g_gpLead = need;
     else g_gpLead = std::max(need, g_gpLead - 0.05);  // zpet pomalu (0,1 ms/s)
     if (g_gpLead < 0.2 && need <= 0.0) g_gpLead = 0.0;
-    g_sh->genLeadUs = g_abLead >= 0 ? (uint32_t)g_abLead : (uint32_t)(g_gpLead * 1000.0);
+    g_sh->genLeadUs = (uint32_t)(g_gpLead * 1000.0);
 }
 static void GpE3Done(const GpE3& r, LONGLONG g0, LONGLONG g1) {
     if (!r.p0 || !g1) return;
@@ -281,7 +257,6 @@ static void GpE3Stat(std::vector<float>& b, double o[7]) {  // median, sd, p1, p
     b.clear();
 }
 static void GpQualPush(float iv, LONGLONG now) {
-    if (g_blOn) return;
     if (!g_gpQualQ) g_gpQualQ = now;
     if (g_gpQualBuf.size() < 4096) g_gpQualBuf.push_back(iv);
     if (now - g_gpQualQ < g_qpf.QuadPart || g_gpQualBuf.size() < 30) return;
@@ -936,8 +911,6 @@ bool GpEnsureSwapchain() {
         // FG zapnuta za behu: posledni snimek DXVK v okne hry muze zustat v Independent Flip (displej ho dal
         // skenuje), swapchain presenteru jde pres "Composed: Copy with GPU GDI" a neni videt (pomuze Alt+Tab).
         // Jednou: DWM vyhodit z iFlip okna hry (WS_EX_LAYERED tam a zpet), za 150 ms novy swapchain i s povrchem.
-        if (g_gpSc && g_gpRefreshAt && g_gpRefreshAt != ~0ull && InterlockedExchange(&g_gpRefreshKick, 0))
-            g_gpRefreshAt = GetTickCount64();
         if (g_gpSc && g_gpRefreshAt && g_gpRefreshAt != ~0ull && GetTickCount64() >= g_gpRefreshAt) {
             if (g_gpRefreshStage == 0 && (g_gpRefreshMode & 2) && g_ctl && IsWindow(g_gameWnd)) {
                 PostMessageW(g_ctl, WMP_UNSTICK, (WPARAM)g_gameWnd, 0);
@@ -1173,14 +1146,6 @@ bool GpCopy(uint64_t seq, bool block, GpPend* out) {
             }
             LcDispSet(g_gpLcSlot[c], 0, 0, GpTrToQpc(ts[1]));
             GpE3Done(g_gpE3[c], GpTrToQpc(ts[0]), GpTrToQpc(ts[1]));
-            TlAdd('C', g_gpE3[c].seq, ts[0], ts[1]);
-            if (g_tlOn && g_gpE3[c].p0) {  // present zpet na hodiny GPU (pro spolecnou osu)
-                auto toG = [](LONGLONG q) { return g_gpCalGpu + (int64_t)((double)(q - g_gpCalQpc) * 1e9 / (double)g_qpf.QuadPart / g_gpTsNs); };
-                TlAdd('P', g_gpE3[c].seq, toG(g_gpE3[c].p0), toG(g_gpE3[c].p1));
-                TlAdd('Q', g_gpE3[c].seq, (uint64_t)g_gpE3[c].p0, (uint64_t)g_gpE3[c].p1);
-                TlAdd('U', g_gpE3[c].seq, (uint64_t)GpTrToQpc(ts[1]), (uint64_t)g_gpE3[c].tgt);
-                TlAdd('T', g_gpE3[c].seq, toG(g_gpE3[c].tgt), toG(g_gpE3[c].sub));
-            }
         }
         g_gpE3[c].p0 = 0;
         g_gpTrSlot[c] = -1;
@@ -1405,12 +1370,6 @@ void GpShow(const GpPend& d) {
         const LONGLONG now = Qpc();
         if (d.target > now && Ms(now, d.target) < 50.0) GpSleepUntil(d.target);
     }
-    if (g_abOutCap > 0.0) {
-        static LONGLONG s_last;
-        const LONGLONG per = (LONGLONG)((double)g_qpf.QuadPart / g_abOutCap);
-        if (s_last && Qpc() < s_last + per) GpSleepUntil(s_last + per);
-        s_last = std::max(s_last + per, Qpc() - per);
-    }
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &g_gpScDone[idx];
@@ -1437,11 +1396,6 @@ void GpShow(const GpPend& d) {
         g_gpStIv.add(iv);
         g_gpStIvSq += iv * iv;
         if (g_gpIvBuf.size() < 8192) g_gpIvBuf.push_back((float)iv);
-        if (g_blOn) {
-            EnterCriticalSection(&g_blCs);
-            if (g_blIv.size() < 65536) g_blIv.push_back((float)iv);
-            LeaveCriticalSection(&g_blCs);
-        }
         if (g_fgFree && !GpPathOn()) GpQualPush((float)iv, p0);
     }
     g_gpLastPresQpc = p0;
@@ -1467,7 +1421,7 @@ void GpProcess(uint64_t seq) {
     if (g_gpFailed || !d.seq) return;
     d.flags = g_gpCurFlags;
     d.real = g_gpCurReal;
-    d.target = BlindShift(g_gpCurPost);
+    d.target = g_gpCurPost;
     GpShow(d);
 }
 
@@ -1491,7 +1445,7 @@ static bool GpQueueRun(uint64_t pub, uint64_t pre, uint64_t dec) {  // dec = do 
             const int k = (int)(d.seq % g_gpN);
             if (g_sh->gpQSeq[k] == d.seq) {
                 d.ready = true;
-                d.target = BlindShift((LONGLONG)g_sh->gpQPost[k]);
+                d.target = (LONGLONG)g_sh->gpQPost[k];
                 d.flags = g_sh->gpQFlags[k];
                 d.lead = g_sh->genLeadUs;
                 d.real = (LONGLONG)g_sh->gpQReal[k];

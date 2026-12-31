@@ -1,5 +1,5 @@
 // Rozhrani interop z DXVK v3.1.1 (src/d3d9/d3d9_interfaces.h), poradi metod musi sedet.
-// Pouziva most (interop.cpp) i prezentacni kanal spiku S2 (present.cpp).
+// Pouziva most (interop.cpp) i prezentacni kanal (present.cpp).
 #pragma once
 #include <d3d9.h>
 #include <vulkan/vulkan.h>

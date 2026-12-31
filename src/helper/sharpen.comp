@@ -1,7 +1,6 @@
 // bms-dlss: doostreni po DLSS - RCAS (Robust Contrast Adaptive Sharpening) z AMD FidelityFX FSR 1.
 // Vlastni prepis algoritmu z ffx_fsr1.h do GLSL (vcetne potlaceni sumu, FSR_RCAS_DENOISE).
-// Zaroven vraci alfu ze vstupu sceny (alfa vystupu DLSS je nesmysl, Guide 3.16). V casti B (od verze 10) je vstup
-// sub-rect COLOR_IN a vystup cely obraz: alfa z texelu pod stredem vystupniho pixelu (alphaScale, viz alpha.comp).
+// Zaroven vraci alfu ze vstupu sceny (alfa vystupu DLSS je nesmysl, Guide 3.16). alphaScale viz alpha.comp.
 // Varianta SC_OUT (sharpen_sc_comp.h, [bridge] HighPrecision): obrazy jsou R16G16B16A16_SFLOAT s linearnimi hodnotami.
 // RCAS pocita v prostoru krivky sRGB rozsirene nad 1.0 a delene hodnotou pro kSpeak (stejny tvar krivky jako u LDR,
 // rozsah 0..1 pro omezeni laloku), vysledek se vraci do linearnich hodnot bez orezu na 1.0.

@@ -1,6 +1,6 @@
 // bms-dlss, krok 3b: most mezi DXVK (32bit, ve hre) a 64bitovym helperem.
 //
-// Kazdy snimek na konci sceny (cast B: misto enginoveho roztazeni sceny, viz nize):
+// Kazdy snimek na konci sceny:
 //   A) na fronte DXVK: kopie barvy sceny, hloubky (D24S8, na AMD D32S8 - format bere DXVK) a - kdyz proxy v tomto snimku prehrala nejaky pohyblivy
 //      objekt - MV objektu (OBJMV, RGBA32F) do sdilenych obrazu, signal semProxy = N. (Linearni hloubka R32F se od
 //      verze 10 nekopiruje, helper ji nikdy necetl; sdileny obraz LINDEPTH_IN zustava kvuli rozlozeni.)
@@ -8,12 +8,6 @@
 //      signal semHelper = N
 //   B) na fronte DXVK: ceka semHelper >= N, kopie COLOR_OUT zpet do barvy sceny
 // DXVK pak pokracuje post-processingem a HUD nad upravenym obrazem.
-//
-// Cast B (od verze 10, mat_viewportscale < 1): hra kresli scenu do leveho horniho rohu plnych cilu. Sdilene obrazy
-// zustavaji velke jako povrch sceny, kopie A bere jen sub-rect renderu (barva, hloubka, OBJMV), helper z nej udela
-// cely obraz W x H a kopie B ho zapise do cele barvy sceny - presne tam, kam by engine roztahl sub-rect (proxy pak
-// jeho draw potlaci). Zmena renderu = jen zprava helperu (frameValue = 0, nova DLSS feature), zadny reimport. Kdyz
-// DLSS pro dany render nejde (helperRenderOk = 0), most v casti B nedela nic a roztahuje engine.
 //
 // Synchronizace CPU ([bridge] Pipeline, Alt+ScrollLock):
 //   synchronni (puvodni): po A hra na CPU ceka (max 100 ms), az helper snimek N odesle na GPU, teprve pak B. Po
@@ -43,7 +37,6 @@
 #include "dxvk_interop.h"  // ID3D9VkInteropTexture, ID3D9VkInteropDevice (DXVK v3.1.1)
 #include "interop.h"
 
-void Tl_Add(char t, uint64_t id, uint64_t a, uint64_t b);  // present.cpp (ladici casova osa GPU)
 
 namespace {
 
@@ -140,7 +133,6 @@ uint32_t g_presetSent;       // preset naposledy predany helperu
 volatile uint32_t g_inputMode;  // vstup DLSS (BMSD_INPUT_*) pozadovany proxy
 uint32_t g_inputModeSent;       // vstup DLSS naposledy predany helperu
 volatile float g_sharpness;  // doostreni po DLSS 0..1
-volatile uint32_t g_depthMode;  // hloubka pro DLSS (BMSD_DEPTH_*), predava se kazdy snimek
 volatile int32_t g_liveSignX = 1, g_liveSignY = 1;  // znamenko jitteru z klavesy
 volatile float g_outScale = 1.0f;  // vystup DLSS (S) pozadovany proxy
 float g_outScaleSent = 1.0f;       // S naposledy predane helperu
@@ -150,11 +142,9 @@ uint32_t g_upscalerSent = BMSD_UPSCALER_AUTO;          // upscaler naposledy pre
 uint32_t g_loggedOutW, g_loggedOutH;
 float g_loggedOutScale;
 int32_t g_loggedPerf = -2;
-// Render (vstup DLSS, cast B = sub-rect povrchu sceny) naposledy predany helperu; 0 = jeste zadny
+// Render (vstup DLSS = cely povrch sceny) naposledy predany helperu; 0 = jeste zadny
 uint32_t g_renderSentW, g_renderSentH;
 uint32_t g_loggedRenderW, g_loggedRenderH;  // LogOutput: render u naposledy zalogovaneho vystupu
-uint32_t g_subIdleW, g_subIdleH;            // cast B bez DLSS: render, pro ktery uz je to v logu
-bool g_loggedMirrorB;
 uint64_t g_lastOkFrame;      // posledni snimek hry, jehoz vysledek mostu se zapsal do sceny
 bool g_haveOkFrame;
 // Frame Generation (od verze 12): prezentace bezi v hlavnim helperu ([fg] Mode != 0 pri startu hry) - helper se pak
@@ -296,10 +286,7 @@ void LogOutput() {
     g_loggedRenderW = rw;
     g_loggedRenderH = rh;
     if (perf < 0) return;  // DLSS v helperu nebezi (duvod uz je v logu)
-    if (rw && rh && (rw != g_resW || rh != g_resH))  // cast B: vystup = povrch sceny, rezim podle pomeru
-        Log("vystup DLSS: %ux%u (cast B: vstup %ux%u, pomer %.3f, %s)", w, h, rw, rh, (double)rw / (double)g_resW,
-            PerfName(perf));
-    else if (g_outScaleSent > 1.0001f && sc < 1.0001f)
+    if (g_outScaleSent > 1.0001f && sc < 1.0001f)
         Log("vystup DLSS: %ux%u (%sx, %s) - pozadovano %sx nejde: %s", w, h, ScaleStr(sc).c_str(), PerfName(perf),
             ScaleStr(g_outScaleSent).c_str(), g_sh->helperMsg);
     else
@@ -774,7 +761,7 @@ bool PollReq() {
     return false;
 }
 
-// rw x rh = render tohoto snimku (cast B: sub-rect; jinak = w x h), predava se helperu spolu s novymi obrazy
+// rw x rh = render tohoto snimku (= w x h), predava se helperu spolu s novymi obrazy
 // 0 = selhalo, 1 = helper obrazy importoval, 2 = import jeste bezi (snimky se do potvrzeni vynechavaji, PollReq)
 // colFmt = format COLOR_IN / COLOR_OUT: B8G8R8A8_UNORM (hodnoty sRGB), nebo R16G16B16A16_SFLOAT (linearni hodnoty barvy
 // sceny povysene DXVK, prima kopie tam i zpet - [bridge] HighPrecision)
@@ -880,7 +867,7 @@ int CreateSharedImages(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, VkForma
     g_sh->outScale = g_outScaleSent;
     g_upscalerSent = g_upscalerReq;  // i upscaler pred generation (jako preset)
     g_sh->upscaler = g_upscalerSent;
-    g_renderSentW = rw;  // totez render (cast B): pri zmene rozliseni s mat_viewportscale < 1 jedna feature
+    g_renderSentW = rw;
     g_renderSentH = rh;
     g_sh->renderWidth = rw;
     g_sh->renderHeight = rh;
@@ -1238,10 +1225,9 @@ const char* Interop_WhyIdle() {
     if (g_failed) return "most selhal (viz CHYBA vyse; restartuj hru)";
     if (g_mode == BMSD_MODE_OFF) return "most je vypnuty (Alt+F8 nebo [bridge] StartMode)";
     if (!g_sh || !g_sh->helperReady) return "helper neni pripraven";
-    if (g_mode == BMSD_MODE_MIRROR) return "zrcadleni se pri zmensenem renderu nepodporuje";
     if (g_mode == BMSD_MODE_DLAA && g_sh->dlaaStatus < 0) return "DLSS neni dostupne (viz bms_dlss_helper.log)";
     if (g_mode == BMSD_MODE_DLAA && !g_sh->helperRenderOk)
-        return "DLSS pro tento render nebezi (viz bms_dlss_helper.log)";
+        return "DLSS nebezi (viz bms_dlss_helper.log)";
     return nullptr;
 }
 
@@ -1251,7 +1237,6 @@ void Interop_SetInputMode(uint32_t mode) { g_inputMode = mode < BMSD_INPUT_COUNT
 
 void Interop_SetSharpness(float s) { g_sharpness = s; }
 
-void Interop_SetDepthMode(uint32_t mode) { g_depthMode = mode < BMSD_DEPTH_COUNT ? mode : BMSD_DEPTH_RAW; }
 
 void Interop_SetJitterSign(int32_t sx, int32_t sy) {
     g_liveSignX = sx;
@@ -1337,14 +1322,14 @@ void Interop_OnPresent() {
                      g_sh->objMvStatValPixels, g_sh->objMvStatValMean, g_sh->objMvStatValMax,
                      g_sh->objMvStatValMean < 0.05f ? "OK" : "CHYBA, cil < 0.05");
     }
-    char partB[720], lat[512], rm[1600];  // rm: maska, lasery, posouvane textury (640 B orezavalo)  // partB: cast B vcetne pocitadel LightsB (400 B radek orezavalo)
-    ProxyPartBPerf(partB, sizeof partB);  // cast B: prazdne, kdyz se v intervalu neobjevila
+    char vps[160], lat[512], rm[1600];  // rm: maska, lasery, posouvane textury (640 B orezavalo)
+    ProxyViewportPerf(vps, sizeof vps);   // viewporty: prazdne, kdyz se nic neobvykleho nestalo
     ProxyLatencyPerf(lat, sizeof lat);    // regulator latence: prazdne pri [latency] Mode=0
     ProxyReactivePerf(rm, sizeof rm);     // maska reaktivity: prazdne pri [upscale] ReactiveMask=0
     char cam[640];
     ProxyCamInputPerf(cam, sizeof cam);   // otaceni kamery a vstup mysi za interval (+ diagnostika kurzoru hry)
     Log("vykon %.1f s: %.1f FPS, snimek prum %.2f / max %.2f ms | %s | %s%s%s%s%s%s", el / 1000.0,
-        g_stFrame.n * 1000.0 / el, g_stFrame.avg(), g_stFrame.max, bridge, obj, objHelper, partB, lat, rm, cam);
+        g_stFrame.n * 1000.0 / el, g_stFrame.avg(), g_stFrame.max, bridge, obj, objHelper, vps, lat, rm, cam);
     g_stFrame = g_stTotal = g_stWait = g_stFlush = g_stSubmit = g_stLock = g_stSlot = g_stRec = g_stGpuA = g_stGpuB = g_stGpuAB = Acc();
     g_stSkipped = 0;
     g_statStartQpc = now;
@@ -1538,10 +1523,8 @@ static bool SceneEnd(const SceneEndInfo& in) {
         return false;
     }
     InterlockedExchange64(&g_msaaSeenMs, 0);
-    // Render tohoto snimku: cast A = cely povrch sceny, cast B = sub-rect od (0, 0)
-    const uint32_t rw = in.renderW && in.renderW < cd.Width ? in.renderW : cd.Width;
-    const uint32_t rh = in.renderH && in.renderH < cd.Height ? in.renderH : cd.Height;
-    const bool sub = rw != cd.Width || rh != cd.Height;
+    // Render tohoto snimku = cely povrch sceny
+    const uint32_t rw = cd.Width, rh = cd.Height;
     // Hloubka sceny: skutecny Vulkan format od DXVK (D24S8 hry je na AMD D32S8). Zjistuje se pred vytvorenim
     // sdilenych obrazu, aby DEPTH_IN vznikl rovnou ve stejnem formatu; pri zmene formatu se obrazy vytvori znovu.
     // Handle VkImage obrazu DXVK se cte az po FlushRenderingCommands: CS vlakno DXVK ma pak prikazy snimku zpracovane,
@@ -1629,12 +1612,10 @@ static bool SceneEnd(const SceneEndInfo& in) {
         if (!r) return Fail("vytvoreni sdilenych obrazu"), false;
         if (r == 2) return false;  // helper import jeste nepotvrdil
     }
-    // Cast B: S se nepouziva (helper ho bere jako 1) - zmena S (Alt+F3) by jen zbytecne cekala na GPU a vytvarela
-    // feature znovu. Pozadavek zustava v g_outScale a odejde s prvni zpravou v casti A.
-    const float wantScale = sub ? g_outScaleSent : (float)g_outScale;
+    const float wantScale = (float)g_outScale;
     if (g_presetSent != g_preset || g_inputModeSent != g_inputMode || g_outScaleSent != wantScale ||
         g_renderSentW != rw || g_renderSentH != rh || g_upscalerSent != g_upscalerReq) {
-        // Zmena presetu, vstupu, vystupu (S) nebo renderu (cast B, zmena mat_viewportscale) DLSS: helper znovu
+        // Zmena presetu, vstupu, vystupu (S) nebo renderu DLSS: helper znovu
         // vytvori DLSS feature (frameValue = 0 -> bez zpracovani snimku; sdilene obrazy se nemeni). Hra na to jednou
         // pocka (stejne jako pri importu zdroju). Helper potvrzuje prijeti pozadavku (i kdyz S nebo render nejde -
         // skutecny stav je zvlast v helperOutScale a helperRenderOk), takze se neceka na shodu, ktera by pri
@@ -1657,30 +1638,6 @@ static bool SceneEnd(const SceneEndInfo& in) {
         if (!StartReq(REQ_CFG)) return false;
     }
     const uint32_t w = g_resW, h = g_resH;
-    if (sub) {
-        // Cast B: bez bezici DLSS pro tento render most nedela nic (zadne kopie ani flush) a sub-rect roztahne engine
-        // sam - obraz je stejny, jako kdyby ho bilinearne roztahl helper, jen levneji. Neni to selhani mostu: helper
-        // to zkusi znovu pri dalsi zmene renderu. Zrcadleni se v casti B nepodporuje vubec.
-        if (g_mode == BMSD_MODE_MIRROR) {
-            if (!g_loggedMirrorB) {
-                g_loggedMirrorB = true;
-                Log("most: cast B (render %ux%u v %ux%u): rezim zrcadleni se nepodporuje - obraz roztahuje engine", rw,
-                    rh, w, h);
-            }
-            return false;
-        }
-        if (g_mode == BMSD_MODE_DLAA && !(g_sh->dlaaStatus > 0 && g_sh->helperRenderOk)) {
-            if (g_subIdleW != rw || g_subIdleH != rh) {
-                g_subIdleW = rw;
-                g_subIdleH = rh;
-                Log("most: cast B (render %ux%u v %ux%u): DLSS pro tento vstup nebezi (%s) - most nic nedela, obraz "
-                    "roztahuje engine",
-                    rw, rh, w, h, g_sh->helperMsg[0] ? g_sh->helperMsg : "viz bms_dlss_helper.log");
-            }
-            return false;
-        }
-        g_subIdleW = g_subIdleH = 0;
-    }
 
     // Vulkan obrazy DXVK (pred zamcenim fronty - jde o volani D3D9 objektu)
     VkImageLayout colL = VK_IMAGE_LAYOUT_GENERAL;
@@ -1769,8 +1726,6 @@ static bool SceneEnd(const SceneEndInfo& in) {
                 VK_SUCCESS &&
             t[1] >= t[0] && t[2] >= t[1] && t[3] >= t[2]) {
             g_stGpuA.add((double)(t[1] - t[0]) * g_tsMs);
-            Tl_Add('A', g_frameValue, t[0], t[1]);
-            Tl_Add('B', g_frameValue, t[2], t[3]);
             g_stGpuAB.add((double)(t[2] - t[1]) * g_tsMs);
             g_stGpuB.add((double)(t[3] - t[2]) * g_tsMs);
         }
@@ -1817,7 +1772,6 @@ static bool SceneEnd(const SceneEndInfo& in) {
         vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                 nullptr, 0, nullptr, n, pre);
 
-        // Jen render (cast A: cely obraz; cast B: sub-rect od (0, 0), mimo nej je v povrchu hry stary obsah)
         VkImageCopy rc = CopyRegion(COLOR, rw, rh);
         if (blit16) {  // povyseny format -> R16G16B16A16_SFLOAT, stejne (linearni) hodnoty
             BlitSame(cmd, colImg, colSrcL, g_simg[BMSD_IMG_COLOR_IN].img, GEN, rw, rh);
@@ -1900,7 +1854,6 @@ static bool SceneEnd(const SceneEndInfo& in) {
     g_lastBridgedFrame = in.frame;
     g_haveBridgedFrame = true;
     g_sh->sharpness = g_sharpness;
-    g_sh->depthMode = g_depthMode;
     g_sh->liveJitterSignX = g_liveSignX;
     g_sh->liveJitterSignY = g_liveSignY;
     g_sh->downsampleFilter = g_downFilter;
@@ -1959,7 +1912,7 @@ static bool SceneEnd(const SceneEndInfo& in) {
                     VK_IMAGE_LAYOUT_UNDEFINED, GEN)};
         vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                 nullptr, 0, nullptr, conv ? 3 : 2, pre);
-        // Vystup helperu je vzdy cely obraz W x H: v casti B prepise celou barvu sceny (misto enginoveho roztazeni)
+        // Vystup helperu je vzdy cely obraz W x H
         VkImageCopy rc = CopyRegion(COLOR, w, h);
         if (blit16) {  // R16G16B16A16_SFLOAT -> povyseny format (formaty UNORM orezou na 0..1)
             BlitSame(cmd, outImg, GEN, colImg, colDstL, w, h);

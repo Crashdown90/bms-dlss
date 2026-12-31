@@ -441,7 +441,7 @@ void MsOnRelease(IDirect3DDevice9* dev) {
 // plati (hra ho pri ztrate popredi vraci sama) a ze okno hry monitor pokryva (hra ho po navratu znovu centruje).
 void MsOnPresent() {
     if (!g_msOn) return;
-    if (InterlockedExchange(&g_msHzDirty, 0) && cfg.inMain && (g_sh || cfg.noFgCap < 0)) UpdateFgTarget();
+    if (InterlockedExchange(&g_msHzDirty, 0) && cfg.inMain && g_sh) UpdateFgTarget();
     if (!g_msReq && !g_msActive) return;
     const ULONGLONG now = GetTickCount64();
     if (now < g_msNextChk) return;

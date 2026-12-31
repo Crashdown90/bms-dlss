@@ -27,7 +27,8 @@ Install
 
 After a game update or "Verify integrity of game files"
 - Steam may put the original DXVK d3d9.dll back; the mod is then inactive. Run
-  bms-dlss\install.bat again (your settings in bms_dlss.ini are kept).
+  bms-dlss\install.bat again. What you set in the menu is kept; the image fixes
+  in bms_dlss.ini go back to their defaults every time install.bat runs.
 
 ReShade
 - Use ReShade 6.7.1+ for Direct3D 9 (ReShade setup: bms.exe, "Microsoft DirectX 9"), then
@@ -82,7 +83,8 @@ Instalace
 
 Po aktualizaci hry nebo "Overit integritu souboru"
 - Steam muze vratit puvodni d3d9.dll z DXVK a mod pak nejede. Spust znovu
-  bms-dlss\install.bat (nastaveni v bms_dlss.ini zustane).
+  bms-dlss\install.bat. Co mas nastavene v menu, zustane; opravy obrazu
+  v bms_dlss.ini se pri kazdem spusteni install.bat vrati na vychozi hodnoty.
 
 ReShade
 - Pouzij ReShade 6.7.1+ pro Direct3D 9 (instalator ReShade: bms.exe, "Microsoft DirectX 9"),

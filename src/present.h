@@ -1,10 +1,9 @@
-// Spike S2 (FG varianta 2): helper prezentuje do okna hry ([present] HelperPresent=1, vychozi 0).
-// Pri HelperPresent=0 jsou vsechny funkce bez ucinku (proxy se chova jako bez spiku) - volat je jen pres
-// Present_Enabled().
+// Frame Generation: helper prezentuje do okna hry (src/present.cpp). S [fg] LiveSwitch=0 a Mode=0 jsou vsechny funkce bez
+// ucinku - volat je jen pres Present_Enabled().
 #pragma once
 #include <d3d9.h>
 
-// Nacte [present] z ini (DllMain); pri HelperPresent=0 nic nezaloguje.
+// Nacte [fg] a [present] z ini (DllMain).
 void Present_LoadConfig(const wchar_t* iniPath);
 bool Present_Enabled();
 
@@ -41,13 +40,11 @@ void Present_AfterPresent(IDirect3DDevice9* dev, bool isMain);
 // nejblizsim Present, [fg] LiveSwitch); jen kdyz zarizeni hry neni presmerovane, plati po restartu hry.
 int Present_FgGetMode();
 void Present_FgSetMode(int mode);
-void Tl_Add(char t, uint64_t id, uint64_t a, uint64_t b);  // ladici casova osa GPU (abplan.inl)
 // Prepinani FG je zive: cesta presenteru v hlavnim helperu existuje (zarizeni presmerovane) a neni v zaloze.
 bool Present_FgPresenterActive();
 bool Present_FgRetryable();  // zaloha z casoveho limitu startu: vyp / zap FG = novy pokus
 // Frame Generation presla za behu do zalohy (jednou true, pak false): proxy ukaze OSD
 int Present_TakeFallbackNote();  // 0 = nic, 1 = FG selhala, 2 = jen casovy limit startu (jde znovu)
-const wchar_t* Present_BlindText();  // slepy test plynulosti: radek na obrazovku, prazdny = nic
 int Present_TakeFgSubstNote();   // 0 = nic, jinak 1 + nahradni rezim za nedostupny DLSS-G adaptivni (jednou)
 // Bezpecny start: pred Present_LoadConfig - duvod (minule spusteni skoncilo chybou), "" = ne. SafeStartHit = FG
 // pro tento start vypnuta

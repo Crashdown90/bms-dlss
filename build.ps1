@@ -86,11 +86,7 @@ foreach ($sh in @(@('mv', 'kMvCompSpv', 'mv', ''), @('alpha', 'kAlphaCompSpv', '
                   @('alpha', 'kAlphaHdrCompSpv', 'alpha_hdr', '-DHDR_IN'),
                   @('linearize', 'kLinearizeCompSpv', 'linearize', ''),
                   @('sharpen', 'kSharpenCompSpv', 'sharpen', ''),
-                  @('fgsharp', 'kFgSharpCompSpv', 'fgsharp', ''),
-                  @('uialpha', 'kUiAlphaCompSpv', 'uialpha', ''),
                   @('fgvmdil', 'kFgVmDilCompSpv', 'fgvmdil', ''),
-                  @('depthmin', 'kDepthMinCompSpv', 'depthmin', ''),
-                  @('depthmin', 'kDepthMinWeaponCompSpv', 'depthmin_weapon', '-DWEAPON'),
                   @('reactive', 'kReactiveCompSpv', 'reactive', ''),
                   @('light', 'kLightCompSpv', 'light', ''),
                   @('light2', 'kLight2CompSpv', 'light2', ''),
@@ -135,7 +131,7 @@ if (-not (Test-Path (Join-Path $root 'build\x64\afg.lib'))) { throw "Chybi build
 $cmd = "call `"$vcvars`" x64 >nul && cd /d `"$root`" && " +
        "rc /nologo /fo build\x64\helper.res src\res\helper.rc && " +
        "cl /nologo /O2 /Zi /MT /EHsc /std:c++17 /W3 /Fdbuild\x64\helper_cl.pdb /I`"$vkInc`" /I`"$dlss\include`" /I`"$gen`" /I`"$ffx`" " +
-       "src\helper\helper.cpp src\helper\present.cpp build\x64\helper.res /Fobuild\x64\ /Febuild\bms_dlss_helper.exe " +
+       "src\helper\helper.cpp build\x64\helper.res /Fobuild\x64\ /Febuild\bms_dlss_helper.exe " +
        "/link /DEBUG /OPT:REF /OPT:ICF /PDB:build\bms_dlss_helper.pdb /PDBALTPATH:bms_dlss_helper.pdb /SUBSYSTEM:WINDOWS /MACHINE:X64 /DEPENDENTLOADFLAG:0x800 /LIBPATH:`"$dlss\lib\Windows_x86_64\x64`" " +
        "nvsdk_ngx_s.lib user32.lib advapi32.lib wintrust.lib crypt32.lib version.lib build\x64\afg.lib"
 cmd /c $cmd

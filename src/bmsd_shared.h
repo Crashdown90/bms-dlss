@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 #define BMSD_MAGIC 0x44534D42u  // "BMSD"
-#define BMSD_VERSION 18  // 18 = screenDraws, maskMark, maskFlags; 17 = arcDraws (elektricke vyboje v masce); 16 = COLOR_IN / COLOR_OUT i v R16G16B16A16_SFLOAT (linearni hodnoty, [bridge] HighPrecision); 15 = helperBusyTick (dlouha prace hlavniho vlakna helperu); 14 = maska reaktivity
+#define BMSD_VERSION 19  // 19 = posouvane plochy s FSR maji v masce vlastni hodnotu BMSD_MASK_SCROLL (struktura beze zmeny); 18 = screenDraws, maskMark, maskFlags; 17 = arcDraws (elektricke vyboje v masce); 16 = COLOR_IN / COLOR_OUT i v R16G16B16A16_SFLOAT (linearni hodnoty, [bridge] HighPrecision); 15 = helperBusyTick (dlouha prace hlavniho vlakna helperu); 14 = maska reaktivity
 #define BMSD_HAS_POSTQPC 1  // BmsdShared::postQpc (doplneno ve verzi 8, viz konec struktury)
 
 // Upscaler ([upscale] Upscaler=auto|dlss|fsr|xess|off, menu SetUpscaler; od verze 11, BmsdShared::upscaler). Cisla
@@ -27,7 +27,7 @@ enum {
 // na konci sceny prehraje do vlastniho cile (src/objmv.inl, src/shaders/objmv.hlsl):
 //   R, G = MV v pixelech vstupu (pozice v minulem snimku - pozice v tomto, bez jitteru, +x doprava, +y dolu),
 //   B    = hloubka fragmentu z/w (0 = near, 1 = far; stejna skala jako DEPTH_IN),
-//   A    = 0 nic, 1 pohyblivy objekt, 2 staticky objekt (jen rezim validace).
+//   A    = 0 nic, 1 pohyblivy objekt nebo posouvana textura, 2 staticky objekt (jen rezim validace).
 // Proxy do nej kopiruje jen kdyz objMvCount > 0; jinak je obsah neplatny a helper ho necte.
 enum {
     BMSD_IMG_COLOR_IN,
@@ -55,15 +55,6 @@ enum {
     BMSD_INPUT_HDR_AUTO = 2, // jako 1, ale AutoExposure misto pevne expozice
     BMSD_INPUT_HDR_ITM = 3,  // jako 2 + inverzni tone mapping (k = [dlaa] ITMStrength, cte helper i proxy z ini)
     BMSD_INPUT_COUNT
-};
-
-// Hloubka pro DLSS ([dlaa] DepthMode, Alt+F5; pokus kvuli chveni pletiva s presety L/M). Predava se kazdy
-// snimek (jako ostrost), DLSS feature se nemeni; helper pri zmene jen resetuje historii.
-enum {
-    BMSD_DEPTH_RAW = 0,    // DEPTH_IN (D24, aspekt hloubky) primo
-    BMSD_DEPTH_MIN3 = 1,   // R32F = minimum hloubky v okoli 3x3 (nejblizsi povrch), pocita depthmin.comp
-    BMSD_DEPTH_CONST = 2,  // diagnostika: R32F = 1.0 (far) vsude
-    BMSD_DEPTH_COUNT
 };
 
 // Filtr zmenseni vystupu DLSS pri OutputScale > 1 ([upscale] DownsampleFilter, Alt+F1). Push konstanta
@@ -136,9 +127,9 @@ struct BmsdShared {
     uint32_t helperInputMode;  // helper: inputMode, ktery naposledy zpracoval (potvrzeni zmeny; pri nepodporovanem
                                // RGBA16F helper bezi s LDR, potvrdi ale pozadovanou hodnotu)
     // Od verze 6:
-    uint32_t depthMode;        // proxy: hloubka pro DLSS (BMSD_DEPTH_*), kazdy snimek; bez R32F helper pouzije 0
+    uint32_t depthMode;        // nepouzito (volba [dlaa] DepthMode odstranena), pole drzi rozlozeni pameti
     // Od verze 7: supersampling uvnitr modu ([upscale] OutputScale, Alt+F3). Tri velikosti:
-    //   vstup DLSS (render)   - width x height, v casti B (od verze 10) sub-rect renderWidth x renderHeight,
+    //   vstup DLSS (render)   - width x height,
     //   vystup DLSS           - round(width * S) x round(height * S), jen v helperu (vlastni obrazy),
     //   finalni obraz         - width x height = sdilene obrazy; helper vystup DLSS zmensi zpet (downsample.comp).
     float outScale;            // proxy: pozadovane S (1 = DLAA, 4/3, 1.5, 1.724, 2, 3); zmena se predava
@@ -167,19 +158,13 @@ struct BmsdShared {
     float objMvStatValPixels;  // validace: pixelu na snimek ze statickych objektu (A = 2)
     float objMvStatValMean;    // validace: prumer |MV objektu - MV kamery| v pixelech (cil < 0.05)
     float objMvStatValMax;     // validace: maximum (orezano na 64 px)
-    // Od verze 10: cast B = skutecny upscaling (hra kresli scenu mensi pres mat_viewportscale, DLSS ji dopocita na
-    // W x H misto enginoveho roztazeni). Sdilene obrazy zustavaji W x H; platny vstup je jen sub-rect od (0, 0):
-    //   render (vstup DLSS)  - renderWidth x renderHeight, proxy kopiruje jen tento region (barva, hloubka, OBJMV),
-    //   vystup DLSS = finalni obraz - width x height (v casti B se nesupersampluje, outScale se nepouzije).
-    // Zmena se predava jako preset (frameValue = 0, helper znovu vytvori feature, bez reimportu); pri novych
-    // zdrojich se zapisuje pred ++generation. 0 nebo hodnota >= width / height = cely obraz (cast A).
+    // Od verze 10: velikost vstupu upscaleru. Dnes vzdy width x height (kresleni v mensim rozliseni bylo zruseno); pole
+    // zustavaji kvuli rozlozeni pameti a potvrzovani.
     uint32_t renderWidth;       // proxy
     uint32_t renderHeight;
-    uint32_t helperRenderAckW;  // helper: renderWidth / renderHeight, ktere naposledy zpracoval (potvrzeni pozadavku)
+    uint32_t helperRenderAckW;  // helper: potvrzeni renderWidth / renderHeight
     uint32_t helperRenderAckH;
-    int32_t helperRenderOk;     // helper: 1 = DLSS feature pro tento vstup existuje a bezi; 0 = ne (v casti B to neni
-                                // trvale selhani: proxy pak nedela nic a obraz roztahne engine; novy pokus pri
-                                // dalsi zmene renderu nebo reimportu)
+    int32_t helperRenderOk;     // helper: 1 = DLSS feature / FSR kontext existuje a bezi
     // Od verze 12 (drive reserved10): proxy pri spusteni helperu - 1 = prezentace bezi v tomto (hlavnim) helperu
     // ([fg] Mode != 0 pri startu hry): helper zapne rozsireni pro swapchain (VK_KHR_surface, win32_surface, swapchain),
     // druhou frontu pro present a hleda mapovani BmsdPresentShared. 0 = helper se chova presne jako ve verzi 11.
@@ -218,7 +203,8 @@ struct BmsdShared {
     // Od verze 18: proxy kazdy snimek. screenDraws = kolik draw v masce jsou zive obrazovky (RGBA = 1): bez nich helper
     // plnou jednicku necte jako obrazovku (umi ji i husty ohen s kourem). maskMark = nejnizsi hodnota, kterou v tomto snimku
     // muze mit plocha oznacena ve vsech slozkach stejne (voda, laser, posouvana textura); pod ni jsou to jen castice.
-    // maskFlags bit 0 = tekouci voda a posouvane textury se s FSR znaci (i kdyz v tomto snimku zadna neni).
+    // maskFlags bit 0 = tekouci voda a posouvane textury se s FSR znaci (i kdyz v tomto snimku zadna neni),
+    // bit 1 = proxy umi poznat svitilnu, bit 2 = v tomto snimku sviti.
     uint32_t screenDraws;
     float maskMark;
     uint32_t maskFlags;
@@ -226,21 +212,23 @@ struct BmsdShared {
 };
 #pragma pack(pop)
 
+// Od verze 19: hodnota, kterou proxy s FSR znaci plochy s posouvanou texturou ([upscale] ScrollReactive pod 1), ve vsech
+// slozkach masky stejne. Helper (reactive.comp) ji pro FSR prepocte na silu ScrollReactive. Lezi nad hodnotou laseru
+// (224/255) i hladiny (nejvys 230/255, WaterReactive se orezava na 0.9) a pod pasmem vyboje (0.955), takze ji uklid
+// zakryti (water.hlsl PSKillKeep), mez maskMark, mv.comp i stab.comp berou jako dosavadni znacku.
+#define BMSD_MASK_SCROLL (236.0f / 255.0f)
+
 // Stejne rozlozeni v 32bitove proxy i 64bitovem helperu (mapovani ma presne tuto velikost).
 static_assert(sizeof(BmsdImage) == 32, "BmsdImage");
 static_assert(sizeof(BmsdShared) == 920, "BmsdShared");
 
 // ---------------------------------------------------------------------------------------------------------------
-// Prezentacni kanal (spike S2 a od verze 2 Frame Generation), nezavisly na mostu DLSS. DXVK prezentuje do skryteho
+// Prezentacni kanal (Frame Generation), nezavisly na mostu DLSS. DXVK prezentuje do skryteho
 // okna, helper ma Vulkan swapchain na prezentacnim okne (dcerine okno proxy pres klientskou plochu hry, nebo HWND
 // hry) a kazdy finalni snimek (backbuffer v Present, i s HUD a menu) do nej zkopiruje (blit). Jmena:
 // Local\bms_dlss_<pid>_present (mapovani), ..._pframe (proxy -> helper: novy snimek), ..._pdone (helper -> proxy:
-// snimek prevzat). Dve podoby:
-//   * [present] HelperPresent=1 a [fg] Mode=0: druha instance helperu "bms_dlss_helper.exe <pid> present"
-//     (src/helper/present.cpp), jen kopie snimku (S2);
-//   * Frame Generation zapnuta (pri startu nebo za behu, presenterInMain = 1): prezentuje hlavni helper (src/helper/fg.inl) - ma MV,
-//     hloubku a kameru z mostu a umi mezi skutecne snimky vkladat generovane (DLSS-G; FSR FG pozdeji na stejnem
-//     rozhrani generatoru).
+// snimek prevzat). Prezentuje hlavni helper (src/helper/fg.inl; presenterInMain = 1): ma MV, hloubku a kameru z mostu
+// a mezi skutecne snimky vklada generovane.
 // Snimek N lezi v obrazu img[N % BMSD_PRESENT_IMAGES]. Proxy: kopie backbufferu -> img, signal semReady = N.
 // Helper: ceka semReady >= N, obraz precte (blit do swapchainu / vstup generatoru + kopie do vlastniho obrazu),
 // signal semDone = N (i kdyz snimek nezobrazi - minimalizace, okno obsazene), pak helperAck = N. Proxy obraz snimku
@@ -254,7 +242,6 @@ static_assert(sizeof(BmsdShared) == 920, "BmsdShared");
 #define BMSD_GPF_DIRECT 2u   // proxy cte vystupy generatoru primo (gpOut), bez kopie helperu
 #define BMSD_GPF_LATE 4u     // rozvrh A pocita se skutecnym zpozdenim zobrazeni (gpLateUs)
 #define BMSD_GPF_BURST 32u   // cela polozka zverejnena naraz po dokonceni generatoru
-#define BMSD_GPF_TL 256u     // ladici zaznam casove osy
 #define BMSD_GP_IMAGES 8  // od verze 13 (driv 5, 3): fronta obrazu pri vysokem cili vystupu
 
 // BmsdPresentShared::helperState
@@ -265,7 +252,7 @@ enum {
     BMSD_PST_INUSE = 3,      // vkCreateSwapchainKHR: VK_ERROR_NATIVE_WINDOW_IN_USE_KHR - zkousi znovu
     BMSD_PST_STOPPED = 4,    // presenterInMain: proxy pozadala o konec (stop = 1), swapchain je uvolnen; proces helperu
                              // bezi dal (most DLSS)
-    BMSD_PST_FAILED = -1     // trvala chyba: helper uvolni swapchain (S2: a skonci)
+    BMSD_PST_FAILED = -1     // trvala chyba: helper uvolni swapchain
 };
 
 // Frame Generation ([fg] Mode, menu; BmsdPresentShared::fgMode / fgActiveMode). Cisla jsou shodna s menu.

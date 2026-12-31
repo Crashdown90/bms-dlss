@@ -187,7 +187,6 @@ typedef DWORD(WINAPI* PFN_GtSleepEx)(DWORD, BOOL);
 typedef BOOL(WINAPI* PFN_GtScvCs)(PCONDITION_VARIABLE, PCRITICAL_SECTION, DWORD);
 typedef BOOL(WINAPI* PFN_GtScvSrw)(PCONDITION_VARIABLE, PSRWLOCK, DWORD, ULONG);
 typedef BOOL(WINAPI* PFN_GtYield)();
-typedef BOOL(WINAPI* PFN_GtPeekA)(LPMSG, HWND, UINT, UINT, UINT);
 static PFN_GtWfso o_GtWfso;
 static PFN_GtWfsoEx o_GtWfsoEx;
 static PFN_GtWfmo o_GtWfmo;
@@ -199,8 +198,6 @@ static PFN_GtSleepEx o_GtSleepEx;
 static PFN_GtScvCs o_GtScvCs;
 static PFN_GtScvSrw o_GtScvSrw;
 static PFN_GtYield o_GtYield;
-static PFN_GtPeekA o_GtPeekA;
-static volatile LONG g_gtPeekHooked;  // PeekMessageA v inputsystem.dll hakovany ([latency] SampleSync)
 
 static DWORD WINAPI Gt_WaitForSingleObject(HANDLE h, DWORD ms) {
     if (!GtOnMain()) return o_GtWfso(h, ms);
@@ -279,35 +276,6 @@ static BOOL WINAPI Gt_SwitchToThread() {
     const LONGLONG a = Qpc();
     const BOOL r = o_GtYield();
     GtWaitEnd(a, false, true);
-    return r;
-}
-
-// [latency] SampleSync (src/latchain.inl, Impulse krok B): pumpa zprav vstupu = PeekMessageA z modulu hry na hlavnim
-// vlakne (v Black Mesa ji vola engine.dll, jednou za snimek). Prvni volani po volani, ktere vratilo FALSE (fronta
-// prazdna = konec minule pumpy), je zacatek pumpy: tam se spi pred odberem vstupu. Hacek se instaluje jen se
-// SampleSync; na jinych vlaknech jen preda volani.
-static LONGLONG SsPump(LONGLONG t);
-bool g_ssOn;   // [latency] SampleSync 1 nebo 2
-bool g_ssPumpOn;  // spanek v pumpe zprav vubec (SampleSync 1 / 2 nebo [present] NoFgCap, v103k44): hacek pumpy, zverejneni
-bool g_ssReg;  // [latency] SampleSync=2: i regulator latence (bez FG) spi v pumpe - pokus, kmita (docs kap. 12)
-static uintptr_t g_gtInLo, g_gtInHi;  // rozsah inputsystem.dll
-static volatile LONG g_gtPeekN[4];    // volani na hlavnim vlakne: z inputsystem.dll, jinde; jine vlakno; zacatky pumpy
-                                      // (v Black Mesa pumpuje engine.dll, z inputsystem.dll 0)
-static BOOL WINAPI Gt_PeekMessageA(LPMSG m, HWND h, UINT a, UINT b, UINT f) {
-    static bool s_empty = true;
-    if (!GtOnMain()) {
-        InterlockedIncrement(&g_gtPeekN[2]);
-        return o_GtPeekA(m, h, a, b, f);
-    }
-    const uintptr_t ra = (uintptr_t)_ReturnAddress();
-    const bool in = ra >= g_gtInLo && ra < g_gtInHi;
-    InterlockedIncrement(&g_gtPeekN[in ? 0 : 1]);
-    if (s_empty) {  // pumpu zprav vstupu vola engine.dll (ne inputsystem.dll): zacatek kazde pumpy na hlavnim vlakne
-        InterlockedIncrement(&g_gtPeekN[3]);
-        SsPump(Qpc());
-    }
-    const BOOL r = o_GtPeekA(m, h, a, b, f);
-    s_empty = !r;
     return r;
 }
 
@@ -443,7 +411,6 @@ struct GtFn {
     void* hook;
     void** orig;
     bool user32;
-    bool input;  // jen modul inputsystem.dll a jen se SampleSync
 };
 static const GtFn kGtFns[] = {
     {"WaitForSingleObject", (void*)&Gt_WaitForSingleObject, (void**)&o_GtWfso, false},
@@ -457,7 +424,6 @@ static const GtFn kGtFns[] = {
     {"SleepConditionVariableCS", (void*)&Gt_SleepConditionVariableCS, (void**)&o_GtScvCs, false},
     {"SleepConditionVariableSRW", (void*)&Gt_SleepConditionVariableSRW, (void**)&o_GtScvSrw, false},
     {"SwitchToThread", (void*)&Gt_SwitchToThread, (void**)&o_GtYield, false},
-    {"PeekMessageA", (void*)&Gt_PeekMessageA, (void**)&o_GtPeekA, true, true},
     {"SetCursorPos", (void*)&Md_SetCursorPos, (void**)&o_MdSetCursorPos, true},
     {"SetCursor", (void*)&Md_SetCursor, (void**)&o_MdSetCursor, true},
     {"ShowCursor", (void*)&Md_ShowCursor, (void**)&o_MdShowCursor, true},
@@ -498,14 +464,12 @@ static int GtPatchModule(HMODULE m) {
             auto ibn = (const IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
             for (const GtFn& f : kGtFns) {
                 if (f.user32 != u || strcmp((const char*)ibn->Name, f.name) != 0) continue;
-                if (f.input && !g_ssPumpOn) break;
                 if ((void*)(uintptr_t)addrs->u1.Function == f.hook) break;
                 DWORD old = 0;
                 if (!VirtualProtect(&addrs->u1.Function, sizeof addrs->u1.Function, PAGE_READWRITE, &old)) break;
                 InterlockedExchange((volatile LONG*)&addrs->u1.Function, (LONG)(uintptr_t)f.hook);
                 VirtualProtect(&addrs->u1.Function, sizeof addrs->u1.Function, old, &old);
                 ++n;
-                if (f.input) InterlockedExchange(&g_gtPeekHooked, 1);
                 break;
             }
         }
@@ -540,7 +504,6 @@ static void GtPatchGame() {
         _wcslwr_s(p, MAX_PATH);
         if (wcsstr(p + s_rootN, L"thirdparty")) continue;
         const size_t pl = wcslen(p);
-        const bool input = pl > 16 && !wcscmp(p + pl - 16, L"\\inputsystem.dll");
         {  // diagnostika mysi: rozsahy modulu pro urceni volajiciho
             static const wchar_t* const kMd[MDM_OTHER] = {L"\\inputsystem.dll", L"\\vgui2.dll", L"\\engine.dll",
                                                           L"\\vguimatsurface.dll"};
@@ -552,11 +515,6 @@ static void GtPatchGame() {
                     g_mdHi[k] = g_mdLo[k] + nt->OptionalHeader.SizeOfImage;
                 }
             }
-        }
-        if (input) {
-            auto nt = (const IMAGE_NT_HEADERS*)((const BYTE*)mods[i] + ((const IMAGE_DOS_HEADER*)mods[i])->e_lfanew);
-            g_gtInLo = (uintptr_t)mods[i];
-            g_gtInHi = g_gtInLo + nt->OptionalHeader.SizeOfImage;
         }
         const int n = GtPatchModule(mods[i]);
         if (n > 0) {

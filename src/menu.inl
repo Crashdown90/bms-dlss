@@ -31,7 +31,7 @@
 // KRESLENI: OverlayBuild udela seznam ctyruhelniku (pozice v pixelech cile, UV do atlasu, premultiplikovana barva)
 // a na cili nezavisi; kresli se jednim draw do backbufferu na konci OnFrameEnd, tedy az po vystupu DLSS (most bere
 // barvu sceny na konci sceny, menu se do ni nikdy nekresli) a pred Present i pred kopii backbufferu pro helper
-// ([present] HelperPresent=1).
+// (Frame Generation).
 // Stav hry uklada state block D3DSBT_ALL a rucne RT0..3, DS, viewport a scissor (stejny vzor jako davka MV objektu);
 // behem kresleni hooky proxy volani z tohoto vlakna jen propousteji (g_ovGuardThread, OmGuarded v objmv.inl).
 //
@@ -59,9 +59,6 @@ static struct MenuCfg {
     bool fpsCounter = false;  // [menu] FpsCounter: ukazatel FPS vpravo nahore (skutecne / zobrazene)
     bool overlayVersions = false;  // [menu] OverlayVersions: pod nim radek s bezicim upscalerem a FG (verze, nasobek)
     bool diag = false;        // [menu] DiagOverlay (v103g): diagnostika plynulosti vpravo nahore (hra, monitor, preskoceno, FG, graf)
-    // [latency] SampleSync (v103k44m2): present.cpp ho cte jen pri startu (g_ssOn / g_ssReg), menu jen meni hodnotu v ini.
-    // sampleSyncStart = hodnota pri startu (proti ni poznamka "plati po restartu"), sampleSync = volba z menu.
-    int sampleSync = 0, sampleSyncStart = 0;
     // [present] DpiAware (1.2.8): proxy.cpp ho cte jen pri startu procesu (DpiAwareEarly), menu jen meni hodnotu v ini.
     int dpiAware = 1, dpiAwareStart = 1;
     int testOpenSec = 0;      // [menu] TestOpenSec: tolik sekund po prvnim Present otevrit menu bez klaves
@@ -154,7 +151,6 @@ static void MenuLoadConfig() {
     c.fpsCounter = wcstol(IniStr(L"menu", L"FpsCounter", L"0").c_str(), nullptr, 0) != 0;
     c.overlayVersions = wcstol(IniStr(L"menu", L"OverlayVersions", L"0").c_str(), nullptr, 0) != 0;
     c.diag = wcstol(IniStr(L"menu", L"DiagOverlay", L"0").c_str(), nullptr, 0) != 0;
-    c.sampleSync = c.sampleSyncStart = (int)wcstol(IniStr(L"latency", L"SampleSync", L"0").c_str(), nullptr, 0);
     c.dpiAware = c.dpiAwareStart = wcstol(IniStr(L"present", L"DpiAware", L"1").c_str(), nullptr, 0) != 0 ? 1 : 0;
     g_keyBeep = wcstol(IniStr(L"menu", L"Beep", L"1").c_str(), nullptr, 0) != 0;
     c.testOpenSec = std::max(0, (int)wcstol(IniStr(L"menu", L"TestOpenSec", L"0").c_str(), nullptr, 0));
@@ -162,7 +158,7 @@ static void MenuLoadConfig() {
     c.testKeys = IniStr(L"menu", L"TestKeys", L"");
     memset(g_modKeyBits, 0, sizeof g_modKeyBits);
     const int keys[] = {g_cfg.captureKey,  g_cfg.jitterKey,     g_cfg.bridgeKey,   g_cfg.presetKey,   g_cfg.sharpenKey,
-                        g_cfg.mipBiasKey,  g_cfg.inputModeKey,  g_cfg.depthModeKey, g_cfg.outScaleKey, g_cfg.phasesKey,
+                        g_cfg.mipBiasKey,  g_cfg.inputModeKey,  g_cfg.outScaleKey, g_cfg.phasesKey,
                         g_cfg.downsampleKey, g_cfg.pipelineKey, g_cfg.objMvKey,    g_lat.key};
     for (int k : keys)
         if (k > 0 && k < 255) g_modKeyBits[k >> 5] |= 1u << (k & 31);
@@ -621,7 +617,7 @@ static void MenuRawCheck(const char* when) {
         for (int i = 0; i < g_nMhooks; ++i) MenuHookGetMsg(g_mhooks[i]);
 }
 
-// Okno hry (H_CreateDevice / H_CreateDeviceEx, pred presmerovanim spiku S2). Hacek se instaluje az v OnFrameEnd.
+// Okno hry (H_CreateDevice / H_CreateDeviceEx, pred presmerovanim do skryteho okna). Hacek se instaluje az v OnFrameEnd.
 static void MenuSetGameWindow(HWND w) {
     if (!w || w == g_menuGameWnd) return;
     g_menuGameWnd = w;
@@ -1360,11 +1356,6 @@ static bool VisDlss() {  // polozky jen pro DLSS (pri FSR se skryji; u "auto" po
     return u != UPS_FSR && u != UPS_XESS;
 }
 static bool VisOutScale() { return VisDlss() && !FsrSelected(); }  // nahradni FSR za DLSS, ktere nejde, bezi vzdy 1.0x
-static bool AppNotEco(StrId* why) {  // v casti B (zmenseny render) se nepouziva
-    if (!g_pathB) return true;
-    *why = S_WHY_ECO;
-    return false;
-}
 static bool DlssRunning() { return Interop_GetMode() == BMSD_MODE_DLAA && Interop_DlaaReady(); }
 
 // --- Obraz
@@ -1456,30 +1447,8 @@ static int ChMipBias(Choice* o, int max) {
     return n;
 }
 
-static int ChMipBiasB(Choice* o, int max) {
-    const Choice k[] = {ChS(0, S_MIPB_0, nullptr), ChS(1, S_MIPB_1, nullptr), ChT(2, L"log2(r)", nullptr),
-                        ChS(3, S_OFF, nullptr)};
-    return MenuCopyChoices(k, 4, o, max);
-}
-
 static int GetObjMv() { return g_omEnabled ? 1 : 0; }
 static void SetObjMv(int id, Src src) { OmSetEnabled(id != 0, src); }
-
-// --- Usporny rezim (cast B)
-static void EcoInfo(wchar_t* out, int n) {
-    if (!g_pathB || !g_renderW || !g_renderSurfW) {
-        swprintf(out, n, L"%ls", Tr(S_ST_NATIVE));
-        return;
-    }
-    const float r = RenderRatio();
-    const wchar_t* q = fabsf(r - 0.667f) < 0.01f  ? L"Quality"
-                       : fabsf(r - 0.58f) < 0.01f ? L"Balanced"
-                       : fabsf(r - 0.5f) < 0.01f  ? L"Performance"
-                                                  : Tr(S_ST_OTHER);
-    wchar_t num[16];
-    MenuFmtNum(r, 2, num, 16, nullptr, 0);
-    swprintf(out, n, L"%ls %ls (%u×%u)", q, num, g_renderW, g_renderH);
-}
 
 // --- Frame Generation (ini [fg] Mode=0|dlssg|fsr2x|fsradaptive|dlssgadaptive, TargetFps). Stav a prepinani: src\present.cpp
 // (Present_Fg*). DLSS-G 2x a FSR 2x generuje hlavni helper; zapnuti i vypnuti plati hned (presenter v helperu se
@@ -1776,30 +1745,6 @@ static int ChLatency(Choice* out, int max) {
 }
 static int GetLatency() { return g_lat.mode; }
 static void SetLatency(int id, Src src) { LatSetMode(id, src); }
-// [latency] SampleSync: 0 vyp (vychozi), 1 zap. Hodnota 2 (pokus, kmita) a jine z ini se nenabizeji, jen zobrazi, aby je
-// menu neprepsalo, dokud je uzivatel sam nezmeni. Za behu se nic nemeni (present.cpp cte klic jen pri startu).
-static int ChSampleSync(Choice* o, int max) {
-    int n = 0;
-    if (n < max) o[n++] = ChS(0, S_OFF, "0");
-    if (n < max) o[n++] = ChS(1, S_ON, "1");
-    const int cur = g_menuCfg.sampleSync;
-    if (cur != 0 && cur != 1 && n < max) {
-        wchar_t t[24];
-        char ini[16];
-        swprintf(t, 24, L"%d (%ls)", cur, Tr(S_SS_EXP));
-        snprintf(ini, sizeof ini, "%d", cur);
-        o[n++] = ChT(cur, t, ini);
-    }
-    return n;
-}
-static void SetSampleSync(int id, Src src) {
-    g_menuCfg.sampleSync = id;
-    Log("menu: synchronizace vstupu s FG ([latency] SampleSync) %d%s - plati po restartu hry (pri startu %d)", id,
-        SrcTag(src), g_menuCfg.sampleSyncStart);
-}
-static StrId SampleSyncNote() {
-    return g_menuCfg.sampleSync != g_menuCfg.sampleSyncStart ? S_NOTE_RESTART_ANY : S_NONE;
-}
 // [present] DpiAware: 1 = per-monitor DPI (vychozi), 0 = jak hra. Plati po restartu hry (nastavuje se pri startu procesu).
 static void SetDpiAware(int id, Src src) {
     g_menuCfg.dpiAware = id != 0 ? 1 : 0;
@@ -1813,11 +1758,6 @@ static int ChInput(Choice* o, int max) {
     const Choice k[] = {ChT(BMSD_INPUT_LDR, L"LDR", "0"), ChS(1, S_IN_HDR, "1"), ChS(2, S_IN_HDRAE, "2"),
                         ChS(BMSD_INPUT_HDR_ITM, S_IN_ITM, "3")};
     return MenuCopyChoices(k, 4, o, std::min(max, (int)BMSD_INPUT_COUNT));
-}
-static int ChDepth(Choice* o, int max) {
-    const Choice k[] = {ChS(BMSD_DEPTH_RAW, S_DEPTH_RAW, "0"), ChT(1, L"min 3×3", "1"),
-                        ChS(2, S_DEPTH_CONST, "2", CHF_NOSAVE)};
-    return MenuCopyChoices(k, 3, o, std::min(max, (int)BMSD_DEPTH_COUNT));
 }
 static int ChPhases(Choice* o, int max) {
     static const int ids[] = {0, 8, 12, 16, 32};
@@ -1896,7 +1836,7 @@ static const MenuItem kItemsImage[] = {
     MI(IK_CHOICE, S_IT_UPSCALER, S_HELP_UPSCALER, GetUpscaler, SetUpscaler, ChUpscaler)
         .Ini("upscale", "Upscaler", "auto").Def(UPS_AUTO).Heavy().Osd(OSD_UPSCALER).Note(UpscalerNote),
     MI(IK_CHOICE, S_IT_OUTSCALE, S_HELP_OUTSCALE, GetOutScale, SetOutScaleId, ChOutScale)
-        .Ini("upscale", "OutputScale", "1.0").Def(100).Heavy().Vis(VisOutScale).App(AppNotEco).Key("Alt+F3")
+        .Ini("upscale", "OutputScale", "1.0").Def(100).Heavy().Vis(VisOutScale).Key("Alt+F3")
         .Osd(OSD_OUTSCALE),  // supersampling jen s DLSS (FSR bezi vzdy 1.0, SyncOutScale)
     MI(IK_CHOICE, S_IT_SHARP, S_HELP_SHARP, []() { return (int)lroundf(g_sharpness * 10.0f); },
        [](int id, Src s) { SetSharpness((float)id / 10.0f, s); }, ChSharp)
@@ -1911,21 +1851,11 @@ static const MenuItem kItemsImageAdv[] = {
         .Ini("dlaa", "Preset", "0").Def(0).Heavy().Vis(VisDlss).Key("Alt+F9").Osd(OSD_PRESET),
     MI(IK_CHOICE, S_IT_MIPBIAS, S_HELP_MIPBIAS, GetMipBias,
        [](int id, Src s) { SetMipBias(id > 0 ? -(float)id / 100.0f : 0.0f, s); }, ChMipBias)
-        .Ini("dlaa", "MipBias", "-0.5").Def(50).Vis([]() { return !g_pathB; }).Key("Alt+Del").Osd(OSD_MIPBIAS),
+        .Ini("dlaa", "MipBias", "-0.5").Def(50).Key("Alt+Del").Osd(OSD_MIPBIAS),
     MI(IK_TOGGLE, S_IT_OBJMV, S_HELP_OBJMV, GetObjMv, SetObjMv)
         .Ini("mv", "ObjectMV", "1").Def(1).Key("Alt+Backspace").Osd(OSD_OBJMV),
     MI(IK_TOGGLE, S_IT_DPIAWARE, S_HELP_DPIAWARE, []() { return g_menuCfg.dpiAware; }, SetDpiAware)
         .Ini("present", "DpiAware", "1").Def(1).Note(DpiAwareNote),
-};
-// Pokrocile -> Usporny rezim (cast B, F4)
-static const MenuItem kItemsEco[] = {
-    MI(IK_INFO, S_IT_ECO, S_HELP_ECO).Info(EcoInfo),
-    MI(IK_TOGGLE, S_IT_LIGHTSB, S_HELP_LIGHTSB, []() { return g_cfg.lightsB ? 1 : 0; },
-       [](int id, Src s) { SetLightsB(id != 0, s); })
-        .Ini("upscale", "LightsB", "1").Def(1)
-        .Note([]() { return g_cfg.lightsB && !o_CreatePS ? S_NOTE_RESTART : S_NONE; }),
-    MI(IK_CHOICE, S_IT_MIPBIAS_B, S_HELP_MIPBIAS_B, []() { return g_mipBIdx; }, SetMipBiasB, ChMipBiasB)
-        .Def(0).Vis([]() { return g_pathB; }).Key("Alt+Del").Osd(OSD_MIPBIAS_B),
 };
 // Bezne -> Frame Generation
 static const MenuItem kItemsFg[] = {
@@ -1961,15 +1891,10 @@ static const MenuItem kItemsFgAdv[] = {
         .Ini("fg", "RealCap", "0").Def(0).Num(),
     MI(IK_INFO, S_IT_FG_PREFSTATE, S_HELP_FG_PREFSTATE).Info(FgPrefInfo),
 };
-// Pokrocile -> Odezva: snizeni latence ([latency] Mode, vychozi a doporucene zapnuto) a SampleSync (jen pri startu)
+// Pokrocile -> Odezva: snizeni latence ([latency] Mode, vychozi a doporucene zapnuto)
 static const MenuItem kItemsLatency[] = {
     MI(IK_CHOICE, S_IT_LATENCY, S_HELP_LATENCY, GetLatency, SetLatency, ChLatency)
         .Ini("latency", "Mode", "1").Def(LAT_ADAPTIVE).Key("Alt+F12").Osd(OSD_LATENCY),
-    MI(IK_CHOICE, S_IT_SAMPLESYNC, S_HELP_SAMPLESYNC, []() { return g_menuCfg.sampleSync; }, SetSampleSync,
-       ChSampleSync)
-        .Ini("latency", "SampleSync", "0").Def(0).Note(SampleSyncNote)
-        // test okem 2026-11-26: s FSR cuka -> v menu jen pro toho, kdo ho ma zapnuty z ini (aby ho slo vypnout)
-        .Vis([]() { return g_menuCfg.sampleSyncStart != 0; }),
 };
 static void MenuSetFpsCounter(int id, Src s) {
     g_menuCfg.fpsCounter = id != 0;
@@ -2050,9 +1975,6 @@ static const MenuItem kItemsDlss[] = {
     MI(IK_CHOICE, S_IT_DOWN, S_NONE, []() { return (int)g_downFilter; },
        [](int id, Src s) { SetDownFilter((unsigned)id, s); }, ChDown)
         .Ini("upscale", "DownsampleFilter", "1").Def(BMSD_DOWN_CATMULLROM).Vis(VisNever).Osd(OSD_DOWN),
-    MI(IK_CHOICE, S_IT_DEPTH, S_HELP_DEPTH, []() { return (int)g_depthMode; },
-       [](int id, Src s) { SetDepthMode((unsigned)id, s); }, ChDepth)
-        .Ini("dlaa", "DepthMode", "0").Def(BMSD_DEPTH_RAW).App(AppNotEco).Vis(VisDlss).Key("Alt+F5").Osd(OSD_DEPTH),
     MI(IK_CHOICE, S_IT_PHASES, S_NONE, []() { return g_phasesSetting; }, SetPhases, ChPhases)
         .Ini("jitter", "Phases", "8").Def(8).Vis(VisNever).Osd(OSD_PHASES),  // 1.4.1: skryto, jine nez 8 je na plotech neklidne
     MI(IK_CHOICE, S_IT_PIPELINE, S_HELP_PIPELINE, []() { return Interop_GetPipeline() ? 1 : 0; },
@@ -2131,8 +2053,6 @@ static const MenuSection kMenuSections[] = {
     {S_SEC_FG, kItemsFgMisc, MENU_N(kItemsFgMisc), nullptr, PAGE_ADVANCED},
     {S_SEC_FG_ADAPT, kItemsFgAdv, MENU_N(kItemsFgAdv), FgAdaptSel, PAGE_ADVANCED},
     {S_SEC_LATENCY, kItemsLatency, MENU_N(kItemsLatency), nullptr, PAGE_ADVANCED},
-    {S_SEC_ECO, kItemsEco, MENU_N(kItemsEco), []() { return g_cfg.expLowRes; },
-     PAGE_ADVANCED},  // jen [debug] ExperimentalLowRes=1
     {S_SEC_DLSS, kItemsDlss, MENU_N(kItemsDlss), nullptr, PAGE_ADVANCED},
     {S_SEC_DIAG, kItemsDiag, MENU_N(kItemsDiag), nullptr, PAGE_ADVANCED},
     {S_SEC_DEBUG, kItemsDebug, MENU_N(kItemsDebug), []() { return g_cfg.debugKeys; }, PAGE_ADVANCED},  // jen [keys] DebugKeys=1
@@ -2141,7 +2061,7 @@ static const MenuSection kMenuSections[] = {
 };
 static const int kMenuMaxItems = 64;  // pocet vsech polozek nejvys (MenuItemIndex)
 static_assert(MENU_N(kItemsImage) + MENU_N(kItemsFg) + MENU_N(kItemsPerf) + MENU_N(kItemsImageAdv) + MENU_N(kItemsFgMisc) +
-                      MENU_N(kItemsFgAdv) + MENU_N(kItemsLatency) + MENU_N(kItemsEco) + MENU_N(kItemsDlss) +
+                      MENU_N(kItemsFgAdv) + MENU_N(kItemsLatency) + MENU_N(kItemsDlss) +
                       MENU_N(kItemsDiag) + MENU_N(kItemsDebug) + MENU_N(kItemsMenu) + MENU_N(kItemsKeys) <=
                   kMenuMaxItems,
               "kMenuMaxItems");
@@ -2251,7 +2171,7 @@ static const MenuItem* MenuSelected() {
         if (l.item && k++ == MenuSel()) return l.item;
     return nullptr;
 }
-// Seznam radku znovu podle aktualni viditelnosti (F4 = cast A/B, zmena upscaleru...), vyber zustane na stejne
+// Seznam radku znovu podle aktualni viditelnosti (zmena upscaleru...), vyber zustane na stejne
 // polozce. Vola se kazdy snimek pred frontou klaves a po kazde klavese, aby sipka nikdy nezmenila polozku podle
 // zastaraleho seznamu (oprava D10). Pri zmene struktury dirty = prestavet geometrii.
 static void MenuRefreshLines() {
@@ -2712,18 +2632,14 @@ static struct OsdState {
 
 static void OsdNotify(int what) {
     if (!g_menuCfg.enable) return;  // [menu] Enable=0: zadny prekryv (mod jako driv)
-    const bool warn = what == OSD_WARN_B || what == OSD_SAVE_FAIL || what == OSD_WARN_MSAA || what == OSD_FAIL_FG ||
+    const bool warn = what == OSD_SAVE_FAIL || what == OSD_WARN_MSAA || what == OSD_FAIL_FG ||
                       what == OSD_FG_SUBST || what == OSD_FAIL_BRIDGE || what == OSD_SAFESTART || what == OSD_DXVK || what == OSD_REPORT_FAIL ||
                       what == OSD_RESHADE_VK;
     // "vyzaduje restart" vysvetluje, proc Alt+F9 nic neudelal: ukazat i s [menu] Osd=0, ale jen 2 s
-    if (!g_menuCfg.osd && !warn && what != OSD_BLIND && what != OSD_FG_RESTART && what != OSD_HINT && what != OSD_REPORT) return;
+    if (!g_menuCfg.osd && !warn && what != OSD_FG_RESTART && what != OSD_HINT && what != OSD_REPORT) return;
     g_osd.what = what;
     g_osd.until = GetTickCount64() + (warn || what == OSD_HINT || what == OSD_REPORT ? 6000 : 2000);
     if (warn || what == OSD_HINT || what == OSD_REPORT || what == OSD_RENDER) Log("menu: OSD %d zobrazeno", what);
-}
-
-static void OsdBlindOff() {
-    if (g_osd.what == OSD_BLIND && g_osd.until) g_osd.until = 0;
 }
 
 // Klavesa menu jako text ("Alt+N"), stejne jako v zahlavi menu
@@ -3032,9 +2948,6 @@ static std::wstring MenuStatusMode() {
     const std::wstring ups = fsr ? L"FSR " : L"DLSS ";
     if (!Interop_DlaaReady()) {
         s = Tr(S_ST_DLSS_WAIT);
-    } else if (g_pathB && g_renderW && g_renderH) {
-        const float r = RenderRatio();
-        s = ups + (r < 0.54f ? L"Performance" : r < 0.62f ? L"Balanced" : L"Quality") + dot + Tr(S_ST_ECO);
     } else {
         const float sc = Interop_ActiveOutScale();
         if (sc < 1.0001f) {
@@ -3054,8 +2967,6 @@ static std::wstring MenuStatusRes(UINT bbW, UINT bbH) {
     auto res = [](UINT w, UINT h) { return std::to_wstring(w) + L"×" + std::to_wstring(h); };
     const std::wstring ar = L" → ";
     if (DlssRunning()) {
-        if (g_pathB && g_renderW && g_renderH)
-            return Tr(S_ST_RENDER) + std::wstring(L" ") + res(g_renderW, g_renderH) + ar + res(bbW, bbH);
         const float sc = Interop_ActiveOutScale();
         if (sc > 1.0001f)
             return res(bbW, bbH) + ar + res((UINT)lroundf((float)bbW * sc), (UINT)lroundf((float)bbH * sc)) + ar +
@@ -3496,10 +3407,9 @@ static void OsdBuild(OvList& L, UINT w, UINT h, int px, float alpha) {
                                                                : S_OSD_DXVK));
         if (g_osd.what != OSD_DXVK && g_osd.what != OSD_RESHADE_VK) text += L" (" + MenuKeyLabel() + L")";
         warn = true;
-    } else if (g_osd.what == OSD_WARN_B || g_osd.what == OSD_SAVE_FAIL || g_osd.what == OSD_WARN_MSAA ||
+    } else if (g_osd.what == OSD_SAVE_FAIL || g_osd.what == OSD_WARN_MSAA ||
         g_osd.what == OSD_FG_RESTART || g_osd.what == OSD_FG_SUBST) {
-        text = Tr(g_osd.what == OSD_WARN_B      ? S_OSD_WARN_B
-                  : g_osd.what == OSD_WARN_MSAA ? S_OSD_WARN_MSAA
+        text = Tr(g_osd.what == OSD_WARN_MSAA ? S_OSD_WARN_MSAA
                   : g_osd.what == OSD_FG_RESTART ? S_OSD_FG_RESTART
                   : g_osd.what == OSD_FG_SUBST ? S_OSD_FG_SUBST
                                                 : S_OSD_SAVE_FAIL);
@@ -3507,10 +3417,8 @@ static void OsdBuild(OvList& L, UINT w, UINT h, int px, float alpha) {
     } else if (g_osd.what == OSD_HINT) {
         text = g_hintStatus.empty() ? std::wstring(Tr(S_OSD_HINT)) + MenuKeyLabel()
                                     : L"bms-dlss: " + g_hintStatus + L" · " + MenuKeyLabel();
-    } else if (g_osd.what == OSD_BLIND) {
-        text = Present_BlindText();
     } else if (g_osd.what == OSD_RENDER) {
-        text = g_osdRender;
+        text = Tr(S_OSD_LOWRES_OFF);
     } else if (g_osd.what == OSD_REPORT || g_osd.what == OSD_REPORT_FAIL) {
         text = std::wstring(Tr(g_osd.what == OSD_REPORT ? S_OSD_REPORT : S_OSD_REPORT_FAIL)) + g_reportName;
         warn = g_osd.what == OSD_REPORT_FAIL;
@@ -3518,7 +3426,7 @@ static void OsdBuild(OvList& L, UINT w, UINT h, int px, float alpha) {
         // (polozka "Rezim" v sekci Frame Generation: v OSD nazev sekce, "Rezim: DLSS-G" by nerikalo, co se zmenilo)
         text = std::wstring(Tr(g_osd.what == OSD_FG ? S_SEC_FG : it->label)) + L": " +
                MenuValueText(*it, it->get ? it->get() : -1);
-        if (g_osd.what == OSD_OUTSCALE && DlssRunning() && !g_pathB &&
+        if (g_osd.what == OSD_OUTSCALE && DlssRunning() &&
             fabsf(Interop_ActiveOutScale() - g_outScale) > 0.01f)
             text += L" …";  // helper novou velikost jeste nepotvrdil
     }

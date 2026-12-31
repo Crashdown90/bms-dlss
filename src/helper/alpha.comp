@@ -3,9 +3,6 @@
 // DLSS bez AlphaUpscaling (Programming Guide 3.16) alfu nezpracovava, ve vystupu je nesmysl.
 // Alfa sceny ale jde dal (COLOR_OUT -> barva sceny -> _rt_FullFrameFB) a post-process ji muze cist.
 // DLAA: vstup ma stejne rozliseni jako vystup, alfa je ze stejneho pixelu (alphaScale = 1, presne).
-// Cast B (od verze 10, mat_viewportscale): vstup je sub-rect COLOR_IN od (0, 0), vystup cely obraz. Alfa se cte
-// z texelu vstupu pod stredem vystupniho pixelu: ivec2((p + 0.5) * alphaScale), alphaScale = render / vystup
-// (odpovida roztazeni, ktere by udelal engine; nikdy nesaha mimo sub-rect).
 //
 // Varianta HDR_IN (build.ps1 -> alpha_hdr_comp.h, [dlaa] InputMode 1, 2 a 3): vystup DLSS je linearni
 // RGBA16F, tento pruchod ho prevede presnou inverzi EOTF sRGB zpet do sRGB RGBA8 (vstup RCAS i blitu).

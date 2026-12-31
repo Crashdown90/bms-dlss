@@ -282,8 +282,7 @@ static void FeFinish() {
     char kgs[96] = "";
     // vzorek kG: plati, jen kdyz je hra v obou oknech omezena GPU (G bez generovani je nejvetsi clen)
     const double rG = rGs;
-    // v103e: se stropem limiteru (stav jen skutecne s preferenci drzi hru na 92 % moznosti GPU) plati vzorek z enginu GPU
-    // dal - cas enginu na snimek na strope nezavisi
+    // v103e: i se stropem limiteru plati vzorek z enginu GPU - cas enginu na snimek na strope nezavisi
     if (!bad && (!capped || eng) && thrOk && rG >= r.M() && rG >= r.rc()) {
         const double v = (gGs - rG) / cc;
         FeKgUpdate(gi, v);

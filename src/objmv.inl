@@ -33,10 +33,7 @@
 // Rezim [mv] Validate=1 prehrava i staticke objekty (A = 2): helper u nich meri rozdil proti MV kamery (cil < 0.05 px)
 // a podil jejich pixelu odmitnutych hloubkou; tim se bez pohledu overi znamenko, meritko, matice a skinning, chyba
 // jitteru nebo rasterizace replaye se projevi hlavne odmitnutim na hranach.
-// Cast B (od BMSD_VERSION 10, mat_viewportscale < 1): G-buffer se kresli do leveho horniho rohu plneho cile. Zaznam
-// bere i mensi viewport od (0, 0) a pamatuje si ho; do davky jdou jen zaznamy s viewportem = render snimku
-// (DetectRender v proxy.cpp). Davka kresli do sub-rectu OBJMV (viewport, Clear i meritko MV v pixelech renderu,
-// jitter prepocteny na render), most pak kopiruje jen sub-rect. Cile OBJMV zustavaji velke jako scena.
+// Do davky jdou jen zaznamy s viewportem = render snimku (cely povrch sceny, DetectRender v proxy.cpp).
 
 #include "objmv_vs_brush.h"  // build\gen (fxc ze src\shaders\objmv.hlsl): kObjMvVsBrush
 #include "objmv_vs_rigid.h"  // kObjMvVsRigid
@@ -78,7 +75,7 @@ struct OmRec {
     uint8_t cull;                  // D3DRS_CULLMODE hry
     uint8_t flags;                 // OMF_*
     uint8_t vm;                    // zbran v ruce ([mv] Viewmodel): viewport Z 0..maxZ (0.1), vlastni FOV
-    UINT vpW, vpH;                 // viewport draw pri zaznamu (od (0, 0); cast B: mensi nez cil)
+    UINT vpW, vpH;                 // viewport draw pri zaznamu (od (0, 0))
     float maxZ;                    // viewport Z 0..maxZ pri zaznamu (svet 1, zbran 0.1)
     float clip[16];                // brush: c4..c7 (cModelViewProj), jinak c8..c11 (cViewProj); stin, bez jitteru
     float vp[16];                  // c8..c11 (cViewProj) pri zaznamu, bez jitteru: kontrola kamery (u brushe engine
@@ -646,8 +643,7 @@ static bool OmBrushMvpOk(const OmRec& r) {
 
 // Zaznamy jine kamery nez g_cam (nebo kdyz kamera sceny neni znama) pryc: z davky i z historie, protoze jejich c8
 // by pristi snimek slouzilo parovanemu zaznamu jako minula kamera. Palety skinned zustavaji (indexy r.pal plati).
-// Stejne tak zaznamy s jinym viewportem, nez je render snimku (cast B: davka kresli do sub-rectu renderu; jiny
-// viewport by mel jine meritko pixelu) - ty se pocitaji do "vynechano: stav".
+// Stejne tak zaznamy s jinym viewportem, nez je render snimku (jine meritko pixelu) - ty se pocitaji do "vynechano: stav".
 static void OmFilterCamera(OmStat& st) {
     size_t n = 0;
     for (size_t i = 0; i < g_omCur.size(); ++i) {
@@ -790,8 +786,7 @@ static void OmPair(OmStat& st) {
 // kontrole uz prehraneho draw (data mohla byt nova), zahodi celou davku (*drop). Lock az po draw nevadi: DXVK data
 // prijateho draw drzi (DISCARD prejmenuje slice, prepis bez DISCARD pocka na GPU; zarizeni MULTITHREADED = zamek).
 static unsigned OmDrawList(IDirect3DDevice9* d, bool skinOk, OmStat& st, bool* drop) {
-    // Render snimku: cast A cely cil, cast B sub-rect od (0, 0) - stejny viewport, do jakeho hra kreslila G-buffer.
-    // Clear bez rectu maze jen viewport (D3D9), mimo sub-rect se OBJMV necte ani nekopiruje.
+    // Render snimku = stejny viewport, do jakeho hra kreslila G-buffer.
     const UINT rw = g_renderW && g_renderW <= g_omW ? g_renderW : g_omW;
     const UINT rh = g_renderH && g_renderH <= g_omH ? g_renderH : g_omH;
     const D3DVIEWPORT9 vp = {0, 0, rw, rh, 0.0f, 1.0f};

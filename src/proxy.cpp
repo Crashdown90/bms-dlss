@@ -14,7 +14,6 @@
 //   * Ctrl+Del  - mip LOD bias pro scenu v rezimu DLAA zapnuto/vypnuto ([dlaa] MipBias).
 //   * Alt+Ins   - vstup DLSS: LDR -> linearni HDR -> linearni HDR + auto expozice -> linearni HDR + inverzni
 //                 tone mapping ([dlaa] InputMode, ITMStrength).
-//   * Alt+F5    - hloubka pro DLSS: puvodni -> min 3x3 -> konstantni 1.0 (test) ([dlaa] DepthMode).
 //   * Alt+F3    - vystup DLSS (supersampling misto DLDSR): 1.0 -> 4/3 -> 1.5 -> 1.724 -> 2.0 -> 1.0
 //                 ([upscale] OutputScale; rezimy Quality, Quality, Balanced, Performance).
 //                 Helper DLSS vytvori vystup W*S x H*S a zmensi ho zpet; pocet fazi jitteru (Phases=0) a volitelne
@@ -26,12 +25,6 @@
 //   * Alt+N     - menu nastaveni primo ve hre ([keys] MenuKey, [menu]; src\menu.inl, docs\navrh-menu.md). Hacek
 //                 klavesnice za otevreneho menu stisky hre polyka a polyka i klavesy modu vyse (hra je nedostane).
 //   (modifikator je [keys] Modifier, vychozi Alt)
-// Cast B (od BMSD_VERSION 10): skutecny upscaling. S mat_viewportscale < 1 hra kresli scenu do leveho horniho rohu
-// plnych cilu a nakonec ji jednim draw roztahne pres cely obraz (dev/upscale). Proxy render pozna z viewportu draw
-// kamery, jitter prepocita podle viewportu kazdeho draw, most spusti az na draw roztazeni (vstup = sub-rect sceny po
-// post-processingu, vystup DLSS W x H do cele sceny) a ten draw potlaci. Kdyz most v casti B bezet nemuze, nedela
-// proxy nic a roztahuje engine. V casti B Alt+Del cykli mip bias log2(r) - 1 -> [dlaa] MipBias -> log2(r) -> vypnuto,
-// Alt+F2 "auto" znamena 8 * (vystup / vstup)^2 fazi; Alt+F3, Alt+F5 a zrcadleni se v ni nepouzivaji.
 // Reset/ResetEx zarizeni: most pred nim dobehne a pusti povrchy hry, po nem nekolik snimku vynecha (BeforeDeviceReset).
 //
 // Jitter se pridava az tesne pred kazdym draw callem:
@@ -69,7 +62,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include <intrin.h>  // _ReturnAddress (spike S2: kdo vola Present)
+#include <intrin.h>  // _ReturnAddress (kdo vola Present)
 
 #include "bmsd_shared.h"
 #ifndef VK_NO_PROTOTYPES
@@ -77,7 +70,7 @@
 #endif
 #include "dxvk_interop.h"  // ID3D9VkInteropTexture (HDR-mod: Vulkan format cile UpdateSurface)
 #include "interop.h"
-#include "present.h"  // spike S2 ([present] HelperPresent, vychozi vypnuto)
+#include "present.h"  // Frame Generation: zobrazeni helperem
 #include "res/version.h"
 
 static const char kMarker[] = "BMS_DLSS_PROXY_MARKER_v1";
@@ -155,7 +148,6 @@ struct Config {
     int sharpenKey = VK_HOME;  // Home ve hre nic nedela (F7/End/Ins/PgUp/PgDn ano)
     int mipBiasKey = VK_DELETE;  // Delete ve hre nic nedela
     int inputModeKey = VK_INSERT;  // vstup DLSS (pozor: Ins hra pouziva, s modifikatorem ho dostane taky)
-    int depthModeKey = VK_F5;      // hloubka pro DLSS (F5 ve hre neni prirazena)
     int outScaleKey = VK_F3;       // vystup DLSS / supersampling (Alt+F3)
     int phasesKey = VK_F2;         // pocet fazi jitteru (Alt+F2): auto -> 8 -> 12 -> 16 -> 32 -> auto
     int downsampleKey = VK_F1;     // filtr zmenseni pri S > 1 (Alt+F1): Lanczos-2 -> Catmull-Rom -> Mitchell -> box
@@ -179,14 +171,11 @@ struct Config {
     unsigned preset = 0;     // preset DLSS po spusteni (0 = vychozi, 11..13 = K..M)
     float sharpness = 0.0f;  // doostreni po DLSS po spusteni (0..1, 0 = vypnuto)
     float mipBias = -0.5f;   // mip LOD bias pro scenu v rezimu DLAA (0 = vypnuto)
-    float mipBiasNormal = 0.0f;  // [dlaa] MipBiasNormal: pricist k biasu u sampleru normalovych map (v25d)
-    float mipBiasAlpha = 0.0f;   // [dlaa] MipBiasAlphaTest: pricist k biasu u drawu s alfa testem (v25d)
     unsigned inputMode = 1;  // vstup DLSS po spusteni (BMSD_INPUT_*; vychozi 1 = linearni HDR, v menu neni)
     unsigned inputModeK = 0; // [dlaa] InputModeK: vstup pro preset K (vychozi 0 = LDR, dratene ploty plne i ve stoje)
     bool autoPresetK = true; // [dlaa] AutoPresetK: Preset=0 = K (cte i helper)
     unsigned inputModeL = 0; // [dlaa] InputModeL: vstup pro preset L (vychozi 0 = LDR, u plotu klidnejsi)
     bool camHold = true;     // [dlaa] CamHold: pri skoku kamery dat prednost kandidatovi navazujicimu na minuly snimek
-    unsigned depthMode = 0;     // hloubka pro DLSS po spusteni (BMSD_DEPTH_*)
     float outScale = 1.0f;      // [upscale] OutputScale: vystup DLSS po spusteni (1 = DLAA)
     int mipBiasMode = 0;        // [upscale] MipBiasMode: 0 = [dlaa] MipBias vuci finalnimu obrazu, 1 = log2(In/Out) - 1
     int capFrames = 3;          // [capture] Frames: po sobe jdoucich snimku na jeden zachyt (1..10)
@@ -200,20 +189,10 @@ struct Config {
     // Viewmodel (2026-11-21, experiment, vychozi 0): MV i pro zbran v ruce (viewport Z 0..0.1, vlastni FOV). Bez nej
     // ma zbran MV = 0, takze jeji houpani / dychani DLSS nevidi (neklid jemnych povrchu zbrane).
     bool objMvViewmodel = true;  // [mv] Viewmodel (vychozi 1 od v25b: overeno ViewmodelCheck, chyba 5-9x mensi)
-    // [upscale] LightsB (vychozi 1 od 2026-11-18, overeno ve hre): v casti B povolit pruchod dynamickych svetel enginu (zaplata client.dll, LightsPatch*)
-    bool lightsB = true;
-    // [upscale] LightJitterFix (2026-12-20): v casti A (nativni render) shadery svetel a stinove masky slunce dostanou
+    // [upscale] LightJitterFix (2026-12-20): shadery svetel a stinove masky slunce dostanou
     // matici bez jitteru, ale hloubku z G-bufferu kresleneho s jitterem -> poloha bodu ve svete o zlomek pixelu
     // vedle, test stinu na sikme podlaze kolisa podle faze jitteru (cerne flicky). Oprava: radky matice posunout o -jitter.
     bool lightJitterFix = true;
-    // [upscale] LightsBDetect: v casti B logovat shadery s konstantami podle renderu a draw pres cely povrch (DetectPre)
-    bool lightsBDetect = false;
-    // [upscale] LightsBSunFix: v casti B zare slunce (grfinal_ps30) pres upravenou kopii shaderu (O1); 0 = puvodni bod 4
-    bool lightsBSunFix = true;
-    // [debug] ExperimentalLowRes (vychozi 0): cast B (zmenseny render pres mat_viewportscale < 1, drive klavesa F4) je
-    // z bezneho pouziti odstranena (duchy, posunute stiny a svetla). 0 = zmenseny render se nezpracovava (DetectRender),
-    // stara vazba F4 se hre nepredava a sekce menu je skryta; 1 = puvodni chovani pro ladeni.
-    bool expLowRes = false;
     // [upscale] Upscaler=auto|dlss|fsr|xess|off (UPS_*, vychozi auto = DLSS, kdyz jde, jinak FSR): cim most dopocitava
     // obraz; off = most po startu vypnuty (prebije StartMode). XeSS se pripravuje (UpscalerAvailable).
     int upscaler = 4;
@@ -242,6 +221,13 @@ struct Config {
     // ReactiveScale a ReactiveMax cte helper
     // 1 = [upscale] ReactiveMask: vsechny pruhledne i aditivni draw; 2 = ParticleFix (vychozi): jen castice a jen s FSR
     int reactiveMask = 2;
+    // [debug] SurfFix: cilene opravy ploch, soucet: 1 = u rostlin ve vetru se nesleduje posun detailu, 8 = leskle podlahy
+    // nejsou voda, 16 = posun jen v druhe vrstve jde s DLSS do masky, 32 = zrneni televizi s FSR do masky, 64 = michanym
+    // pletivum dopsat hloubku, 256 = posun samotne detailni textury neni posouvana plocha (maso v Xenu, jinak blika),
+    // 512 = plovouci rasa a 1024 = hladina s barevnou vrstvou s DLSS do masky nejdou (jinak se chveji).
+    int surfFix = 1913;
+    float testDtMs = 0.0f;  // [debug] DlssFrameTimeMs: delka snimku pri nataceni testu
+    int meshAlpha = 96;   // [debug] MeshAlpha: od jake alfy textury (0..255) je pletivo drat s hloubkou
     int partMist = 3;     // [debug] PartMist: mlha a kour (sada 4 otisku) s ParticleFix=1 do masky NEjdou; bit 1 = smoke2, 2 = ostatni
     int particleFix = 1;  // [upscale] ParticleFix: 1 = pruhledne castice jen do kRmAlphaMax na snimek, 2 = vzdy vsechny
     bool reactiveGlass = false;  // [upscale] ReactiveGlass: do masky i pruhledne draw bez castic (sklo)
@@ -263,8 +249,8 @@ struct Config {
     bool waterKeep = true;  // [debug] WaterKeep: castice a vyboje pred schovanou vodou zustanou v masce (0 = jako 1.4.3)
     // [upscale] LaserFix (vychozi 1; 0 = chovani v130g): pixely laserovych paprsku do masky proxy jako vodni hladina
     // (DLSS bez historie s WaterDlss, FSR reactive) - animovany paprsek se neprumeruje. Paprsek se pozna podle otisku
-    // dat textury pri nahrani (src/laser_tex.inl). 2 = i energeticke paprsky a elektricke vyboje (zkusebni). 3 = sada 2
-    // + kazdy paprsek kresleny shaderem Sprite jako aditivni pas trojuhelniku, i s texturou mimo tabulku (zkusebni).
+    // dat textury pri nahrani (src/laser_tex.inl). 2 = i energeticke paprsky a elektricke vyboje (zkusebni; 3 z ini
+    // se cte jako 2).
     int laserFix = 1;
     // [upscale] LaserMaskMin (vychozi 0.35; 0 = cely pas paprsku jako do v130k): paprsek Sprite (a draw se znamym vystupem
     // souradnic zakladni textury TEXCOORD0.xy) jde do masky jen tam, kde je texel textury jasnejsi nez tento prah.
@@ -279,6 +265,10 @@ struct Config {
     // 2 = s DLSS skutecne MV posunu textury (pres OBJMV, potrebuje [mv] ObjectMV=1; dve vrstvy s ruznym posunem,
     // posun mimo zakladni texturu a FSR dal maska jako 1). Od 1.4.1 se michane (pruhledne) vrstvy neznaci vubec.
     int scrollFix = 2;
+    float scrollReactive = 0.4f;  // [upscale] ScrollReactive: sila znacky tekouci vody pro FSR (pocita helper); 1 = hodnota laseru jako v 1.4.5
+    // [upscale] ScrollWaterDlss: 1 = hladina kreslena shaderem Refract (reky a jezirka na Xenu, chladici voda) s DLSS do
+    // masky nejde - bez historie se v dalce mihotala; 0 = do masky jako v 1.4.5 (src/reactive.inl, ScrlWaterKind)
+    int scrollWaterDlss = 1;
 } g_cfg;
 
 // Vystup DLSS (supersampling, Alt+F3). Povolene hodnoty S; Alt+F3 cykli kScaleCycle (3.0 = Ultra Performance jen
@@ -330,13 +320,6 @@ static float ParseScale(const std::wstring& raw) {
         Log("WARN: [upscale] OutputScale=%ls neni 1, 4/3, 1.5, 1.724, 2 ani 3 - pouzivam %s", raw.c_str(),
             ScaleStr(best).c_str());
     return best;
-}
-
-// Hloubka pro DLSS (Alt+F5): 0 puvodni -> 1 min 3x3 -> 2 konstantni 1.0 (test) -> 0
-static unsigned g_depthMode;
-static const char* DepthModeName(unsigned m) {
-    static const char* names[BMSD_DEPTH_COUNT] = {"puvodni", "min 3x3", "konstantni (test)"};
-    return m < BMSD_DEPTH_COUNT ? names[m] : "?";
 }
 
 // Vstup DLSS ([dlaa] InputMode, vychozi 1; ladici Alt+Ins): 0 LDR -> 1 linearni HDR -> 2 linearni HDR + auto expozice
@@ -413,10 +396,11 @@ static float IniFloat(const wchar_t* sec, const wchar_t* key, float def) {
 static void LatLoadConfig();  // src\latency.inl
 static void MenuLoadConfig();  // src\menu.inl
 
-// Zmenseny render (cast B) bez [debug] ExperimentalLowRes=1, viz Config::expLowRes
+// Nizsi rozliseni renderu (mat_viewportscale < 1, drive klavesa F4) je odstranene (duchy, posunute stiny a svetla):
+// takove snimky mod nezpracovava (DetectRender) a stara vazba F4 se hre nepredava.
 static std::atomic<bool> g_f4Block;  // hola F4 se hre nepredava (zustala vazba F4 na dlss_vp); MkDecide v menu.inl
 static std::atomic<bool> g_f4Note;   // F4 spolknuta: zprava na obrazovce a jednou log (OnFrameEnd)
-static bool g_lowResBlocked;         // hra kresli zmenseny render, ale cast B je vypnuta: snimky bez mostu
+static bool g_lowResBlocked;         // hra kresli zmenseny render: snimky bez mostu
 
 // Soubor cfg hry obsahuje vazbu F4 na alias dlss_vp (starsi bms_dlss_upscale.cfg, nebo ji hra ulozila do config.cfg).
 static bool CfgBindsF4(const std::wstring& path) {
@@ -436,13 +420,8 @@ static bool CfgBindsF4(const std::wstring& path) {
     return false;
 }
 
-// [debug] ExperimentalLowRes a stara vazba F4 (cfg hry se jen ctou: slozka bms.exe, podslozka bms/cfg)
-static void LowResLoadConfig() {
-    g_cfg.expLowRes = wcstol(IniStr(L"debug", L"ExperimentalLowRes", L"0").c_str(), nullptr, 0) != 0;
-    if (g_cfg.expLowRes) {
-        Log("config [debug]: ExperimentalLowRes=1 (zmenseny render / cast B povolen, jen pro ladeni)");
-        return;
-    }
+// Stara vazba F4 (cfg hry se jen ctou: slozka bms.exe, podslozka bms/cfg)
+static void F4LoadConfig() {
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     if (wchar_t* s = wcsrchr(exe, L'\\')) *s = 0;
@@ -487,10 +466,6 @@ static void LoadConfig() {
     g_cfg.sharpness = std::min(1.0f, std::max(0.0f, IniFloat(L"dlaa", L"Sharpness", 0.0f)));
     g_cfg.mipBiasKey = (int)wcstol(IniStr(L"keys", L"MipBiasKey", L"0x2E").c_str(), nullptr, 0);
     g_cfg.mipBias = std::min(0.0f, std::max(-4.0f, IniFloat(L"dlaa", L"MipBias", -0.5f)));
-    g_cfg.mipBiasNormal = std::min(2.0f, std::max(-2.0f, IniFloat(L"dlaa", L"MipBiasNormal", 0.0f)));
-    g_cfg.mipBiasAlpha = std::min(2.0f, std::max(-2.0f, IniFloat(L"dlaa", L"MipBiasAlphaTest", 0.0f)));
-    Log("config [dlaa]: MipBiasNormal=%+.2f MipBiasAlphaTest=%+.2f (pricita se k mip biasu sceny)", g_cfg.mipBiasNormal,
-        g_cfg.mipBiasAlpha);
     g_cfg.inputModeKey = (int)wcstol(IniStr(L"keys", L"InputModeKey", L"0x2D").c_str(), nullptr, 0);
     // vychozi 1 = linearni HDR (od verze 14; v menu uz neni, klic zustava pro pokrocile)
     g_cfg.inputMode = (unsigned)wcstoul(IniStr(L"dlaa", L"InputMode", L"1").c_str(), nullptr, 0);
@@ -502,12 +477,6 @@ static void LoadConfig() {
     g_cfg.autoPresetK = wcstol(IniStr(L"dlaa", L"AutoPresetK", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.inputModeL = (unsigned)wcstoul(IniStr(L"dlaa", L"InputModeL", L"0").c_str(), nullptr, 0) % BMSD_INPUT_COUNT;
     g_cfg.camHold = wcstol(IniStr(L"dlaa", L"CamHold", L"1").c_str(), nullptr, 0) != 0;
-    g_cfg.depthModeKey = (int)wcstol(IniStr(L"keys", L"DepthModeKey", L"0x74").c_str(), nullptr, 0);
-    g_cfg.depthMode = (unsigned)wcstoul(IniStr(L"dlaa", L"DepthMode", L"0").c_str(), nullptr, 0);
-    if (g_cfg.depthMode >= BMSD_DEPTH_COUNT) {
-        Log("WARN: [dlaa] DepthMode=%u neni 0 az 2 - pouzivam 0 (puvodni)", g_cfg.depthMode);
-        g_cfg.depthMode = BMSD_DEPTH_RAW;
-    }
     g_cfg.outScaleKey = (int)wcstol(IniStr(L"keys", L"OutputScaleKey", L"0x72").c_str(), nullptr, 0);
     g_cfg.outScale = ParseScale(IniStr(L"upscale", L"OutputScale", L"1.0"));
     g_cfg.mipBiasMode = (int)wcstol(IniStr(L"upscale", L"MipBiasMode", L"0").c_str(), nullptr, 0);
@@ -531,16 +500,10 @@ static void LoadConfig() {
     Log("config [mv]: ObjectMV=%d DepthTol=%g TeleportDist=%g Validate=%d Viewmodel=%d objectMVKey=0x%X",
         (int)g_cfg.objMv, g_cfg.objMvTol, g_cfg.objMvTeleport, (int)g_cfg.objMvValidate, (int)g_cfg.objMvViewmodel,
         g_cfg.objMvKey);
-    g_cfg.lightsB = wcstol(IniStr(L"upscale", L"LightsB", L"1").c_str(), nullptr, 0) != 0;
-    g_cfg.lightsBDetect = wcstol(IniStr(L"upscale", L"LightsBDetect", L"0").c_str(), nullptr, 0) != 0;
-    if (g_cfg.lightsBDetect) Log("config [upscale]: LightsBDetect=1 (v casti B hledat shadery s konstantami podle renderu)");
-    g_cfg.lightsBSunFix = wcstol(IniStr(L"upscale", L"LightsBSunFix", L"1").c_str(), nullptr, 0) != 0;
     g_cfg.lightJitterFix = wcstol(IniStr(L"upscale", L"LightJitterFix", L"1").c_str(), nullptr, 0) != 0;
-    Log("config [upscale]: LightJitterFix=%d (svetla a stiny slunce v nativnim renderu bez posunu jitteru)",
+    Log("config [upscale]: LightJitterFix=%d (svetla a stiny slunce bez posunu jitteru)",
         g_cfg.lightJitterFix ? 1 : 0);
-    LowResLoadConfig();
-    if (!g_cfg.lightsBSunFix) Log("config [upscale]: LightsBSunFix=0 (zare slunce v casti B bez upravene kopie shaderu)");
-    Log("config [upscale]: LightsB=%d (opravy svetel, stinu slunce, castic a refrakce v casti B, zaplata client.dll)", g_cfg.lightsB ? 1 : 0);
+    F4LoadConfig();
     {
         std::wstring u = IniStr(L"upscale", L"Upscaler", L"auto");
         for (auto& c : u) c = (wchar_t)towlower(c);
@@ -577,10 +540,14 @@ static void LoadConfig() {
             // 0.9 = vychozi hodnota z verzi 1.2.6 az 1.4.1, zustava v ini po aktualizaci; plna sila = 1 (orez na 0.9)
             w = kWaterReactiveDef;
             Log("config [upscale]: WaterReactive=0.9 je byvala vychozi hodnota, pouzije se %.2f (plna sila = 1)", w);
-        } else w = std::min(0.9f, std::max(0.05f, w));
+        } else w = std::min(0.9f, std::max(0.05f, w));  // horni mez 0.9 drzi hodnotu hladiny pod BMSD_MASK_SCROLL
         g_cfg.waterReactive = w;
         g_cfg.waterDlss = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterDlss", L"1").c_str(), nullptr, 0)));
         g_cfg.waterOccl = wcstol(IniStr(L"debug", L"WaterOcclusion", L"1").c_str(), nullptr, 0) != 0;
+        g_cfg.surfFix = (int)wcstol(IniStr(L"debug", L"SurfFix", L"1913").c_str(), nullptr, 0) & 2047;  // 2, 4 a 128 uz nic nedelaji
+        Log("config [debug]: SurfFix=%d", g_cfg.surfFix);
+        g_cfg.testDtMs = (float)_wtof(IniStr(L"debug", L"DlssFrameTimeMs", L"0").c_str());
+        g_cfg.meshAlpha = std::min(255, std::max(1, (int)wcstol(IniStr(L"debug", L"MeshAlpha", L"96").c_str(), nullptr, 0)));
         g_cfg.waterKeep = wcstol(IniStr(L"debug", L"WaterKeep", L"1").c_str(), nullptr, 0) != 0;
         g_cfg.waterEdge = std::min(3, std::max(0, (int)wcstol(IniStr(L"upscale", L"WaterEdge", L"3").c_str(), nullptr, 0)));
         Log("config [upscale]: WaterReactive=%.2f (%s) WaterDlss=%d (%s) WaterEdge=%d (%s)%s", w,
@@ -590,10 +557,9 @@ static void LoadConfig() {
             : g_cfg.waterDlss ? "s DLSS hladina bez historie" : "vypnuto, hladina s DLSS jako v 1.2.5", g_cfg.waterEdge,
             g_cfg.waterEdge > 0 ? "hladina v masce zuzena u travy a predmetu ve vode" : "bez zuzeni, jako v 1.2.6",
             (w > 0.0f || g_cfg.waterDlss) && !g_cfg.waterOccl ? " [debug] WaterOcclusion=0" : "");
-        g_cfg.laserFix = std::min(3, std::max(0, (int)wcstol(IniStr(L"upscale", L"LaserFix", L"1").c_str(), nullptr, 0)));
+        g_cfg.laserFix = std::min(2, std::max(0, (int)wcstol(IniStr(L"upscale", L"LaserFix", L"1").c_str(), nullptr, 0)));
         Log("config [upscale]: LaserFix=%d (%s)", g_cfg.laserFix,
-            g_cfg.laserFix == 3   ? "lasery, energeticke paprsky / vyboje a vsechny paprsky shaderu Sprite do masky (zkusebni)"
-            : g_cfg.laserFix == 2 ? "lasery a energeticke paprsky / vyboje do masky (zkusebni)"
+            g_cfg.laserFix == 2   ? "lasery a energeticke paprsky / vyboje do masky (zkusebni)"
             : g_cfg.laserFix == 1 ? (g_cfg.waterDlss ? "laserove paprsky do masky: DLSS bez historie, FSR reactive; s FSR a presetem K i elektricke vyboje, s FSR, K a M i energeticke paprsky"
                                                      : "laserove paprsky a elektricke vyboje do masky jen pro FSR (s DLSS potrebuje WaterDlss)")
                                   : "vypnuto");
@@ -616,6 +582,15 @@ static void LoadConfig() {
                                : "posouvane textury: MV potrebuji [mv] ObjectMV=1 - jako ScrollFix=1")
             : g_cfg.waterDlss ? "posouvane textury do masky: DLSS bez historie, FSR reactive"
                               : "posouvane textury do masky jen pro FSR (s DLSS potrebuje WaterDlss)");
+        g_cfg.scrollReactive = std::min(1.0f, std::max(0.0f, IniFloat(L"upscale", L"ScrollReactive", 0.4f)));
+        Log("config [upscale]: ScrollReactive=%g (%s)", g_cfg.scrollReactive,
+            g_cfg.scrollReactive < 1.0f ? "voda a vodopady s FSR vlastni hodnotou v masce, silu pocita helper; ostatni "
+                                          "posouvane plochy hodnotou laseru jako v 1.4.5"
+                                        : "vsechny posouvane plochy s FSR hodnotou laseru jako v 1.4.5");
+        g_cfg.scrollWaterDlss = std::min(1, std::max(0, (int)wcstol(IniStr(L"upscale", L"ScrollWaterDlss", L"1").c_str(), nullptr, 0)));
+        Log("config [upscale]: ScrollWaterDlss=%d (%s)", g_cfg.scrollWaterDlss,
+            g_cfg.scrollWaterDlss ? "hladiny kreslene lomem (Refract) s DLSS do masky nejdou"
+                                  : "hladiny kreslene lomem (Refract) s DLSS do masky jako v 1.4.5");
     }
     // [keys] DebugKeys=0 (vychozi): ladici klavesy vypnute (kod 0 = zadna klavesa; KeyDown(0) je vzdy false, hacek je
     // nepolyka). Alt+F8 (bridgeKey) a Alt+N (MenuKey) plati vzdy. Uzivatel 2026-11-19: vse ostatni je v menu.
@@ -623,7 +598,7 @@ static void LoadConfig() {
     g_cfg.testKeys = wcstol(IniStr(L"keys", L"TestKeys", L"0").c_str(), nullptr, 0) != 0;
     if (!g_cfg.debugKeys) {
         g_cfg.captureKey = g_cfg.jitterKey = g_cfg.presetKey = g_cfg.sharpenKey = g_cfg.mipBiasKey = 0;
-        g_cfg.inputModeKey = g_cfg.depthModeKey = g_cfg.outScaleKey = g_cfg.phasesKey = g_cfg.downsampleKey = 0;
+        g_cfg.inputModeKey = g_cfg.outScaleKey = g_cfg.phasesKey = g_cfg.downsampleKey = 0;
         g_cfg.pipelineKey = g_cfg.objMvKey = 0;
     }
     Log("klavesy: Alt+N menu, Alt+F8 mod zap/vyp%s%s",
@@ -632,15 +607,15 @@ static void LoadConfig() {
     LatLoadConfig();  // [latency] (src\latency.inl; Alt+F12 jen s DebugKeys=1)
     MenuLoadConfig();  // [menu], [keys] MenuKey (src\menu.inl; az po klavesach vyse - sestavi z nich bitmapu)
     Log("config:captureKey=0x%X jitterKey=0x%X bridgeKey=0x%X presetKey=0x%X sharpenKey=0x%X mipBiasKey=0x%X "
-        "inputModeKey=0x%X depthModeKey=0x%X outScaleKey=0x%X phasesKey=0x%X downsampleKey=0x%X pipelineKey=0x%X "
+        "inputModeKey=0x%X outScaleKey=0x%X phasesKey=0x%X downsampleKey=0x%X pipelineKey=0x%X "
         "requireCtrl=%d phases=%d%s scale=%.3f startEnabled=%d debugCycle=%d pipeline=%d preset=%s sharpness=%.2f "
-        "mipBias=%.2f inputMode=%u (%s) depthMode=%u (%s) outputScale=%s mipBiasMode=%d downsample=%s",
+        "mipBias=%.2f inputMode=%u (%s) outputScale=%s mipBiasMode=%d downsample=%s",
         g_cfg.captureKey, g_cfg.jitterKey, g_cfg.bridgeKey, g_cfg.presetKey, g_cfg.sharpenKey, g_cfg.mipBiasKey,
-        g_cfg.inputModeKey, g_cfg.depthModeKey, g_cfg.outScaleKey, g_cfg.phasesKey, g_cfg.downsampleKey,
+        g_cfg.inputModeKey, g_cfg.outScaleKey, g_cfg.phasesKey, g_cfg.downsampleKey,
         g_cfg.pipelineKey, g_cfg.requireCtrl, g_cfg.phases, g_cfg.phases ? "" : " (auto 8*S^2)", g_cfg.scale,
         g_cfg.startEnabled, g_cfg.debugCycle, (int)g_cfg.pipeline, PresetName(g_cfg.preset), g_cfg.sharpness,
-        g_cfg.mipBias, g_cfg.inputMode, InputModeName(g_cfg.inputMode), g_cfg.depthMode,
-        DepthModeName(g_cfg.depthMode), ScaleStr(g_cfg.outScale).c_str(), g_cfg.mipBiasMode,
+        g_cfg.mipBias, g_cfg.inputMode, InputModeName(g_cfg.inputMode),
+        ScaleStr(g_cfg.outScale).c_str(), g_cfg.mipBiasMode,
         DownFilterName(g_cfg.downsampleFilter));
 }
 
@@ -740,7 +715,7 @@ static PFN_SetClipPlane o_SetClipPlane;
 static PFN_SetVS o_SetVS;
 static PFN_CreateVS o_CreateVS;
 static PFN_SetPS o_SetPS;  // jen s ReShade D3D9 v retezu
-static PFN_CreatePS o_CreatePS;  // jen s [upscale] LightsB (LightsFixPre)
+static PFN_CreatePS o_CreatePS;  // H_CreatePS (rozpoznani shaderu)
 static PFN_DrawPrim o_DrawPrim;
 static PFN_DrawIdxPrim o_DrawIdxPrim;
 static PFN_DrawPrimUP o_DrawPrimUP;
@@ -801,7 +776,6 @@ struct ShaderInfo {
     uint8_t clipKind[4];
     uint8_t omPath = OM_NONE;  // MV objektu: cesta podle CTAB
     int16_t vpScaledReg = -1;  // VS: registr ViewportTransformScaled (spritecard; O2 mekke castice), -1 = nema
-    std::vector<uint8_t> cuse; // VS + LightsBDetect: pouziti konstant c0..c223 (ShaderConstUse), prazdne = nezname
     // VS: transformace souradnic textur z CTAB (jmena *TexCoordTransform* / *TextureTransform*, napr.
     // cBaseTexCoordTransform c48..49, cBaseTextureTransform, cDetailTexCoordTransform) - posouvane textury
     // ([upscale] ScrollFix, src/reactive.inl). Nejvys 6 rozsahu a 8 registru celkem.
@@ -812,6 +786,8 @@ struct ShaderInfo {
     // [upscale] ScrollFix=2: rozsah zakladni transformace (cBaseTexCoordTransform / cBaseTextureTransform, index do
     // xfReg, -1 = neni) a vystup VS se souradnicemi zakladni textury (ShaderBaseUvOut): TEXCOORDn, slozky .xy / .zw
     int8_t xfBase = -1;
+    int8_t xfDetail = -1;      // rozsah cDetailTexCoordTransform (index do xfReg), -1 = neni
+    bool wind = false;         // rostlina ve vetru (g_vMiscParams*), viz konec ParseShader
     int8_t uvOut = -1;         // n, -1 = nezname (draw jde do masky jako s ScrollFix=1)
     uint8_t uvComp = 0;        // 0 = .xy, 2 = .zw
 };
@@ -852,6 +828,7 @@ static ShaderInfo ParseShader(const DWORD* code) {
                 if (set == 2 && idx == 58 && nlen == 6 && !strncmp(name, "cModel", 6)) modelCnt = cnt;
                 if (set == 2) {  // transformace souradnic textur (posouvane textury)
                     const std::string nm(name, (size_t)nlen);
+                    if (nm.compare(0, 13, "g_vMiscParams") == 0) si.wind = true;
                     if (nm == "cTextureJitter") si.xfNo = true;
                     // cBlendMaskTexCoordTransform (c14..15) hra u bezneho brushe nenastavuje, zustava v nem matice
                     // kamery (zachyty tram-m, cctv) - meni se s pohybem kamery, neni to posun textury
@@ -863,6 +840,7 @@ static ShaderInfo ParseShader(const DWORD* code) {
                     if (xf && cnt >= 1 && cnt <= 4 && idx + cnt <= 256 && si.nXf < 6 && used + cnt <= 8) {
                         if (cnt >= 2 && si.xfBase < 0 && (nm == "cBaseTexCoordTransform" || nm == "cBaseTextureTransform"))
                             si.xfBase = (int8_t)si.nXf;
+                        if (nm == "cDetailTexCoordTransform") si.xfDetail = (int8_t)si.nXf;
                         si.xfReg[si.nXf] = (uint8_t)idx;
                         si.xfCnt[si.nXf] = (uint8_t)cnt;
                         ++si.nXf;
@@ -877,6 +855,15 @@ static ShaderInfo ParseShader(const DWORD* code) {
                         }
                     }
                 }
+            }
+            // Shader s vetrem: tabulka uvadi detail v c52..53, ale pixel shader ho nekresli a hra do c52 pise parametry vetru; v c53
+            // zustava hodnota po modelu kreslenem pred nim. Vypadala jako posun textury a rostliny (i reky) prichazely o vyhlazeni.
+            // Tabulka je v poradi jmen, proto az tady; detail je u techto shaderu vzdy posledni rozsah.
+            if (si.wind && si.xfDetail >= 0 && si.xfDetail == si.nXf - 1 && (g_cfg.surfFix & 1)) {
+                --si.nXf;
+                si.xfDetail = -1;
+                static int s_n;
+                if (s_n++ < 8) Log("posouvane textury: shader s vetrem - detail (c%u) se nesleduje", (unsigned)si.xfReg[si.nXf]);
             }
             // MV objektu: jen jednoznacne kombinace (cModel od c58 a prave jedna z matic c4 / c8, bez cProj)
             bool vp = false, mvp = false, other = false;
@@ -897,73 +884,6 @@ static ShaderInfo ParseShader(const DWORD* code) {
     }
     si.text += " (bez CTAB)";
     return si;
-}
-
-// Rozbor bytecode ps/vs 2.0+ (O3 detektoru casti B, O1 kontrola volneho registru): ktere slozky konstant c0..c223
-// shader cte. use[reg]: bity 0-3 = ctene slozky x/y/z/w, bit 4 = registr si shader definuje sam (def -> hodnota od hry
-// se nepouzije). Ctene slozky = selektory swizzle pro pouzite pruhy: po slozkach (mov, add, mad, mul, cmp ...) podle
-// masky cile, dp3 xyz, dp4 xyzw, dp2add xy (src2 x), ostatni (texld, skalarni rcp/pow/..., if, sincos) vsechny 4 pruhy
-// (u replikovaneho swizzle je to jedna slozka). Matice m4x4 apod. a relativni adresovani c[a0 + n] -> konzervativne
-// vse. false = nelze (sm1 bez delek instrukci, konec mimo meze). sizeDw = delka vcetne koncoveho tokenu.
-static const UINT kConstUseRegs = 224;
-static bool ShaderConstUse(const DWORD* code, UINT maxDw, uint8_t* use, UINT* sizeDw) {
-    if (!code || maxDw < 2 || ((code[0] >> 8) & 0xFF) < 2) return false;
-    memset(use, 0, kConstUseRegs);
-    UINT i = 1;
-    while (i < maxDw && code[i] != 0x0000FFFF) {
-        const DWORD tok = code[i];
-        const DWORD op = tok & 0xFFFF;
-        if (op == 0xFFFE) {
-            i += 1 + ((tok >> 16) & 0x7FFF);
-            continue;
-        }
-        const DWORD len = (tok >> 24) & 0xF;
-        if (i + len >= maxDw) return false;
-        const DWORD* q = code + i + 1;
-        const DWORD* e = q + len;
-        auto regType = [](DWORD t) { return ((t >> 28) & 7) | ((t >> 8) & 0x18); };
-        if (op == 81) {  // def c#
-            if (len >= 1 && regType(q[0]) == 2 && (q[0] & 0x7FF) < kConstUseRegs) use[q[0] & 0x7FF] |= 0x10;
-        } else if (op != 31 && op != 47 && op != 48) {  // ne dcl, defb, defi
-            const bool hasDst = !(op == 0 || (op >= 25 && op <= 30) || op == 38 || op == 39 || (op >= 40 && op <= 45) ||
-                                  op == 65 || op == 96);
-            DWORD dmask = 0xF;
-            if (hasDst && q < e) {
-                dmask = (q[0] >> 16) & 0xF;
-                q += (q[0] & (1u << 13)) ? 2 : 1;
-                if (tok & (1u << 28)) ++q;  // predikat za cilem
-            }
-            for (int src = 0; q < e; ++src) {
-                const DWORD t = *q;
-                const bool rel = (t & (1u << 13)) != 0;
-                const DWORD reg = t & 0x7FF;
-                if (regType(t) == 2 && reg < kConstUseRegs) {
-                    DWORD lanes = 0xF;
-                    if (op == 8 || op == 36 || op == 33) lanes = 0x7;           // dp3, nrm, crs
-                    else if (op == 90) lanes = src < 2 ? 0x3 : 0x1;              // dp2add
-                    else if ((op >= 1 && op <= 5) || op == 10 || op == 11 || op == 12 || op == 13 || op == 18 ||
-                             op == 19 || op == 34 || op == 35 || op == 80 || op == 88 || op == 91 || op == 92)
-                        lanes = dmask;                                           // po slozkach
-                    UINT nRegs = 1;
-                    if (op >= 20 && op <= 24 && src == 1) {                      // m4x4 m4x3 m3x4 m3x3 m3x2
-                        nRegs = (op == 20 || op == 22) ? 4 : (op == 24 ? 2 : 3);
-                        lanes = 0xF;
-                    }
-                    if (rel) nRegs = kConstUseRegs - reg;                        // c[a0 + n]: konzervativne
-                    uint8_t rd = 0;
-                    for (int l = 0; l < 4; ++l)
-                        if (lanes & (1u << l)) rd |= (uint8_t)(1u << ((t >> (16 + 2 * l)) & 3));
-                    if (nRegs > 1) rd = 0xF;
-                    for (UINT r = reg; r < reg + nRegs && r < kConstUseRegs; ++r) use[r] |= rd;
-                }
-                q += rel ? 2 : 1;
-            }
-        }
-        i += 1 + len;
-    }
-    if (i >= maxDw) return false;
-    if (sizeDw) *sizeDw = i + 1;
-    return true;
 }
 
 // [upscale] ScrollFix=2: ve kterem vystupu vs_3_0 jsou souradnice zakladni textury. Hledaji se instrukce, ktere zapisuji
@@ -1077,40 +997,20 @@ static ULONGLONG g_seSkipLogMs;
 static bool g_sceneEndPending;            // konec sceny odlozen (spusti ho Issue(END), jinak dalsi volani)
 static std::string g_sceneEndPendingWhy;
 
-// ---- Cast B: skutecny upscaling pres mat_viewportscale (docs\navrh-upscaling-B2.md, zuzeno podle
-// docs\advokat-upscaling-B2.md) ----
-// Render = viewport perspektivnich draw kamery sceny (DetectRender na konci sceny). Mensi nez povrch sceny a v levem
-// hornim rohu = cast B: na konci sceny (CTAB) se jen vybere kamera a prehraji MV objektu (ScenePrep), most (SceneBridge)
-// bezi az na draw roztazeni sceny, ktery engine kresli po post-processingu:
-//   StretchRect scena -> _rt_FullFrameFB1, pak jeden draw do sceny pres cely viewport, bez perspektivni matice,
-//   s texturou 0 = kontejner cile te kopie (ukazatel VS se mezi behy lisi, proto se pozna podle vlastnosti).
-// Kdyz most snimek zaradil (vystup DLSS W x H prijde kopii B do cele sceny), draw se potlaci - i bezprostredne
-// nasledujici draw se stejnym podpisem. Jinak ho nakresli engine a dalsi snimek je bez jitteru.
+// Render = cely povrch sceny posledniho snimku s koncem sceny (DetectRender). Zmenseny render (mat_viewportscale < 1)
+// se nezpracovava.
 static UINT g_renderW, g_renderH;  // render posledniho snimku s koncem sceny (0 = zatim zadny)
-static UINT g_renderSurfW, g_renderSurfH;  // povrch sceny tehoz snimku
-static bool g_pathB;               // posledni konec sceny: render < povrch sceny (cast B)
-static bool g_pathBad;             // posledni konec sceny: viewport kamery nejde pouzit -> snimek bez mostu
-static bool g_renderKnown;
-static bool g_bHandled;            // tento snimek: draw roztazeni uz byl vyrizen (most spusten)
-static bool g_bFollow;             // roztazeni potlaceno: potlacit i hned nasledujici draw se stejnym podpisem
-static void *g_bFollowVS, *g_bFollowPS;  // ... a se stejnym VS, PS a poctem primitiv jako potlacene roztazeni
-static unsigned g_bFollowPrims;
-static bool g_bBetween;            // tento snimek: mezi kopii sceny a roztazenim byl draw do sceny (zapocitano)
-static bool g_bFoundLogged, g_bNoUpscaleLogged, g_bScaleLogged, g_bDepthLogged;
+static bool g_pathBad;             // posledni konec sceny: zmenseny render -> snimek bez mostu
 static unsigned g_sceneObjDraws;   // draw prehrane davkou MV objektu v tomto snimku (ScenePrep -> SceneBridge)
 // Posledni StretchRect z barvy sceny v tomto snimku (i po konci sceny; g_sceneCopy nize je jen do konce sceny).
 // Ukazatele jen jako identita v ramci snimku (nuluje se kazdy snimek a pred Resetem).
 static struct {
-    IDirect3DSurface9* dst;
     void* tex;            // kontejner dst (IDirect3DTexture9), nullptr = dst neni uroven textury
-    RECT sr, dr;
-    bool hasSr, hasDr, valid;
-    unsigned drawsSince;  // draw do barvy sceny od teto kopie
+    bool valid;
 } g_lastSceneSR;
 // ---- K5: HUD-less vstup Frame Generation (docs/fg-hudless-vysledek.md) ----
 // Bod "konec post-processingu, pred HUD": po konci sceny je POST draw = draw do barvy sceny, ktery vzorkuje cil
-// posledni kopie sceny (StretchRect scena -> _rt_FullFrameFB...; bloom, engine_post, v casti B roztazeni sceny - i
-// potlacene). HUD (vgui: titulky, zamerovac, zpravy) kopii sceny necte. Po POST draw se ceka; prvni dalsi zapis do
+// posledni kopie sceny (StretchRect scena -> _rt_FullFrameFB...; bloom, engine_post). HUD (vgui: titulky, zamerovac, zpravy) kopii sceny necte. Po POST draw se ceka; prvni dalsi zapis do
 // sceny, ktery POST neni (draw, Clear barvy, StretchRect do sceny), nebo Present = HUD-less: StretchRect sceny do RT
 // presenteru (Present_HudlessTarget). Dalsi POST draw (dalsi pruchod postu, napr. hledi kuse) bod posune a kopie se
 // zopakuje. Snimek bez POST draw (mat_postprocess_enable 0, menu hry, nacitani) = bez HUD-less (jako v13).
@@ -1119,7 +1019,6 @@ static struct {
     bool pending;       // byl POST draw a od nej jeste zadny zapis HUD (kopie do RT ceka)
     bool valid;         // RT obsahuje barvu sceny po poslednim POST draw tohoto snimku
     unsigned snaps;     // kopii do RT v tomto snimku
-    unsigned postAfter; // POST draw po kopii (bod se posunul)
     bool loggedSame;    // jednou do logu: scena == backbuffer?
 } g_hl;
 // Viewporty perspektivnich draw hlavniho pohledu pred koncem sceny v tomto snimku (vyber renderu bez kamery
@@ -1131,31 +1030,12 @@ struct VpCount {
 static VpCount g_vpHist[4];
 static int g_nVpHist, g_vpHistLast = -1;
 static unsigned g_vpHistOver;
-// Pocitadla casti B za interval radku "vykon" (ProxyPartBPerf)
+// Pocitadla viewportu za interval radku "vykon" (ProxyViewportPerf)
 static struct {
-    unsigned sceneFrames;   // snimky s koncem sceny (cast A i B)
-    unsigned frames;        // z toho cast B
-    unsigned suppressed;    // roztazeni potlaceno (most snimek zaradil)
-    unsigned extra;         // dalsi potlacene draw se stejnym podpisem
-    unsigned notQueued;     // roztazeni nalezeno, most snimek nezaradil -> kreslil engine
-    unsigned noUpscale;     // snimek casti B bez draw roztazeni (mat_viewportupscale 0?)
-    unsigned between;       // snimky s draw do sceny mezi kopii a roztazenim (roztazeni pak kresli engine)
-    unsigned badVp;         // snimky s nepouzitelnym viewportem kamery (bez mostu)
+    unsigned sceneFrames;   // snimky s koncem sceny
+    unsigned badVp;         // snimky s nepouzitelnym viewportem kamery
     unsigned otherVpDraws;  // perspektivni draw hlavniho pohledu s jinym viewportem nez render
-    unsigned scopeFixed;    // draw masky hledi kuse s opravenym uvOffsets (ScopeFixPre)
-    unsigned lightFrames;   // snimky casti B s pruchodem svetel (light buffer MRT, LightsNoteRT)
-    unsigned lightPsFixed;  // draw svetel s opravenym viewSize + matCamProjToWorld (LightsFixPre)
-    unsigned camParFixed;   // draw s opravenym g_CamParams (cteni light bufferu, LightsFixPre)
-    unsigned csmFixed;      // draw stinove masky slunce s opravenou matici (LightsFixPre)
-    unsigned csmSkipped;    // draw stinove masky pro jiny pohled (odraz/refrakce vody) - beze zmeny (O4)
-    unsigned sunFixed;      // draw paprsku slunce s opravenym _SunPosUV (LightsFixPre)
-    unsigned softFixed;     // draw mekkych castic s roztazenou kopii hloubky (SoftDepthPre)
-    unsigned softSkipped;   // draw mekkych castic s VS ViewportTransformScaled (spritecard) - bez nahrady hloubky (O2)
-    unsigned sunTwin;       // draw zare slunce pres upravenou kopii grfinal (O1, c31 = povrch/render)
-    unsigned refractFixed;  // kopie sceny do mensi textury (refrakce) jen ze sub-rectu (H_StretchRect)
-} g_stB;
-static bool g_lightsPatched;  // cast B: zaplata kontroly light bufferu v client.dll je zapnuta (LightsPatchUpdate)
-static bool g_lightsRtSeen;   // v tomto snimku nastaven MRT pruchodu svetel (LightsNoteRT)
+} g_stVp;
 // Posledni kopie barvy sceny (StretchRect, napr. do _rt_FullFrameFB) v tomto snimku. Post-process
 // shader na konci sceny cte tuto kopii, takze po zapisu vysledku mostu je potreba ji zopakovat.
 static struct {
@@ -1251,7 +1131,7 @@ struct CamCand {
     IDirect3DSurface9* rt;
     unsigned draws;
     unsigned firstSeq, lastSeq;  // poradi prvniho a posledniho drawu v ramci snimku
-    UINT vpX, vpY, vpW, vpH;     // viewport prvniho drawu (cast B: sub-rect renderu)
+    UINT vpX, vpY, vpW, vpH;     // viewport prvniho drawu
     bool vpMixed;                // dalsi draw teze kamery mel jiny viewport
 };
 static const int kMaxCamCand = 8;
@@ -1310,8 +1190,7 @@ static void UpdateJitterState() {
 }
 
 // Jitter je v pixelech renderu; do clip prostoru se prevadi podle viewportu draw callu: posun o d NDC je ve
-// viewportu sirky w posun o d * w / 2 pixelu (x doprava = +x, y dolu = -y). V casti A je viewport = backbuffer,
-// v casti B sub-rect - s delenim velikosti backbufferu by skutecny posun byl jen render / W nasobek hlaseneho.
+// viewportu sirky w posun o d * w / 2 pixelu (x doprava = +x, y dolu = -y).
 static void JitterForViewport(UINT w, UINT h, float* jx, float* jy) {
     *jx = w ? 2.0f * g_jitterPxX / (float)w : 0.0f;
     *jy = h ? -2.0f * g_jitterPxY / (float)h : 0.0f;
@@ -1353,7 +1232,7 @@ static int g_capLeft, g_capSeriesPos;    // zbyvajici snimky serie, poradi snimk
 static ULONGLONG g_firstPresentMs;       // prvni Present hlavniho zarizeni (pro [capture] AutoAfterSec)
 static bool g_autoCapDone;
 static bool g_capKeyWas, g_jitterKeyWas, g_bridgeKeyWas, g_presetKeyWas, g_sharpenKeyWas, g_mipBiasKeyWas,
-    g_inputModeKeyWas, g_depthModeKeyWas, g_outScaleKeyWas, g_phasesKeyWas, g_downKeyWas, g_pipelineKeyWas,
+    g_inputModeKeyWas, g_outScaleKeyWas, g_phasesKeyWas, g_downKeyWas, g_pipelineKeyWas,
     g_objMvKeyWas;
 
 // ---------------------------------------------------------------------------
@@ -1372,109 +1251,16 @@ static float g_mipBiasValue = -0.5f;  // skutecna hodnota (pri MipBiasMode 1 a S
 static float g_mipBiasBase = -0.5f;   // [dlaa] MipBias (0 -> -0.5): bias vuci finalnimu obrazu, plati pro kazde S
 static bool g_mipBiasOn;        // pro tento snimek (DLAA bezi a most minuly snimek zpracoval)
 static unsigned g_statMipCalls;
-static unsigned g_statMipNorm, g_statMipAlpha;  // drawy s normalovou mapou / alfa testem pod biasem
-static uint16_t g_mipNormNow;  // v zarizeni: maska sampleru s pridavkem MipBiasNormal
-static bool g_mipAlphaNow;     // v zarizeni: pridavek MipBiasAlphaTest
-static bool g_mipBaseNow;      // v zarizeni: zakladni bias sceny (g_mipBiasValue)
-static bool g_mipSceneOn;      // DLAA / FSR bezi s jitterem: pridavky plati i s vypnutym zakladnim biasem (MipBias=0)
 
-// Mip bias podle druhu textury (v25d). Normalove mapy: jemny detail normal dela "jiskreni" odlesku, ktere se meni
-// kazdy snimek a DLSS / FSR ho neuklidni - mensi zaporny bias (MipBiasNormal > 0) ho omezi, barevne textury zustanou
-// ostre. Sampler pozna podle jmena v CTAB pixel shaderu (H_CreatePS): obsahuje "bump" nebo "normal" (ne "normaliz").
-// Alfa test (ploty, mrize, listi): D3DRS_ALPHATESTENABLE v dobe drawu, pridavek MipBiasAlphaTest pro vsechny samplery.
-static std::mutex g_mipPsMx;
-static std::unordered_map<void*, uint16_t> g_mipPsNorm;  // PS -> maska sampleru normalovych map (jen nenulove)
-static std::set<std::string> g_mipSampNames;              // uz zalogovana jmena sampleru (diagnostika)
-static bool IsNormalMapName(std::string n) {
-    for (char& c : n) c = (char)tolower((unsigned char)c);
-    if (n.find("gbuffer") != std::string::npos) return false;  // GBufferNormal = render target bez mip urovni
-    return n.find("bump") != std::string::npos ||
-           (n.find("normal") != std::string::npos && n.find("normaliz") == std::string::npos);
-}
 static ShaderInfo ParseShader(const DWORD* code);
-static void MipNotePs(void* ps, const DWORD* code) {
-    if (!ps || !code || (code[0] >> 16) != 0xFFFF) return;
-    const std::string t = ParseShader(code).text + " ";
-    uint16_t m = 0;
-    std::string fresh;
-    {
-        std::lock_guard<std::mutex> lk(g_mipPsMx);
-        for (size_t pos = t.find(' '); pos != std::string::npos;) {
-            const size_t e = t.find(' ', pos + 1);
-            if (e == std::string::npos) break;
-            const std::string tok = t.substr(pos + 1, e - pos - 1);
-            pos = e;
-            const size_t q = tok.find("=s");
-            if (q == std::string::npos || q == 0) continue;
-            const int lo = atoi(tok.c_str() + q + 2);
-            const size_t dd = tok.find("..", q);
-            const int hi = dd != std::string::npos ? atoi(tok.c_str() + dd + 2) : lo;
-            if (lo < 0 || hi > 15 || hi < lo) continue;
-            const std::string name = tok.substr(0, q);
-            const bool nm = IsNormalMapName(name);
-            if (nm)
-                for (int r = lo; r <= hi; ++r) m |= (uint16_t)(1u << r);
-            if (g_mipSampNames.size() < 400 && g_mipSampNames.insert(name).second) fresh += " " + name + (nm ? "(N)" : "");
-        }
-        if (m) g_mipPsNorm[ps] = m;
-        else g_mipPsNorm.erase(ps);
-    }
-    if (!fresh.empty()) Log("mip bias: nove samplery PS (N = normalova mapa):%s", fresh.c_str());
-}
-// Druh drawu pro mip bias: maska normalovych map aktualniho PS a alfa test (jen kdyz je pridavek nenulovy)
-static void MipDrawKind(IDirect3DDevice9* d, uint16_t* nmask, bool* alpha) {
-    *nmask = 0;
-    *alpha = false;
-    if (g_cfg.mipBiasNormal != 0.0f) {
-        IDirect3DPixelShader9* ps = nullptr;
-        if (SUCCEEDED(d->GetPixelShader(&ps)) && ps) {
-            {
-                std::lock_guard<std::mutex> lk(g_mipPsMx);
-                auto it = g_mipPsNorm.find(ps);
-                if (it != g_mipPsNorm.end()) *nmask = it->second;
-            }
-            ps->Release();
-        }
-    }
-    if (g_cfg.mipBiasAlpha != 0.0f) {
-        DWORD v = 0;
-        if (SUCCEEDED(d->GetRenderState(D3DRS_ALPHATESTENABLE, &v))) *alpha = v != 0;
-    }
-    if (*nmask) ++g_statMipNorm;
-    if (*alpha) ++g_statMipAlpha;
-}
-// Cast B (Alt+Del cykli): 0 = log2(r) + [dlaa] MipBias (r = render / vystup; vychozi -1 -> -1.58 pri 0.667, vuci
-// finalnimu obrazu stejna hustota texelu jako -1 v DLAA), 1 = [dlaa] MipBias jako v DLAA (-1), 2 = log2(r)
-// (hustota jako nativni obraz bez biasu, -0.58), 3 = vypnuto. Vstup je ridsi, takze ostrejsi bias pletivo vic
-// aliasuje - co je klidnejsi, ukaze test na plotu (docs\advokat-upscaling-B2.md, drobne 6).
-static int g_mipBIdx;
-static float MipBiasB(int idx, float r) {
-    const float lr = log2f(r);
-    if (idx == 0) return std::min(lr, std::max(lr - 1.0f, lr + g_mipBiasBase));  // pasmo z Guide 3.5
-    if (idx == 1) return g_mipBiasBase;
-    return idx == 2 ? lr : 0.0f;
-}
-static float RenderRatio() {
-    return g_pathB && g_renderW && g_renderSurfW ? (float)g_renderW / (float)g_renderSurfW : 1.0f;
-}
-static bool MipBiasWanted() { return g_pathB ? g_mipBIdx != 3 : g_mipBiasEnabled; }
-
-static void ApplyMipBias(IDirect3DDevice9* d, bool want, uint16_t nmask = 0, bool alpha = false, bool base = true) {
-    if (!want) {
-        nmask = 0;
-        alpha = false;
-        base = false;
-    }
-    if ((want == g_mipBiasNow && nmask == g_mipNormNow && alpha == g_mipAlphaNow && base == g_mipBaseNow &&
-         !g_mipDirty) ||
-        !o_SetSamplerState)
-        return;
+static void ApplyMipBias(IDirect3DDevice9* d, bool want) {
+    if ((want == g_mipBiasNow && !g_mipDirty) || !o_SetSamplerState) return;
     for (DWORD s = 0; s < 16; ++s) {
         DWORD v = g_mipShadow[s];
         if (want) {
             float f;
             memcpy(&f, &v, 4);
-            f += (base ? g_mipBiasValue : 0.0f) + (alpha ? g_cfg.mipBiasAlpha : 0.0f) + (((nmask >> s) & 1u) ? g_cfg.mipBiasNormal : 0.0f);
+            f += g_mipBiasValue;
             memcpy(&v, &f, 4);
         }
         if (v != g_mipApplied[s]) {
@@ -1484,9 +1270,6 @@ static void ApplyMipBias(IDirect3DDevice9* d, bool want, uint16_t nmask = 0, boo
         }
     }
     g_mipBiasNow = want;
-    g_mipNormNow = nmask;
-    g_mipAlphaNow = alpha;
-    g_mipBaseNow = base;
     g_mipDirty = false;
 }
 
@@ -1502,43 +1285,21 @@ static void ResetMipState() {
 static void UpdateScaleState() {
     const bool dlaa = Interop_GetMode() == BMSD_MODE_DLAA && Interop_DlaaReady();
     const float s = dlaa ? Interop_ActiveOutScale() : 1.0f;
-    // Cast B: vystup DLSS = povrch sceny (S se nepouziva), pomer vystup / vstup dava render
-    const bool partB = g_pathB && dlaa;
-    const float r = partB ? RenderRatio() : 1.0f;  // render / vystup
-    const float ratio = partB ? 1.0f / r : s;      // vystup / vstup DLSS
     // [jitter] Phases=0 (nebo Alt+F2 auto): Guide 3.7.1.1 doporucuje 8 * (Out/In)^2 fazi (4/3 -> 14, 1.5 -> 18,
-    // 2 -> 32, 3 -> 72; cast B: 0.667 -> 18, 0.58 -> 24, 0.5 -> 32). Jediny klic pro obe casti, vychozi pevnych 8
-    // (testy na plotu, viz Config::phases). Helper pri zmene poctu resetuje historii DLSS (jiz se neopakuje stejna
+    // 2 -> 32, 3 -> 72). Vychozi pevnych 8 (testy na plotu, viz Config::phases). Helper pri zmene poctu resetuje historii DLSS (jiz se neopakuje stejna
     // sekvence).
     const bool autoPh = g_phasesSetting <= 0;
-    const int phases = autoPh ? std::min(72, std::max(8, (int)lroundf(8.0f * ratio * ratio))) : g_phasesSetting;
+    const int phases = autoPh ? std::min(72, std::max(8, (int)lroundf(8.0f * s * s))) : g_phasesSetting;
     if (phases != g_phases || autoPh != g_phasesAuto || !g_phasesLogged) {
         g_phases = phases;
         g_phasesAuto = autoPh;
         g_phasesLogged = true;
-        if (autoPh && partB)
-            Log("jitter: auto 8*(vystup/vstup)^2 = %d fazi (cast B, render %.3f)", phases, r);
-        else if (autoPh)
+        if (autoPh)
             Log("jitter: auto 8*S^2 = %d fazi (S=%s)", phases, ScaleStr(s).c_str());
         else
             Log("jitter: %d fazi (rucne)", phases);
     }
     Interop_SetJitterPhases((uint32_t)phases, autoPh);
-    if (g_pathB) {
-        // Cast B: bias podle pomeru renderu (hodnota z minuleho snimku s koncem sceny), viz g_mipBIdx. Vypnuto =
-        // hodnota se nemeni (ApplyMipBias ji nepouzije).
-        if (g_mipBIdx == 3) return;
-        const float rr = RenderRatio();
-        const float mb = MipBiasB(g_mipBIdx, rr);
-        if (mb != g_mipBiasValue) {
-            static const char* how[3] = {"log2(render/vystup) + [dlaa] MipBias", "[dlaa] MipBias jako v DLAA",
-                                         "log2(render/vystup)"};
-            g_mipBiasValue = mb;
-            g_mipDirty = true;
-            Log("mip bias: %.2f (cast B, render %.3f: %s)", mb, rr, how[g_mipBIdx]);
-        }
-        return;
-    }
     // Mip bias: vychozi [dlaa] MipBias vuci finalnimu obrazu pro kazde S (-1 lezi pro S <= 2 v pasmu
     // [log2(In/Out) - 1, log2(In/Out)] z Guide 3.5 a nezhorsuje moire); MipBiasMode 1 = log2(In/Out) - 1 (A/B).
     const bool byScale = g_cfg.mipBiasMode == 1 && s > 1.0001f;
@@ -1708,7 +1469,7 @@ static void DumpVS(IDirect3DVertexShader9* s) {
     }
 }
 
-// Draw do barvy sceny po konci sceny (post-process, roztazeni v casti B, HUD): co presne cte. Textury vsech 16
+// Draw do barvy sceny po konci sceny (post-process, HUD): co presne cte. Textury vsech 16
 // stage, pixel shader (CTAB jednou za soubor, bytecode jednou za serii do bms_dlss_ps_<ptr>.bin) a nenulove PS
 // konstanty c0..c31 (zrno, vinetace a nahodne posuny jsou v nich; porovnat mezi snimky serie). Jen v zachytu.
 static void CapPostDraw(IDirect3DDevice9* d) {
@@ -1969,10 +1730,9 @@ static void StartCapture() {
     Cap("#          RT/DS=render target/depth, CLR=clear, VP=viewport, S=stav registru na zacatku snimku,");
     Cap("#          SR=StretchRect (src -> dst, sr/dr = recty nebo '-' pro cely povrch), T=SetTexture (stage,");
     Cap("#            textura, povrch urovne 0; stage 0..15 a vertex samplery 257..260 = D3DVERTEXTEXTURESAMPLER0..3)");
-    Cap("#   U draw do barvy sceny po konci sceny (post-process, roztazeni, HUD) nasleduji radky '#   t<stage>',");
+    Cap("#   U draw do barvy sceny po konci sceny (post-process, HUD) nasleduji radky '#   t<stage>',");
     Cap("#     '#   ps <PS> [CTAB]' a '#   pc<reg>' = textury vsech 16 stage, pixel shader a nenulove PS konstanty");
-    Cap("#     c0..c31 pres Get* (bytecode PS: bms_dlss_ps_<PS>.bin). '# potlaceno' = draw proxy nepustila dal");
-    Cap("#     (cast B: roztazeni sceny nahradil vystup DLSS).");
+    Cap("#     c0..c31 pres Get* (bytecode PS: bms_dlss_ps_<PS>.bin).");
     Cap("#   D=draw, vzdy 'prims=<PrimCount> vs=<VS> t=<D3DPRIMITIVETYPE>' a dale podle volani:");
     Cap("#     D    start=<StartVertex>                                          (DrawPrimitive)");
     Cap("#     DI   base=<BaseVertexIndex> min=<MinVertexIndex> nv=<NumVertices> start=<StartIndex>");
@@ -2078,9 +1838,8 @@ static inline void SrcBeep(Src src, UINT type) {
 // OSD (src\menu.inl, docs\navrh-menu.md kap. 9): po zmene Alt klavesou kratky radek "polozka: hodnota" vlevo nahore.
 // Akce Set* volaji SrcNotify; text a hodnotu vezme OSD z polozky menu se stejnym OSD_* (MenuItem::osd).
 enum OsdWhat {
-    OSD_UPSCALER, OSD_OUTSCALE, OSD_PRESET, OSD_SHARP, OSD_MIPBIAS, OSD_MIPBIAS_B, OSD_INPUT, OSD_DEPTH, OSD_PHASES,
+    OSD_UPSCALER, OSD_OUTSCALE, OSD_PRESET, OSD_SHARP, OSD_MIPBIAS, OSD_INPUT, OSD_PHASES,
     OSD_DOWN, OSD_PIPELINE, OSD_JSIGN, OSD_JITTER, OSD_LATENCY, OSD_OBJMV,
-    OSD_WARN_B,     // varovani z PartBFrameEnd (DLSS nedopocitava zmenseny render)
     OSD_SAVE_FAIL,  // ulozeni nastaveni z menu selhalo
     OSD_WARN_MSAA,  // most vynechava snimky kvuli MSAA hry (odebrani MSAA se nepodarilo / StripMsaa=0)
     OSD_FG,          // zkratka pro testovani Alt+F9: rezim Frame Generation
@@ -2090,8 +1849,7 @@ enum OsdWhat {
     OSD_FAIL_BRIDGE, // most (DLSS / FSR) se za behu vypnul chybou
     OSD_SAFESTART,   // minule spusteni skoncilo chybou GPU / padem: FG pro tento start vypnuta ([fg] SafeStart)
     OSD_DXVK,        // DXVK hry chybi nebo ma neznamou verzi
-    OSD_BLIND,       // slepy test plynulosti ([debug] BlindTest)
-    OSD_RENDER,      // zmena renderu za behu (mat_viewportscale, F4 usporny rezim): text v g_osdRender
+    OSD_RENDER,      // hra kresli zmenseny render (mat_viewportscale < 1), mod ho nezpracovava
     OSD_REPORT,      // menu: hlaseni chyby ulozeno
     OSD_REPORT_FAIL, // menu: hlaseni chyby nejde ulozit
     OSD_FG_SUBST,    // DLSS-G adaptivni na tomto GPU neni: nahradni rezim FG
@@ -2099,8 +1857,6 @@ enum OsdWhat {
     OSD_COUNT
 };
 static void OsdNotify(int what);  // src\menu.inl
-static void OsdBlindOff();
-static wchar_t g_osdRender[96];   // text OSD_RENDER
 static bool g_osdFgRetry;         // OSD_FAIL_FG: jen casovy limit startu - FG jde zkusit znovu (vyp / zap v menu)
 static inline void SrcNotify(Src src, int what) {
     if (src == Src::KEY) OsdNotify(what);
@@ -2346,7 +2102,6 @@ void Lc_First();
 void Lc_PresentEnter(LONGLONG tSubmit, float camDeg);
 void Lc_GpuFrame(LONGLONG tSubmit, double gpuTsMs, LONGLONG tDone);
 bool Lc_OnPumpMsg(MSG* m, bool mouse);
-bool Ss_Delay(double ms);  // [latency] SampleSync: spanek regulatoru v pumpe zprav (src/latchain.inl)
 static float g_lcCam = -1.0f;  // otoceni kamery v tomto snimku (OnFrameEnd), < 0 = bez kamery
 
 // ---------------------------------------------------------------------------
@@ -2360,70 +2115,18 @@ static void LcEnter() {
     Lc_PresentEnter(g_lat.res && s.issued && s.n == g_lat.n ? s.tSubmit : 0, g_lcCam);
 }
 
-// Cast B, konec snimku: snimek bez draw roztazeni a jednorazova pojistka (docs\advokat-upscaling-B2.md, D4).
-// mat_viewportscale se uklada do config.cfg hry: kdyz zustane < 1 a most scenu nezpracovava (vypnuty, selhal, helper
-// nebo DLSS nebezi), obraz roztahuje engine bilinearne a hrac nevi proc -> jednou WARN do logu a pipnuti. Az po 10 s
-// souvisleho stavu (start helperu a nacteni DLSS trva par sekund), jen jednou za spusteni.
-static void PartBFrameEnd() {
-    static LONGLONG s_idleSince;
-    static bool s_warned;
-    if (!g_sceneEndDone) return;  // menu, nahravani: nic se nemeni
-    if (!g_pathB) {
-        s_idleSince = 0;
-        return;
-    }
-    if (!g_bHandled && !g_bBetween && !g_pathBad) {  // nepouzitelny viewport je zvlast (badVp)
-        ++g_stB.noUpscale;
-        if (!g_bNoUpscaleLogged) {
-            g_bNoUpscaleLogged = true;
-            Log("WARN: cast B: snimek se zmensenym renderem %ux%u bez draw roztazeni sceny (mat_viewportupscale 0, nebo "
-                "jiny tvar snimku) - most ho nezpracoval; dalsi vyskyty jen v radku vykon",
-                g_renderW, g_renderH);
-        }
-    }
-    if (Interop_FrameBridged(g_frame)) {  // g_frame je jeste cislo tohoto snimku
-        s_idleSince = 0;
-        return;
-    }
-    const LONGLONG now = (LONGLONG)GetTickCount64();
-    if (!s_idleSince) s_idleSince = now;
-    if (s_warned || now - s_idleSince < 10000) return;
-    s_warned = true;
-    const char* why = Interop_WhyIdle();
-    Log("WARN: hra kresli scenu zmensenou (mat_viewportscale < 1: render %ux%u v %ux%u), ale DLSS ji nedopocitava - %s. "
-        "Obraz roztahuje engine bilinearne (rozmazany). Zapni DLSS (Alt+F8), nebo vrat v konzoli mat_viewportscale 1.",
-        g_renderW, g_renderH, g_renderSurfW, g_renderSurfH,
-        why ? why : "most snimky nezpracovava (viz radek vykon)");
-    MessageBeep(MB_ICONEXCLAMATION);
-    OsdNotify(OSD_WARN_B);
-}
-
-// Cast radku "vykon" (interop.cpp, kazdych ~5 s): cast B za uplynuly interval; pak vynuluje. Prazdne, kdyz se
-// v intervalu cast B neobjevila a nic neobvykleho se nestalo.
-void ProxyPartBPerf(char* buf, size_t n) {
+// Cast radku "vykon" (interop.cpp, kazdych ~5 s): viewporty za uplynuly interval; pak vynuluje. Prazdne, kdyz se nic
+// neobvykleho nestalo.
+void ProxyViewportPerf(char* buf, size_t n) {
     if (!n) return;
     buf[0] = 0;
-    const auto st = g_stB;
-    g_stB = {};
-    if (!st.frames && !st.badVp && !st.otherVpDraws) return;
-    const double f = st.sceneFrames ? (double)st.sceneFrames : 1.0;
-    if (st.frames)
-        snprintf(buf, n,
-                 " | cast B (render %ux%u v %ux%u): snimku %u, roztazeni potlaceno %u (+ dalsi draw %u), kreslil engine "
-                 "%u, bez roztazeni %u, draw mezi kopii a roztazenim %u; jiny viewport nez render %.1f draw/snimek, "
-                 "nepouzitelny viewport %u snimku, hledi opraveno %u, svetla enginu %u snimku%s (opraveno: svetla %u "
-                 "draw, cteni light bufferu %u draw, stinova maska slunce %u draw (+ %u odraz/refrakce beze zmeny), paprsky slunce %u draw (zare %u), mekke "
-                 "castice %u draw (+ %u spritecard beze zmeny), kopie pro refrakci %u)",
-                 g_renderW, g_renderH, g_renderSurfW, g_renderSurfH, st.frames, st.suppressed, st.extra, st.notQueued,
-                 st.noUpscale, st.between, st.otherVpDraws / f, st.badVp, st.scopeFixed, st.lightFrames,
-                 g_lightsPatched ? " (zaplata LightsB)" : "", st.lightPsFixed, st.camParFixed, st.csmFixed, st.csmSkipped,
-                 st.sunFixed, st.sunTwin, st.softFixed, st.softSkipped, st.refractFixed);
-    else
-        snprintf(buf, n, " | viewporty: jiny nez render %.1f draw/snimek, nepouzitelny viewport kamery %u snimku",
-                 st.otherVpDraws / f, st.badVp);
+    const auto st = g_stVp;
+    g_stVp = {};
+    if (!st.badVp && !st.otherVpDraws) return;
+    snprintf(buf, n, " | viewporty: jiny nez render %.1f draw/snimek, nepouzitelny viewport kamery %u snimku",
+             st.otherVpDraws / (st.sceneFrames ? (double)st.sceneFrames : 1.0), st.badVp);
 }
 
-static void LightsPatchUpdate();
 static void FirePendingSceneEnd(IDirect3DDevice9* d, const char* where);
 static void HlFrameEnd(IDirect3DDevice9* d);  // K5: HUD-less (definice u PreDraw)
 
@@ -2501,7 +2204,7 @@ static void SetSharpness(float s, Src src) {
     Log("ostrost: %.1f%s%s", g_sharpness, SrcTag(src), DlaaNote());
 }
 
-// Alt+Del v casti A: mip bias pro DLAA. v = 0 vypne (hodnota [dlaa] MipBias zustava pro pristi zapnuti), jinak
+// Alt+Del: mip bias pro DLAA. v = 0 vypne (hodnota [dlaa] MipBias zustava pro pristi zapnuti), jinak
 // zapne s v (klavesa predava g_mipBiasBase = jen zapnuto/vypnuto; jinou hodnotu nastavuje menu, skutecnou
 // g_mipBiasValue pak prepocita a zaloguje UpdateScaleState).
 static void SetMipBias(float v, Src src) {
@@ -2517,28 +2220,6 @@ static void SetMipBias(float v, Src src) {
         Log("mip bias: %.1f%s%s", g_mipBiasValue, SrcTag(src), DlaaNote());
     else
         Log("mip bias: vypnuto%s", SrcTag(src));
-}
-
-// Alt+Del v casti B: log2(r) + MipBias -> MipBias jako v DLAA -> log2(r) -> vypnuto (stejne hodnoty se preskakuji,
-// napr. pri r = 0.5 je MipBias -1 = log2(r)). Hodnotu zapise do logu UpdateScaleState.
-static int NextMipBiasB() {
-    const float r = RenderRatio();
-    const int old = g_mipBIdx;
-    int idx = old;
-    for (int k = 0; k < 4; ++k) {
-        idx = (idx + 1) % 4;
-        if (idx == 3 || old == 3 || fabsf(MipBiasB(idx, r) - MipBiasB(old, r)) > 0.01f) break;
-    }
-    return idx;
-}
-static void SetMipBiasB(int idx, Src src) {
-    g_mipBIdx = std::min(3, std::max(0, idx));
-    SrcBeep(src, g_mipBIdx != 3 ? MB_OK : MB_ICONHAND);
-    SrcNotify(src, OSD_MIPBIAS_B);
-    if (g_mipBIdx == 3)
-        Log("mip bias: vypnuto (cast B)%s", SrcTag(src));
-    else
-        g_mipBiasValue = 1.0f;  // vynutit zapis nove hodnoty do logu (i kdyz se cislo nezmenilo)
 }
 
 // Alt+Ins: vstup DLSS LDR -> linearni HDR -> linearni HDR + auto expozice -> + inverzni tone mapping -> LDR
@@ -2562,17 +2243,6 @@ static void ResetInputModes() {
     Log("vstup DLSS: %s (vychozi)", InputModeName(PresetInput()));
 }
 
-// Alt+F5: hloubka pro DLSS puvodni -> min 3x3 -> konstantni 1.0 (test) -> puvodni
-// (predava se kazdy snimek, helper jen resetuje historii DLSS)
-static void SetDepthMode(unsigned mode, Src src) {
-    g_depthMode = mode % BMSD_DEPTH_COUNT;
-    Interop_SetDepthMode(g_depthMode);
-    SrcBeep(src, g_depthMode ? MB_OK : MB_ICONHAND);
-    SrcNotify(src, OSD_DEPTH);
-    Log("hloubka DLSS: %s (%u)%s%s", DepthModeName(g_depthMode), g_depthMode, SrcTag(src),
-        g_pathB ? " - pri zmensenem renderu (cast B) se nepodporuje, projevi se s mat_viewportscale 1" : DlaaNote());
-}
-
 // Alt+F3: vystup DLSS (supersampling) 1.0 -> 4/3 -> 1.5 -> 1.724 -> 2.0 -> 1.0 (helper znovu vytvori DLSS feature
 // a obrazy velikosti vystupu; skutecny vystup s rezimem zapise most do logu, az ho helper potvrdi). 3.0 jen z ini.
 static float NextOutScale() {
@@ -2588,7 +2258,7 @@ static void SetOutScale(float s, Src src) {
     SrcNotify(src, OSD_OUTSCALE);
     Log("vystup DLSS: pozadovano %sx (%ldx%ld)%s%s", ScaleStr(g_outScale).c_str(), lround((double)g_bbW * g_outScale),
         lround((double)g_bbH * g_outScale), SrcTag(src),
-        g_pathB ? " - pri zmensenem renderu (cast B) se nepouziva, projevi se s mat_viewportscale 1" : DlaaNote());
+        DlaaNote());
 }
 
 // Alt+F2: pocet fazi jitteru auto (8*S^2) -> 8 -> 12 -> 16 -> 32 -> auto; cyklus pokracuje od hodnoty z ini
@@ -2625,16 +2295,6 @@ static void SetPipeline(bool on, Src src) {
     Interop_SetPipeline(on);
     SrcBeep(src, Interop_GetPipeline() ? MB_OK : MB_ICONHAND);
     SrcNotify(src, OSD_PIPELINE);
-}
-
-// [upscale] LightsB za behu (jen menu, klavesu nema): zaplatu client.dll zapina a vypina LightsPatchUpdate sam.
-// Rozpoznani shaderu svetel ale potrebuje hacek CreatePixelShader, ktery se instaluje jen pri startu s LightsB=1
-// (nebo LightsBDetect=1, HookDevice). Bez nej LightsPatchUpdate zaplatu nezapne (oprava S2 revize menu/FSR: jinak
-// cervene smeti mimo sub-rect); hodnota se z menu ulozi do ini a plati po restartu hry (menu to u polozky pise).
-static void SetLightsB(bool on, Src src) {
-    g_cfg.lightsB = on;
-    Log("LightsB: %s%s%s", on ? "zapnuto" : "vypnuto", SrcTag(src),
-        on && !o_CreatePS ? " - plati az po restartu hry (hacek CreatePixelShader se instaluje pri startu)" : "");
 }
 
 // Upscaler (menu, [upscale] Upscaler): 0 = vypnuto (most vypnuty), 1 = DLSS, 2 = FSR, 3 = XeSS, 4 = auto (vychozi od
@@ -2717,8 +2377,6 @@ static void FailNotesFrameEnd() {
         OsdNotify(OSD_FAIL_FG);
     }
     if (Present_TakeFgSubstNote()) OsdNotify(OSD_FG_SUBST);
-    if (Present_BlindText()[0]) OsdNotify(OSD_BLIND);
-    else OsdBlindOff();
     if (Interop_TakeFailNote()) OsdNotify(OSD_FAIL_BRIDGE);
     if (const int r = g_reportDone.exchange(0)) OsdNotify(r);
     // Upozorneni pri startu: az po nacteni okna hry (~300 snimku), DXVK pred bezpecnym startem
@@ -2736,7 +2394,6 @@ static void OnFrameEnd() {
     if (g_main && Present_Enabled()) HlFrameEnd(g_main);  // K5: pred menu modu (to se kresli az do backbufferu)
     g_nOcclOpen = 0;  // dotaz otevreny pres Present se dal nesleduje (jen se pak konec sceny neodlozi)
     Interop_OnPresent();  // cas snimku (Present -> Present), radek "vykon" do logu
-    PartBFrameEnd();
     if (g_f4Note.exchange(false, std::memory_order_relaxed)) {  // stara vazba F4 (g_f4Block): stisk spolknut, bez zpravy na obrazovce
         static bool s_logged;
         if (!s_logged) {
@@ -2745,7 +2402,6 @@ static void OnFrameEnd() {
         }
     }
     RmFrameEnd();
-    LightsPatchUpdate();  // cast B: svetla enginu ([upscale] LightsB, jinak jen pocitadlo)
     if (g_main) ApplyMipBias(g_main, false);  // hodnoty hry zpet (Present = mimo scenu)
     if (!g_sceneEndDone) SelectCamera();  // konec sceny nenastal: kamera aspon jako "predchozi"
     g_lcCam = -1.0f;
@@ -2782,11 +2438,9 @@ static void OnFrameEnd() {
     MsaaFrameEnd();
     g_sceneCopy.valid = false;
     g_sceneWiped = false;
-    // cast B: stav snimku (ukazatele kopie sceny plati jen v ramci snimku)
+    // ukazatele kopie sceny plati jen v ramci snimku
     g_lastSceneSR.valid = false;
-    g_lastSceneSR.dst = nullptr;
     g_lastSceneSR.tex = nullptr;
-    g_bHandled = g_bFollow = g_bBetween = false;
     g_sceneObjDraws = 0;
     g_nVpHist = 0;
     g_vpHistLast = -1;
@@ -2858,15 +2512,10 @@ static void OnFrameEnd() {
     if (KeyEdge(ctrl && KeyDown(g_cfg.bridgeKey), g_bridgeKeyWas)) SetBridgeMode(NextBridgeMode(), Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.presetKey)), g_presetKeyWas)) SetPreset(NextPreset(), Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.sharpenKey)), g_sharpenKeyWas)) SetSharpness(NextSharpness(), Src::KEY);
-    // Alt+Del: mip bias zapnuto/vypnuto (porovnani A/B); v casti B cyklus ctyr hodnot
-    if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.mipBiasKey)), g_mipBiasKeyWas)) {
-        if (g_pathB)
-            SetMipBiasB(NextMipBiasB(), Src::KEY);
-        else
-            SetMipBias(g_mipBiasEnabled ? 0.0f : g_mipBiasBase, Src::KEY);
-    }
+    // Alt+Del: mip bias zapnuto/vypnuto (porovnani A/B)
+    if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.mipBiasKey)), g_mipBiasKeyWas))
+        SetMipBias(g_mipBiasEnabled ? 0.0f : g_mipBiasBase, Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.inputModeKey)), g_inputModeKeyWas)) SetInputMode(PresetInput() + 1, Src::KEY);
-    if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.depthModeKey)), g_depthModeKeyWas)) SetDepthMode(g_depthMode + 1, Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.outScaleKey)), g_outScaleKeyWas)) SetOutScale(NextOutScale(), Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.phasesKey)), g_phasesKeyWas)) SetPhases(NextPhases(), Src::KEY);
     if (KeyEdge(ctrl && KeyDown(DbgKey(g_cfg.downsampleKey)), g_downKeyWas)) SetDownFilter(g_downFilter + 1, Src::KEY);
@@ -2893,8 +2542,7 @@ static void OnFrameEnd() {
     UpdateJitterState();
     UpdateJitter();
     // mip bias jen kdyz DLAA opravdu bezi (stejne jako vynuceny jitter)
-    g_mipSceneOn = Interop_GetMode() == BMSD_MODE_DLAA && g_jitterForced && g_jitterActive;
-    g_mipBiasOn = MipBiasWanted() && g_mipSceneOn;
+    g_mipBiasOn = g_mipBiasEnabled && Interop_GetMode() == BMSD_MODE_DLAA && g_jitterForced && g_jitterActive;
     // Menu: prekryv do backbufferu (finalni obraz po celem modu; do barvy sceny = vstupu DLSS se nekresli nikdy).
     // Pred Present i pred kopii backbufferu pro helper (Present_OnPresent) a pred dotazem regulatoru latence.
     MenuFrameDraw(g_main);
@@ -2905,30 +2553,25 @@ static void OnFrameEnd() {
             Log("stat frame %llu: draw/snimek %.0f (hlavni pohled s matici %.0f), jitter uploadu %.1f, obnov %.1f, "
                 "snimku bez kamery %u/300, s nalezenym koncem sceny %u/300, jitter=%d (vynechan %u/300); "
                 "kamera: kandidatu %d, vybran #%d (%u drawu), dvojice skybox/svet %u/300; "
-                "mip bias %s, SetSamplerState %.1f/snimek (drawu s normalovou mapou %.1f, s alfa testem %.1f); "
+                "mip bias %s, SetSamplerState %.1f/snimek; "
                 "draw s orezovou rovinou posunutou o jitter %.1f/snimek",
                 (unsigned long long)g_frame, g_statDraws / 300.0, g_statMainDraws / 300.0,
                 g_statJitterUploads / 300.0, g_statRestores / 300.0, g_statNoCam, g_statSceneEnd,
                 (int)g_jitterActive, g_statJitterSkip, g_selCands, g_selIdx, g_selDraws, g_statTwin,
-                g_mipBiasOn ? "zapnut" : "vypnut", g_statMipCalls / 300.0, g_statMipNorm / 300.0, g_statMipAlpha / 300.0,
+                g_mipBiasOn ? "zapnut" : "vypnut", g_statMipCalls / 300.0,
                 g_statClipAdj / 300.0);
         if (g_rsChain && (g_frame == 300 || g_frame % 3000 == 0))
             Log("stat frame %llu: ReShade kreslil v %u/300 snimcich (rozpoznano pri draw), drawu ReShade %.1f/snimek",
                 (unsigned long long)g_frame, g_rsStatFrames, g_rsStatDraws / 300.0);
         g_rsStatFrames = g_rsStatDraws = 0;
-        if ((g_cfg.mipBiasNormal != 0.0f || g_cfg.mipBiasAlpha != 0.0f) && g_frame % 1500 == 0)
-            Log("mip bias pridavky (posl. 300 snimku): drawu s normalovou mapou %.1f, s alfa testem %.1f, "
-                "SetSamplerState %.1f /snimek", g_statMipNorm / 300.0, g_statMipAlpha / 300.0, g_statMipCalls / 300.0);
-        g_statMipNorm = g_statMipAlpha = 0;
         g_statDraws = g_statJitterUploads = g_statRestores = g_statMainDraws = g_statNoCam = g_statSceneEnd = 0;
         g_statTwin = g_statJitterSkip = g_statMipCalls = g_statClipAdj = 0;
     }
 }
 
 // Render tohoto snimku (po SelectCamera): viewport draw vybrane kamery v barve sceny; bez kamery nejcastejsi viewport
-// perspektivnich draw hlavniho pohledu. Cely povrch sceny = cast A (jako driv), mensi obdelnik v levem hornim rohu =
-// cast B (mat_viewportscale < 1). Posunuty, smiseny nebo moc maly viewport cestu ani render nemeni: v casti B snimek
-// bez mostu (g_pathBad), v casti A most s celym povrchem (jako pred verzi 10).
+// perspektivnich draw hlavniho pohledu. Mensi obdelnik v levem hornim rohu = zmenseny render (mat_viewportscale < 1),
+// snimek jde bez mostu (g_pathBad). Posunuty, smiseny nebo moc maly viewport se jen zaloguje, most bezi s celym povrchem.
 // Porovnava se s velikosti povrchu sceny, ne s g_bbW (ta se aktualizuje az v OnFrameEnd).
 static void DetectRender() {
     UINT x = 0, y = 0, w = g_sceneW, h = g_sceneH;
@@ -2949,21 +2592,19 @@ static void DetectRender() {
         w = g_vpHist[b].w;
         h = g_vpHist[b].h;
     }
-    // Cely povrch (prvni draw kamery) = cast A i kdyby nektery pozdejsi draw mel jiny viewport - presne jako pred
-    // verzi 10, ktera se na viewport nedivala. Cast B jen kdyz vsechny draw kamery kreslily do tehoz sub-rectu.
+    // Cely povrch (prvni draw kamery) staci, i kdyby nektery pozdejsi draw mel jiny viewport. Zmenseny render jen kdyz
+    // vsechny draw kamery kreslily do tehoz sub-rectu.
     const bool full = !x && !y && w == g_sceneW && h == g_sceneH;
     const bool sub = !full && !mixed && !x && !y && w <= g_sceneW && h <= g_sceneH && w >= 32 && h >= 32;
-    const bool bad = !full && !sub;
-    // Zmenseny render je z bezneho pouziti odstraneny ([debug] ExperimentalLowRes=0): cesta zustava A a snimek jde
-    // bez mostu (roztahne ho engine, dalsi snimky pak bez jitteru). Pri prechodu jednou do logu a na obrazovku.
-    if (sub && !g_cfg.expLowRes) {
+    // Zmenseny render: snimek jde bez mostu (roztahne ho engine, dalsi snimky pak bez jitteru). Pri prechodu jednou do
+    // logu a na obrazovku.
+    if (sub) {
         if (!g_lowResBlocked) {
             g_lowResBlocked = true;
             Log("WARN: hra kresli scenu zmensenou (mat_viewportscale < 1: render %ux%u v %ux%u). Rezimy nizsiho "
                 "rozliseni renderu byly odstraneny - takove snimky DLSS / FSR nezpracovava a roztahuje je engine. "
                 "Pro DLAA vrat v konzoli mat_viewportscale 1.",
                 w, h, g_sceneW, g_sceneH);
-            swprintf(g_osdRender, 96, L"%ls", Tr(S_OSD_LOWRES_OFF));
             OsdNotify(OSD_RENDER);
         }
         g_pathBad = true;
@@ -2977,49 +2618,23 @@ static void DetectRender() {
     unsigned other = g_vpHistOver;
     for (int i = 0; i < g_nVpHist; ++i)
         if (g_vpHist[i].x != x || g_vpHist[i].y != y || g_vpHist[i].w != w || g_vpHist[i].h != h) other += g_vpHist[i].n;
-    g_stB.otherVpDraws += other;
-    if (bad) {
-        // Jednotlivy nepouzitelny snimek nemeni cestu ani render (zadne prepinani A <-> B, pipani, mazani historie
-        // MV objektu a zmena mip biasu kazdy druhy snimek). Cast B: tento snimek bez mostu (roztahne engine). Cast A
-        // (i zatim neznama): jako pred verzi 10 - most s celym povrchem.
-        ++g_stB.badVp;
-        static bool s_logged[2];
-        if (!s_logged[g_pathB]) {
-            s_logged[g_pathB] = true;
+    g_stVp.otherVpDraws += other;
+    if (!full) {
+        ++g_stVp.badVp;
+        static bool s_logged;
+        if (!s_logged) {
+            s_logged = true;
             Log("WARN: viewport kamery sceny %u,%u %ux%u%s v povrchu %ux%u neni cely povrch ani jeho levy horni roh - "
-                "%s (dalsi jen v radku vykon)",
-                x, y, w, h, mixed ? " (behem snimku se menil)" : "", g_sceneW, g_sceneH,
-                g_pathB ? "v casti B takovy snimek jde bez mostu" : "v casti A most bezi s celym povrchem jako driv");
+                "most bezi s celym povrchem (dalsi jen v radku vykon)",
+                x, y, w, h, mixed ? " (behem snimku se menil)" : "", g_sceneW, g_sceneH);
         }
-        if (g_pathB) {
-            g_pathBad = true;
-            return;
-        }
-        w = g_sceneW;
-        h = g_sceneH;
     }
-    const bool sizeChanged = w != g_renderW || h != g_renderH || g_sceneW != g_renderSurfW || g_sceneH != g_renderSurfH;
-    if (sizeChanged || sub != g_pathB || !g_renderKnown) {
-        // jiny render: MV objektu z minuleho snimku jsou v jinych pixelech (helper navic vytvori novou DLSS feature)
-        if (g_renderKnown && sizeChanged) OmClearHistory();
-        Log("render: %ux%u v povrchu sceny %ux%u (%.3f) -> %s", w, h, g_sceneW, g_sceneH,
-            g_sceneW ? (double)w / (double)g_sceneW : 1.0,
-            sub ? "cast B (DLSS dopocita cely obraz misto roztazeni enginu)" : "cast A (DLAA / supersampling)");
-        if (g_renderKnown && (sub != g_pathB || (sub && sizeChanged))) {  // zmena mat_viewportscale za behu (F4)
-            if (g_keyBeep && sub != g_pathB) MessageBeep(sub ? MB_OK : MB_ICONHAND);
-            if (sub)
-                swprintf(g_osdRender, 96, L"%ls: %ux%u (%u %%)", Tr(S_OSD_RENDER), w, h,
-                         g_sceneW ? (unsigned)(100.0 * w / g_sceneW + 0.5) : 100u);
-            else
-                swprintf(g_osdRender, 96, L"%ls: %ls", Tr(S_OSD_RENDER), Tr(S_OSD_RENDER_NATIVE));
-            OsdNotify(OSD_RENDER);
-        }
-        g_renderW = w;
-        g_renderH = h;
-        g_renderSurfW = g_sceneW;
-        g_renderSurfH = g_sceneH;
-        g_pathB = sub;
-        g_renderKnown = true;
+    if (g_sceneW != g_renderW || g_sceneH != g_renderH) {
+        // jiny render: MV objektu z minuleho snimku jsou v jinych pixelech 
+        if (g_renderW) OmClearHistory();
+        Log("render: %ux%u (cely povrch sceny)", g_sceneW, g_sceneH);
+        g_renderW = g_sceneW;
+        g_renderH = g_sceneH;
     }
     g_pathBad = false;
 }
@@ -3036,24 +2651,22 @@ static void ScenePrep(IDirect3DDevice9* d, const char* why) {
     SelectCamera();  // kamera sceny je ted kompletni (svet i zbran uz jsou nakreslene)
     DetectRender();
     if (Present_Enabled()) Present_NoteScene();
-    ++g_stB.sceneFrames;
+    ++g_stVp.sceneFrames;
     // MV pohyblivych objektu: zaznamy z G-bufferu sparovat s minulym snimkem a prehrat do OBJMV (pred kopii A mostu).
     // Stav zarizeni po davce je stejny jako pred ni.
+    MeshZMerge(d);  // hloubka dratu pletiv do hloubky sceny (pred WtrResolve: voda za dratem se z masky maze)
     g_sceneObjDraws = OmBatch(d);
     WtrResolve(d);  // vodni hladina v masce: vynulovat, co je zakryte (stav zarizeni se vraci)
 }
 
-// Konec sceny, 2. cast: most (kopie A, helper, kopie B). Cast A: hned po ScenePrep. Cast B: az na draw roztazeni
-// (PreDraw), se sub-rectem renderu. true = vysledek mostu bude v cele barve sceny.
-static bool SceneBridge(IDirect3DDevice9* d) {
+// Konec sceny, 2. cast: most (kopie A, helper, kopie B), hned po ScenePrep.
+static void SceneBridge(IDirect3DDevice9* d) {
     const unsigned objDraws = g_sceneObjDraws;
     uint32_t maskDraws = 0, arcDraws = 0;
     IDirect3DSurface9* mask = RmForBridge(&maskDraws, &arcDraws);
     SceneEndInfo info = {d,
                          g_sceneRT,
                          g_sceneDS,
-                         g_pathB ? g_renderW : 0,
-                         g_pathB ? g_renderH : 0,
                          g_cam,
                          g_prevCam,
                          g_camSet && g_prevCamValid,
@@ -3069,36 +2682,18 @@ static bool SceneBridge(IDirect3DDevice9* d) {
                          arcDraws,
                          mask ? g_rmScreenDraws : 0u,
                          RmMarkMin(),
-                         g_cfg.waterReactive > 0.1f && g_cfg.scrollFix ? 1u : 0u,
+                         (g_cfg.waterReactive > 0.1f && g_cfg.scrollFix ? 1u : 0u) | FlashFlags(),
                          g_omEnabled,
                          RmWanted()};
     LatSceneEndEnter();  // regulator latence: most muze cekat na GPU (dokonceni predchoziho snimku)
     const bool queued = Interop_OnSceneEnd(info);
     LatSceneEndLeave();
     g_frameUpscaled = queued && Interop_GetMode() == BMSD_MODE_DLAA;  // DLSS / FSR (ne ladici rezimy mostu)
-    return queued;
 }
 
 static void TriggerSceneEnd(IDirect3DDevice9* d, const char* why) {
     ScenePrep(d, why);
-    if (g_pathBad) return;  // viewport kamery nejde pouzit: snimek bez mostu (dalsi pak bez jitteru)
-    if (g_pathB) {
-        // Cast B: post-process jeste bezi v nizkem rozliseni nad sub-rectem; most az misto roztazeni (PreDraw).
-        // Nic se nezapisuje a kopie sceny se neopakuje.
-        ++g_stB.frames;
-        if (g_outScale > 1.0001f && !g_bScaleLogged) {
-            g_bScaleLogged = true;
-            Log("cast B: [upscale] OutputScale=%s se pri zmensenem renderu nepouziva (vystup DLSS = povrch sceny %ux%u, "
-                "bez supersamplingu); plati zase s mat_viewportscale 1",
-                ScaleStr(g_outScale).c_str(), g_sceneW, g_sceneH);
-        }
-        if (g_depthMode != BMSD_DEPTH_RAW && !g_bDepthLogged) {
-            g_bDepthLogged = true;
-            Log("cast B: [dlaa] DepthMode=%u se pri zmensenem renderu nepodporuje, helper pouziva puvodni hloubku",
-                g_depthMode);
-        }
-        return;
-    }
+    if (g_pathBad) return;  // zmenseny render: snimek bez mostu (dalsi pak bez jitteru)
     SceneBridge(d);
 
     // Zopakovat posledni kopii sceny, aby post-process cetl vysledek mostu, ne puvodni obraz.
@@ -3133,8 +2728,8 @@ static void HlSnap(IDirect3DDevice9* d) {
         IDirect3DSurface9* bb = nullptr;
         const bool same = SUCCEEDED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb == g_sceneRT;
         if (bb) bb->Release();
-        Log("HUD-less: prvni kopie sceny pred HUD (scena %ux%u %s backbuffer, render %ux%u, cast %s)", g_sceneW,
-            g_sceneH, same ? "=" : "!=", g_renderW, g_renderH, g_pathB ? "B" : "A/S");
+        Log("HUD-less: prvni kopie sceny pred HUD (scena %ux%u %s backbuffer)", g_sceneW,
+            g_sceneH, same ? "=" : "!=");
     }
     g_hl.valid = SUCCEEDED(o_StretchRect(d, g_sceneRT, nullptr, rt, nullptr, D3DTEXF_NONE));
     ++g_hl.snaps;
@@ -3182,114 +2777,6 @@ static void FirePendingSceneEnd(IDirect3DDevice9* d, const char* where) {
         Log("konec sceny: odlozen za okluzni dotaz hry (histogram expozice), spusten v %s", where);
     }
     TriggerSceneEnd(d, g_sceneEndPendingWhy.c_str());
-}
-
-// Cast B: podpis draw, kterym engine roztahuje scenu (dev/upscale): kresli do barvy sceny pres cely povrch, bez
-// perspektivni matice, a textura 0 je kontejner cile posledni kopie sceny (StretchRect scena -> _rt_FullFrameFB1)
-// v tomto snimku. Post-process ma viewport sub-rectu, HUD jinou texturu.
-// Kopie musi byt presne sub-rect renderu (0,0 - render), jinak roztazeni cte neco jineho nez vstup DLSS.
-static bool IsUpscaleDraw(bool perspClip) {
-    const RECT& sr = g_lastSceneSR.sr;
-    return !perspClip && g_sceneRT && g_rt0 == g_sceneRT && g_vpKnown && !g_vp.X && !g_vp.Y && g_vp.Width == g_rt0W &&
-           g_vp.Height == g_rt0H && g_tex4[0] && g_lastSceneSR.valid && g_lastSceneSR.tex && (void*)g_tex4[0] == g_lastSceneSR.tex &&
-           g_lastSceneSR.hasSr && !sr.left && !sr.top && sr.right == (LONG)g_renderW && sr.bottom == (LONG)g_renderH;
-}
-
-// Pixel shader draw (jen identita; jen pro draw s podpisem roztazeni, tj. par za snimek)
-static void* CurPS(IDirect3DDevice9* d) {
-    IDirect3DPixelShader9* ps = nullptr;
-    if (FAILED(d->GetPixelShader(&ps)) || !ps) return nullptr;
-    ps->Release();
-    return ps;
-}
-
-// Cast B: chyba hry u hledi kuse (docs: PROGRESS.md "Hledi kuse v casti B"). Maska hledi (PS se samplery texScene,
-// texStencil, texDistort a konstantou uvOffsets) kresli pres cely povrch sceny a pocita
-//   uvMasky = saturate((v0 - uvOffsets.xy) / uvOffsets.zw),
-// kde v0 = UV celeho povrchu (stejne UV cte i texScene), ale engine plni uvOffsets z viewportu renderu
-// (373/1707, 0, 960/1707, 1 misto 0.21875, 0, 0.5625, 1). Ostry kruh je pak ve stredu povrchu a 1,5x vetsi.
-// Oprava: uvOffsets.xy a .zw vynasobit renderem / povrchem (v0 / r = UV sub-rectu), po draw vratit hodnotu hry.
-// Jen v B, jen pro draw do sceny s viewportem pres cely povrch a jen pro presne tento bytecode (hash + CTAB).
-static const UINT kScopePsSize = 668;
-static const DWORD kScopePsHash = 0x243D5382u;  // FNV-1a 32 bytecode (zachyt capture_scopeA/B, A i B shodne)
-static const char kScopePsCtab[] = "ps_3_0 texDistort=s2 texScene=s0 texStencil=s1 uvOffsets=c10";
-static const UINT kScopePsReg = 10;
-static bool g_scopeRestore;      // po draw vratit kScopePsReg na g_scopeOrig
-static float g_scopeOrig[4];
-static uint64_t g_scopeCacheFrame = ~0ull;  // cache vysledku podle ukazatele PS jen v ramci snimku
-static struct { void* ps; bool match; } g_scopeCache[16];
-static int g_scopeCacheN;
-
-static DWORD Fnv1a(const uint8_t* p, size_t n) {
-    DWORD h = 0x811C9DC5u;
-    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x01000193u;
-    return h;
-}
-
-static bool IsScopeMaskPS(IDirect3DPixelShader9* ps) {
-    if (g_scopeCacheFrame != g_frame) {
-        g_scopeCacheFrame = g_frame;
-        g_scopeCacheN = 0;
-    }
-    for (int i = 0; i < g_scopeCacheN; ++i)
-        if (g_scopeCache[i].ps == ps) return g_scopeCache[i].match;
-    bool match = false;
-    UINT size = 0;
-    if (SUCCEEDED(ps->GetFunction(nullptr, &size)) && size >= 8 && size <= 64 * 1024) {
-        std::vector<uint8_t> code((size + 3) & ~3u);
-        if (SUCCEEDED(ps->GetFunction(code.data(), &size))) {
-            const std::string ctab = ParseShader((const DWORD*)code.data()).text;
-            if (ctab == kScopePsCtab) {
-                const DWORD h = Fnv1a(code.data(), size);
-                match = size == kScopePsSize && h == kScopePsHash;
-                static bool s_warned;
-                if (!match && !s_warned) {
-                    s_warned = true;
-                    Log("WARN: cast B: shader masky hledi s jinym bytecode (%u B, hash %08lX) - uvOffsets neopravuji",
-                        size, (unsigned long)h);
-                }
-            }
-        }
-    }
-    if (g_scopeCacheN < (int)(sizeof g_scopeCache / sizeof g_scopeCache[0])) g_scopeCache[g_scopeCacheN++] = {ps, match};
-    return match;
-}
-
-// Pred draw (PreDraw, po zachytu a mimo potlacene draw): opravit uvOffsets masky hledi. Cast A = nic.
-static void ScopeFixPre(IDirect3DDevice9* d) {
-    if (!g_pathB || g_pathBad || !g_sceneEndDone || !g_sceneRT || g_rt0 != g_sceneRT || !g_vpKnown || g_vp.X ||
-        g_vp.Y || g_vp.Width != g_rt0W || g_vp.Height != g_rt0H || g_rt0W != g_renderSurfW ||
-        g_rt0H != g_renderSurfH || !g_renderW || !g_renderH || g_renderW > g_renderSurfW ||
-        g_renderH > g_renderSurfH || (g_renderW == g_renderSurfW && g_renderH == g_renderSurfH))
-        return;
-    IDirect3DPixelShader9* ps = nullptr;
-    if (FAILED(d->GetPixelShader(&ps)) || !ps) return;
-    const bool match = IsScopeMaskPS(ps);
-    ps->Release();
-    if (!match || FAILED(d->GetPixelShaderConstantF(kScopePsReg, g_scopeOrig, 1))) return;
-    const float rx = (float)g_renderW / (float)g_renderSurfW, ry = (float)g_renderH / (float)g_renderSurfH;
-    const float* o = g_scopeOrig;
-    const float c[4] = {o[0] * rx, o[1] * ry, o[2] * rx, o[3] * ry};
-    if (FAILED(d->SetPixelShaderConstantF(kScopePsReg, c, 1))) return;
-    g_scopeRestore = true;
-    ++g_stB.scopeFixed;
-    static bool s_logged;
-    if (!s_logged) {
-        s_logged = true;
-        Log("cast B: maska hledi kuse - uvOffsets c%u (%.6f %.6f %.6f %.6f) -> (%.6f %.6f %.6f %.6f) podle renderu "
-            "%ux%u v %ux%u (chyba hry: maska v UV celeho povrchu)",
-            kScopePsReg, o[0], o[1], o[2], o[3], c[0], c[1], c[2], c[3], g_renderW, g_renderH, g_renderSurfW,
-            g_renderSurfH);
-    }
-    if (g_capState == CAP_ACTIVE)
-        Cap("# hledi: uvOffsets c%u -> % .6f % .6f % .6f % .6f (po draw zpet)", kScopePsReg, c[0], c[1], c[2], c[3]);
-}
-
-// Po draw: hodnota hry zpet (dalsi draw hry s timto PS pocitaji s puvodni konstantou)
-static inline void ScopeFixPost(IDirect3DDevice9* d) {
-    if (!g_scopeRestore) return;
-    g_scopeRestore = false;
-    d->SetPixelShaderConstantF(kScopePsReg, g_scopeOrig, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -3393,155 +2880,26 @@ static inline void FxaaPost(IDirect3DDevice9* d) {
     d->SetPixelShaderConstantF(g_fxaaReg, g_fxaaOrig, 1);
 }
 
-// Cast B: dynamicka svetla enginu ("NewLights": svetla tramvaje, projektovana svetla se stiny) chybi. Neni to
-// konstanta shaderu: CNewRenderer::RenderLightBuffer (client.dll) cely pruchod svetel preskoci, kdyz se velikost
-// pohledu (CViewSetup width/height = render po mat_viewportscale) nerovna velikosti light bufferu (cela obrazovka):
-// "ERROR!! - Main View NewLights will only work with FullScreen RT". Zachyty capture_lights4k: v A RT0 RGBA16F +
-// RT1 G16R16F + RT2 RGBA16F pres celou obrazovku (VS 8EF3F660, 0-4 draw), v B se ten pruchod ani nenastavi.
-// Pokus ([upscale] LightsB=1, vychozi vypnuto): v kontrole porovnat nezmensenou velikost (m_nUnscaledWidth +0x14,
-// m_nUnscaledHeight +0x20) misto zmensene (+0x10, +0x18) - 2 bajty displacementu, zapis jednoho bajtu je atomicky.
-// V A jsou obe velikosti stejne (zaplata se ale v A stejne vraci zpet). Pruchod pak kresli do sub-rectu (viewport z
-// CViewSetup). Neovereno: zda shadery svetel a dopredny pruchod pocitaji UV light bufferu / G-bufferu spravne (viz
-// PROGRESS.md "Svetla v casti B").
-static const uint8_t kLightsSig[] = {0x8B, 0x8F, 0x44, 0x04, 0x00, 0x00, 0x8B, 0x01, 0xFF, 0x50, 0x0C, 0x39,
-                                     0x43, 0x10, 0x75, 0x59, 0x8B, 0x8F, 0x44, 0x04, 0x00, 0x00, 0x8B, 0x01,
-                                     0xFF, 0x50, 0x10, 0x39, 0x43, 0x18, 0x75, 0x49};
-static const size_t kLightsOffW = 13, kLightsOffH = 29;  // displacement [ebx+10h] a [ebx+18h] v kLightsSig
-static uint8_t* g_lightsAt;  // zacatek kLightsSig v client.dll (nullptr = nenalezeno / jeste nehledano)
-static int g_lightsState;    // 0 = nehledano, 1 = nalezeno, -1 = nelze (bez dalsich pokusu)
-
-static uint8_t* LightsFind() {
-    HMODULE m = GetModuleHandleW(L"client.dll");
-    if (!m) return nullptr;
-    const auto* dos = (const IMAGE_DOS_HEADER*)m;
-    const auto* nt = (const IMAGE_NT_HEADERS*)((const uint8_t*)m + dos->e_lfanew);
-    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-    uint8_t* found = nullptr;
-    int hits = 0;
-    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
-        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-        uint8_t* p = (uint8_t*)m + sec->VirtualAddress;
-        const size_t n = sec->Misc.VirtualSize;
-        for (size_t k = 0; k + sizeof kLightsSig <= n; ++k)
-            if (p[k] == kLightsSig[0] && !memcmp(p + k, kLightsSig, sizeof kLightsSig)) {
-                found = p + k;
-                ++hits;
-            }
-    }
-    if (hits != 1) {
-        Log("WARN: svetla v casti B: kontrola velikosti light bufferu v client.dll nenalezena (%d shod) - zaplata "
-            "se nepouzije",
-            hits);
-        g_lightsState = -1;
-        return nullptr;
-    }
-    Log("svetla v casti B: kontrola velikosti light bufferu nalezena v client.dll+0x%lX",
-        (unsigned long)(found - (uint8_t*)m));
-    g_lightsState = 1;
-    return found;
-}
-
-static bool LightsWrite(bool on) {
-    uint8_t* w = g_lightsAt + kLightsOffW;
-    uint8_t* h = g_lightsAt + kLightsOffH;
-    const uint8_t vw = on ? 0x14 : 0x10, vh = on ? 0x20 : 0x18;
-    DWORD old = 0;
-    if (!VirtualProtect(g_lightsAt, sizeof kLightsSig, PAGE_EXECUTE_READWRITE, &old)) return false;
-    *(volatile uint8_t*)w = vw;
-    *(volatile uint8_t*)h = vh;
-    DWORD tmp = 0;
-    VirtualProtect(g_lightsAt, sizeof kLightsSig, old, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), g_lightsAt, sizeof kLightsSig);
-    return true;
-}
-
-// Konec snimku: zaplata jen v casti B a jen s [upscale] LightsB=1; jinak (a pri odchodu z B) puvodni bajty.
-static void LightsPatchUpdate() {
-    if (g_lightsRtSeen) {
-        if (g_pathB) ++g_stB.lightFrames;
-        g_lightsRtSeen = false;
-    }
-    // bez hacku CreatePixelShader (start s LightsB=0, zapnuto az z menu) zaplatu nezapinat - LightsFixPre by nemel
-    // g_psInfo a svetla by kreslila mimo sub-rect; plati az po restartu (S2)
-    const bool want = g_cfg.lightsB && g_pathB && o_CreatePS != nullptr;
-    if (want == g_lightsPatched) return;
-    if (want && g_lightsState == 0) g_lightsAt = LightsFind();
-    if (!g_lightsAt) return;
-    if (!LightsWrite(want)) {
-        Log("WARN: svetla v casti B: VirtualProtect selhalo (%lu) - zaplata %s", GetLastError(),
-            want ? "nepouzita" : "ZUSTAVA");
-        if (want) {
-            g_lightsState = -1;
-            g_lightsAt = nullptr;
-        }
-        return;
-    }
-    g_lightsPatched = want;
-    Log("svetla v casti B: zaplata client.dll %s (kontrola light bufferu %s)", want ? "zapnuta" : "vypnuta",
-        want ? "podle nezmensene velikosti pohledu" : "puvodni");
-}
-
-// Pruchod svetel (MRT: RT1 G16R16F pres cely povrch sceny) v tomto snimku - jen pro radek vykon v casti B
-static inline void LightsNoteRT(DWORD i, const D3DSURFACE_DESC& desc) {
-    if (i == 1 && g_pathB && desc.Format == D3DFMT_G16R16F && desc.Width == g_renderSurfW &&
-        desc.Height == g_renderSurfH)
-        g_lightsRtSeen = true;
-}
-
-// Se zaplatou kresli pruchod svetel do sub-rectu, ale shadery pocitaji UV z vPos a velikosti POHLEDU (render), zatimco
-// G-buffer i light buffer jsou textury velikosti povrchu se sub-rectem vlevo nahore (zachyt capture_lightsB_test, A vs
-// BL; v A pohled = povrch, takze to v A sedi):
-//  1) shadery svetel (CTAB viewSize=c50, matCamProjToWorld=c52..55, matCamProjToWorld_viewmodel=c56..59, texDepth=s0;
-//     3 varianty: bodove/spot se stinem i bez): uv = (vPos + 0.5) * c50.xy -> texld G-bufferu, a z tehoz uv
-//     ndc = (2u - 1, 1 - 2v), pozice = mat * (ndc, 1 - hloubka, 1). Engine plni c50 = 1/render (B: 1/1707, 1/960).
-//     Oprava: c50.xy = 1/povrch (texld spravne); ndc ze shaderu je pak X' = 2u_s - 1, skutecne ndc = a X' + (a - 1),
-//     Y = b Y' + (1 - b), a = povrch/render po osach -> slozit do radku matic: (m0 a, m1 b, m2, m3 + m0 (a-1) + m1 (1-b)).
-//  2) dopredne shadery ctouci light buffer (CTAB g_CamParams=cN, kazdy jen "mad uv, vPos, cN, cN.wz.."): engine plni
-//     (1/rW, 1/rH, 0.5/rW, 0.5/rH) -> v B cte light buffer 1,5x mimo (cerveny smeti mimo sub-rect). Oprava: tytez
-//     hodnoty z povrchu (presne to, co by engine dal v A).
-// Jen v B se zaplatou LightsB, jen draw s viewportem = render (0,0) do cile velikosti povrchu, jen kdyz konstanta
-// hry presne odpovida renderu (jinak nic: vodni odrazy 1024x1024, stinovy atlas). Po draw hodnoty hry zpet.
-// Dalsi (zachyt capture_lightsB_tram, A vs B v jedouci tramvaji):
-//  3) stinova maska slunce (CSM; CTAB g_matCSMShadowBuffer=c94..97, texS0=s0; 2 varianty) kresli celoobrazovkovy
-//     obdelnik pres CELY povrch (VP 2560x1440) s uv v0 = 0..1 povrchu: hloubku cte spravne (pixel = pixel), ale
-//     ndc = (2u - 1, 1 - 2v) bere z uv povrchu -> v sub-rectu spatna poloha ve svete. Dopredne shadery ctou masku
-//     (s15) stejne jako light buffer pres vPos * g_CamParams (bod 2), takze po oprave 2 by bez opravy 3 cetly masku
-//     spocitanou pro jine misto. Oprava: tytez slozeni matice c94..97 jako u svetel (u_s = u povrchu).
-//  4) paprsky slunce (CTAB _SunPosUV=c10; rozmazani k slunci a slozeni do sceny pres cely povrch, uv 0..1 povrchu):
-//     poloha slunce je v UV pohledu -> v povrchu UV * render/povrch; polomery kotouce c10.z a c12.w (_sunDiskColorInner)
-//     taky. Zare (grfinal_ps30): vzdalenost od slunce d = |(c10.xy - v0) * (c10.w, 1)| pocita v UV povrchu, tj.
-//     render/povrch krat mensi nez v UV pohledu -> zare max(0, 1 - d^c11.w)^c9.w je v B 1,5x sirsi a s opravenou
-//     polohou slunce sviti i do rohu se sluncem mimo zaber (docs/svetla-B-projeti.md N1). Konstantou nejde ->
-//     O1 (LightsBSunFix=1): pri CreatePixelShader se ke znamym variantam (otisk FNV-1a) vytvori dvojce s jednou
-//     vlozenou instrukci "mul rN.yz, rN, c31.xxyw" hned za "add rN.yz, c10.xxyw, -v0.xxyw" (c31 je ve vsech
-//     variantach volny) a v B se pro draw podstrci s c31 = (povrchW/renderW, povrchH/renderH): vzdalenost je pak
-//     v UV pohledu jako v A. Polomery kotouce c10.z / c12.w se pro dvojce neskaluji (uz meri v UV pohledu).
-enum : uint8_t { LPS_NONE, LPS_LIGHT, LPS_CAMPARAMS, LPS_CSM, LPS_SUN, LPS_SUNDISK };
+// Shadery svetel a stinova maska slunce, ktere opravuje LightJitterPre ([upscale] LightJitterFix):
+//  1) svetla G-bufferu (CTAB viewSize=c50, matCamProjToWorld=c52..55, matCamProjToWorld_viewmodel=c56..59, texDepth=s0;
+//     3 varianty: bodove/spot se stinem i bez): uv = (vPos + 0.5) * viewSize, ndc = (2u - 1, 1 - 2v),
+//     pozice = mat * (ndc, 1 - hloubka, 1)
+//  2) stinova maska slunce (CSM; CTAB g_matCSMShadowBuffer=c94..97, texS0=s0; 2 varianty)
+enum : uint8_t { LPS_NONE, LPS_LIGHT, LPS_CSM };
 struct LightPsInfo {
-    uint8_t kind;
-    uint8_t reg;     // LPS_CAMPARAMS: registr g_CamParams
-    uint8_t depthS;  // mekke castice (g_DepthFeatheringConstants): sampler DepthSampler, 0xFF = nema (bod 5)
-    uint8_t v = 0, m = 0, mv = 0xFF;  // LPS_LIGHT: viewSize, matCamProjToWorld (4), _viewmodel (4, 0xFF = nema)
-    bool grfinal = false;             // LPS_SUN/LPS_SUNDISK: skladani zare do sceny (CTAB _sunRaysColor=c11)
-    IDirect3DPixelShader9* twin = nullptr;  // O1: upravena kopie grfinal (vlastni reference, SunTwinCreate)
+    uint8_t kind = LPS_NONE;
+    uint8_t m = 0, mv = 0xFF;  // LPS_LIGHT: matCamProjToWorld (4), _viewmodel (4, 0xFF = nema)
 };
 static std::mutex g_psInfoMx;
-static std::unordered_map<void*, LightPsInfo> g_psInfo;  // jen s [upscale] LightsB (H_CreatePS)
+static std::unordered_map<void*, LightPsInfo> g_psInfo;  // jen s [upscale] LightJitterFix (H_CreatePS)
 static const UINT kLightFixMaxRegs = 10;
 static UINT g_lightFixReg, g_lightFixCount;  // po draw vratit g_lightFixOrig do c<reg>..c<reg+count-1>
 static float g_lightFixOrig[kLightFixMaxRegs * 4];
 
 static LightPsInfo ClassifyLightPs(const DWORD* code) {
-    LightPsInfo li = {LPS_NONE, 0, 0xFF};
+    LightPsInfo li;
     if (!code || (code[0] >> 16) != 0xFFFF) return li;
     const std::string t = ParseShader(code).text + " ";
-    const size_t ds = t.find(" DepthSampler=s");
-    if (ds != std::string::npos && t.find(" g_DepthFeatheringConstants=c") != std::string::npos) {
-        const char* s = t.c_str() + ds + 15;
-        char* e = nullptr;
-        const long n = strtol(s, &e, 10);
-        if (e != s && *e == ' ' && n >= 0 && n < 16) li.depthS = (uint8_t)n;
-    }
     // Svetla G-bufferu (gblight c50/c52/c56, gbxog c50/c52 bez _viewmodel, gbcsm c32/c33 - slunce): viewSize = 1/render,
     // uv = vPos (+0.5) * viewSize, ndc = (2u - 1, 1 - 2v) -> matCamProjToWorld; vse v souvislem rozsahu <= 10 registru.
     {
@@ -3564,7 +2922,6 @@ static LightPsInfo ClassifyLightPs(const DWORD* code) {
             const int hi = std::max(v, std::max(m + 3, mv >= 0 ? mv + 3 : m + 3));
             if (hi - lo + 1 <= (int)kLightFixMaxRegs) {
                 li.kind = LPS_LIGHT;
-                li.v = (uint8_t)v;
                 li.m = (uint8_t)m;
                 li.mv = mv >= 0 ? (uint8_t)mv : 0xFF;
                 return li;
@@ -3575,675 +2932,39 @@ static LightPsInfo ClassifyLightPs(const DWORD* code) {
         li.kind = LPS_CSM;
         return li;
     }
-    if (t.find(" _SunPosUV=c10 ") != std::string::npos) {
-        li.kind = t.find(" _sunDiskColorInner=c12 ") != std::string::npos ? LPS_SUNDISK : LPS_SUN;
-        li.grfinal = t.find(" _sunRaysColor=c11 ") != std::string::npos;
-        return li;
-    }
-    const size_t p = t.find(" g_CamParams=c");
-    if (p != std::string::npos) {
-        const char* s = t.c_str() + p + 14;
-        char* e = nullptr;
-        const long r = strtol(s, &e, 10);
-        if (e != s && *e == ' ' && r >= 0 && r < 224) {
-            li.kind = LPS_CAMPARAMS;
-            li.reg = (uint8_t)r;
-        }
-    }
     return li;
-}
-
-static void DetRecordPs(IDirect3DPixelShader9* ps, const DWORD* code);  // detektor casti B (nize)
-
-// O1: zname varianty grfinal_ps30 (hl2_misc_dir.vpk, Black Mesa 2026-11; otisk FNV-1a jako DetRecordPs). Jina verze
-// hry = jiny otisk -> zadna kopie, WARN a puvodni chovani (bod 4 se skalovanim polomeru).
-static const DWORD kSunTwinHashes[] = {0xA43F9965u, 0x3F62F704u, 0x49BD7FC4u, 0x9F9C725Du, 0xA29262A9u};
-static const UINT kSunTwinReg = 31;
-
-static IDirect3DPixelShader9* SunTwinCreate(IDirect3DDevice9* d, const DWORD* code, IDirect3DPixelShader9* ps) {
-    UINT fnSize = 0, n = 0;
-    uint8_t use[kConstUseRegs];
-    if (FAILED(ps->GetFunction(nullptr, &fnSize)) || fnSize < 8 || fnSize > 256 * 1024 ||
-        (code[0] & 0xFFFFFF00u) != 0xFFFF0300u || !ShaderConstUse(code, fnSize / 4, use, &n)) {
-        Log("WARN: cast B + LightsB: zare slunce - shader grfinal nejde rozebrat, bez upravene kopie");
-        return nullptr;
-    }
-    const DWORD h = Fnv1a((const uint8_t*)code, (size_t)n * 4);
-    bool known = false;
-    for (DWORD k : kSunTwinHashes) known |= k == h;
-    if (!known) {
-        Log("WARN: cast B + LightsB: zare slunce - neznamy otisk grfinal %08lX (%u B, jina verze hry?) - zare v B bez "
-            "opravy (puvodni chovani)",
-            (unsigned long)h, n * 4);
-        return nullptr;
-    }
-    // vzor: add rN.yz, c10.xxyw, -v0.xxyw (instrukce, cil temp N maska yz, c10 swizzle xxyw, -v0 swizzle xxyw)
-    UINT at = 0, hits = 0;
-    for (UINT i = 1; i < n - 1;) {
-        const DWORD tok = code[i];
-        if ((tok & 0xFFFF) == 0xFFFE) {
-            i += 1 + ((tok >> 16) & 0x7FFF);
-            continue;
-        }
-        if (tok == 0x03000002u && i + 3 < n && (code[i + 1] & 0xFFFFF800u) == 0x80060000u &&
-            (code[i + 1] & 0x7FF) < 32 && code[i + 2] == 0xA0D0000Au && code[i + 3] == 0x91D00000u) {
-            at = i;
-            ++hits;
-        }
-        i += 1 + ((tok >> 24) & 0xF);
-    }
-    if (hits != 1 || (use[kSunTwinReg] & 0x1F)) {
-        Log("WARN: cast B + LightsB: zare slunce - grfinal %08lX: vzor %u x, c%u %s - bez upravene kopie",
-            (unsigned long)h, hits, kSunTwinReg, (use[kSunTwinReg] & 0x1F) ? "obsazen" : "volny");
-        return nullptr;
-    }
-    const DWORD reg = code[at + 1] & 0x7FF;
-    std::vector<DWORD> tw(code, code + at + 4);
-    const DWORD ins[4] = {0x03000005u, code[at + 1], 0x80E40000u | reg, 0xA0D00000u | kSunTwinReg};  // mul rN.yz, rN, c31.xxyw
-    tw.insert(tw.end(), ins, ins + 4);
-    tw.insert(tw.end(), code + at + 4, code + n);
-    IDirect3DPixelShader9* twin = nullptr;
-    const HRESULT hr = o_CreatePS(d, tw.data(), &twin);
-    if (FAILED(hr) || !twin) {
-        Log("WARN: cast B + LightsB: zare slunce - kopii grfinal %08lX nejde vytvorit (0x%08lX)", (unsigned long)h,
-            (unsigned long)hr);
-        return nullptr;
-    }
-    Log("cast B + LightsB: zare slunce - grfinal %08lX: upravena kopie %p (mul r%lu.yz, r%lu, c%u.xxyw za DWORD %u)",
-        (unsigned long)h, (void*)twin, (unsigned long)reg, (unsigned long)reg, kSunTwinReg, at);
-    return twin;
 }
 
 static HRESULT STDMETHODCALLTYPE H_CreatePS(IDirect3DDevice9* d, const DWORD* code, IDirect3DPixelShader9** out) {
     const HRESULT hr = o_CreatePS(d, code, out);
     if (g_rsChain && SUCCEEDED(hr) && out && *out) {  // shader ReShade: zadne zpracovani modu (reshade.inl)
         RsNotePs(*out, code, _ReturnAddress());
-        if (RsIsPs(*out)) return hr;
+        if (RsIsPs(*out)) {
+            FlashNotePs(*out, code);  // adresa mohla patrit uvolnenemu shaderu hry
+            return hr;
+        }
     }
     if (SUCCEEDED(hr) && out && *out && g_cfg.skipGameFxaa) FxaaNotePs(*out, code);
-    if (SUCCEEDED(hr) && out && *out) MipNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && g_cfg.liveScreens) ScrNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && (WtrOn() || g_cfg.scrollFix)) WtrNotePs(*out, code);
     if (SUCCEEDED(hr) && out && *out && g_cfg.laserFix) BeamNotePs(*out, code);  // paprsky podle shaderu (reactive.inl)
-    if (SUCCEEDED(hr) && out && *out && (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.lightJitterFix)) {
-        LightPsInfo li = ClassifyLightPs(code);
-        // jen cast B: bez ni se upravena kopie nikdy nepouzije
-        if (li.grfinal && g_cfg.expLowRes && g_cfg.lightsB && g_cfg.lightsBSunFix) li.twin = SunTwinCreate(d, code, *out);
-        if (g_cfg.lightsBDetect) DetRecordPs(*out, code);
-        IDirect3DPixelShader9* oldTwin = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(g_psInfoMx);
-            auto it = g_psInfo.find(*out);  // ukazatel po uvolnenem shaderu
-            if (it != g_psInfo.end()) {
-                oldTwin = it->second.twin;
-                g_psInfo.erase(it);
-            }
-            if (li.kind != LPS_NONE || li.depthS != 0xFF) g_psInfo[*out] = li;
-        }
-        if (oldTwin) oldTwin->Release();
+    if (SUCCEEDED(hr) && out && *out) FlashNotePs(*out, code);
+    if (SUCCEEDED(hr) && out && *out && g_cfg.lightJitterFix) {
+        const LightPsInfo li = ClassifyLightPs(code);
+        std::lock_guard<std::mutex> lk(g_psInfoMx);
+        if (li.kind != LPS_NONE) g_psInfo[*out] = li;
+        else g_psInfo.erase(*out);  // adresa mohla patrit uvolnenemu shaderu
     }
     return hr;
 }
 
-// ---------------------------------------------------------------------------
-// Detektor pro cast B ([upscale] LightsBDetect=1, vychozi 0; nezavisle na LightsB): hleda dalsi shadery, ktere v B
-// pocitaji s velikosti renderu. Pri CreatePixelShader: vPos ano/ne, pojmenovane c-registry z CTAB, hash. Pri draw v B
-// (prvnich kDetChecks draw kazdeho shaderu): hodnoty pojmenovanych konstant PS i VS porovna s 1/rW, 1/rH, rW, rH,
-// 0.5/rW, 0.5/rH, rW/sW, rH/sH, sW/rW, sH/rH; shoda = radek "detektor B:" do logu (jednou na shader a registr).
-// Navic jednou na PS: draw pres cely povrch do cile velikosti povrchu pred koncem sceny (uv 0..1 povrchu, ale obsah
-// v sub-rectu) a PS s vPos kreslene do sub-rectu. Shadery, ktere LightsB uz opravuje, vynechava (jejich registry).
-struct DetPs {
-    bool vpos = false;
-    DWORD hash = 0;
-    UINT size = 0;
-    std::string text;
-    std::vector<std::pair<uint16_t, uint16_t>> cregs;  // (prvni registr, pocet)
-    std::vector<uint8_t> cuse;                         // O3: ctene slozky (ShaderConstUse), prazdne = nezname
-    unsigned checks = 0;
-    bool fullLogged = false, vposLogged = false;
-};
-static std::unordered_map<void*, DetPs> g_detPs;     // pod g_psInfoMx
-static std::unordered_map<void*, unsigned> g_detVs;  // pocet kontrol VS (jen vlakno renderu)
-static std::unordered_set<uint64_t> g_detLogged;     // (shader << 16 | registr | 0x8000 pro VS)
-static unsigned g_detLines;
-static const unsigned kDetChecks = 6, kDetMaxLines = 400;
-
-static void DetParseRegs(const std::string& text, std::vector<std::pair<uint16_t, uint16_t>>& out) {
-    // text z ParseShader: " jmeno=c5" nebo " jmeno=c52..55"
-    size_t p = 0;
-    while ((p = text.find("=c", p)) != std::string::npos) {
-        p += 2;
-        char* e = nullptr;
-        const long a = strtol(text.c_str() + p, &e, 10);
-        long b = a;
-        if (e && e[0] == '.' && e[1] == '.') b = strtol(e + 2, &e, 10);
-        if (a >= 0 && b >= a && b < 224) out.push_back({(uint16_t)a, (uint16_t)std::min<long>(b - a + 1, 8)});
-    }
-}
-
-// Pad 2 (2026-11-18, dump Steamu crash_bms.exe_20261118200625_1.dmp): shaderapidx9 pri startu vytvari na zasobniku
-// testovaci ps_1_1 (def c0, 0,1,0,1; mov r0, c0). ps_1_x nema v tokenu instrukce delku (bity 24-27 jsou 0, v parametrech
-// modifikatory, v def float hodnoty), puvodni pruchod tokeny se pres ne dostal za konec shaderu a cetl zasobnik az do
-// access violation (zachytil ho tier0 CatchAndWriteMiniDump -> TerminateProcess, bez WER). Detektor proto bere jen
-// ps_2_0+ (vPos je stejne jen v ps_3_0; tam delka instrukci plati, overeno na vsech ~5,7 mil. PS kombinacich z VPK hry)
-// a pruchod navic omezuje velikosti bytecode z GetFunction. Hash z delky nalezene pruchodem (jako drive).
-static void DetRecordPs(IDirect3DPixelShader9* ps, const DWORD* code) {
-    if (!ps || !code || (code[0] >> 16) != 0xFFFF || ((code[0] >> 8) & 0xFF) < 2) return;
-    UINT fnSize = 0;
-    if (FAILED(ps->GetFunction(nullptr, &fnSize)) || fnSize < 8 || fnSize > 256 * 1024) return;
-    const UINT n = fnSize / 4;
-    DetPs di;
-    // vPos = dcl s registrem typu MISCTYPE (17) cislo 0
-    UINT i = 1;
-    while (i < n && code[i] != 0x0000FFFF) {
-        const DWORD tok = code[i];
-        if ((tok & 0xFFFF) == 0xFFFE) {
-            i += 1 + ((tok >> 16) & 0x7FFF);
-            continue;
-        }
-        const DWORD len = (tok >> 24) & 0xF;
-        if ((tok & 0xFFFF) == 0x1F && len >= 2 && i + 2 < n) {
-            const DWORD reg = code[i + 2];
-            const DWORD type = ((reg >> 28) & 7) | ((reg >> 8) & 0x18);
-            if (type == 17 && (reg & 0x7FF) == 0) di.vpos = true;
-        }
-        i += 1 + len;
-    }
-    if (i >= n) return;  // konec shaderu nenalezen v mezich: nezaznamenavat
-    di.text = ParseShader(code).text;
-    di.size = (i + 1) * 4;
-    di.cuse.resize(kConstUseRegs);
-    if (!ShaderConstUse(code, n, di.cuse.data(), nullptr)) di.cuse.clear();
-    di.hash = Fnv1a((const uint8_t*)code, di.size);
-    DetParseRegs(di.text, di.cregs);
-    std::lock_guard<std::mutex> lk(g_psInfoMx);
-    g_detPs[ps] = std::move(di);
-}
-
-// Shoda hodnoty s velikosti renderu. O3: "silne" = velikost pixelu (1/r, 0.5/r, 2/r) - nahodou se skoro nevyskytuji;
-// "slabe" = rozmer v pixelech a pomery render/povrch (960, 1,5, 0,667 maji i matice a materialy: cModel, cLightScale,
-// g_DiffuseModulation ...) - ty se hlasi jen v paru osa X + osa Y v ruznych slozkach registru (DetCheckReg).
-struct DetHit {
-    const char* name;
-    uint8_t axis;  // 0 = X (sirka), 1 = Y (vyska)
-    bool strong;
-};
-static bool DetMatch(float v, float rW, float rH, float sW, float sH, DetHit hits[2], int& nHits) {
-    nHits = 0;
-    if (v == 0.0f) return false;
-    const struct { float x; const char* n; uint8_t axis; bool strong; } k[] = {
-        {1.0f / rW, "1/renderW", 0, true},          {1.0f / rH, "1/renderH", 1, true},
-        {rW, "renderW", 0, false},                  {rH, "renderH", 1, false},
-        {0.5f / rW, "0.5/renderW", 0, true},        {0.5f / rH, "0.5/renderH", 1, true},
-        {rW / sW, "renderW/povrchW", 0, false},     {rH / sH, "renderH/povrchH", 1, false},
-        {sW / rW, "povrchW/renderW", 0, false},     {sH / rH, "povrchH/renderH", 1, false},
-        {2.0f / rW, "2/renderW", 0, true},          {2.0f / rH, "2/renderH", 1, true}};
-    for (const auto& e : k)
-        if (fabsf(v - e.x) <= 1e-4f * fabsf(e.x) && nHits < 2) hits[nHits++] = {e.n, e.axis, e.strong};
-    return nHits > 0;
-}
-
-// Jeden registr: slozky, ktere shader cte (use: bity xyzw; 0xFF = nezname -> vsechny; bit 4 = def v shaderu -> nic).
-// Vrati true a popis "slozka N = jmeno[, slozka M = jmeno]", kdyz je nalez silny nebo par slabych X+Y.
-static bool DetCheckReg(const float* v, uint8_t use, float rW, float rH, float sW, float sH, char* desc, size_t descN) {
-    if (use != 0xFF && (use & 0x10)) return false;
-    int strongC = -1, wC = -1, hC = -1;
-    const char *strongN = nullptr, *wN = nullptr, *hN = nullptr;
-    for (int c = 0; c < 4; ++c) {
-        if (use != 0xFF && !(use & (1u << c))) continue;
-        DetHit h[2];
-        int nh = 0;
-        if (!DetMatch(v[c], rW, rH, sW, sH, h, nh)) continue;
-        for (int j = 0; j < nh; ++j) {
-            if (h[j].strong) {
-                if (strongC < 0) strongC = c, strongN = h[j].name;
-            } else if (h[j].axis == 0) {
-                if (wC < 0) wC = c, wN = h[j].name;
-            } else if (hC < 0 || hC == wC) {
-                hC = c, hN = h[j].name;
-            }
-        }
-    }
-    if (strongC >= 0) {
-        snprintf(desc, descN, "slozka %d = %s", strongC, strongN);
-        return true;
-    }
-    if (wC >= 0 && hC >= 0 && wC != hC) {
-        snprintf(desc, descN, "slozka %d = %s, slozka %d = %s", wC, wN, hC, hN);
-        return true;
-    }
-    return false;
-}
-
-static void DetLog(const char* fmt, ...) {
-    if (g_detLines >= kDetMaxLines) return;
-    if (++g_detLines == kDetMaxLines) {
-        Log("detektor B: dosazen limit %u radku, dalsi nalezy se nelogujou", kDetMaxLines);
-        return;
-    }
-    char buf[1400];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    Log("detektor B: %s", buf);
-}
-
-static void DetectPre(IDirect3DDevice9* d) {
-    if (!g_cfg.lightsBDetect || !g_pathB || g_pathBad || !g_renderW || !g_renderH || g_renderW >= g_renderSurfW)
-        return;
-    const float rW = (float)g_renderW, rH = (float)g_renderH, sW = (float)g_renderSurfW, sH = (float)g_renderSurfH;
-    const UINT vpW = g_vpKnown ? g_vp.Width : g_rt0W, vpH = g_vpKnown ? g_vp.Height : g_rt0H;
-    char where[160];
-    snprintf(where, sizeof where, "RT %ux%u fmt %u, VP %ux%u, %s konce sceny", g_rt0W, g_rt0H, (unsigned)g_rt0Fmt, vpW,
-             vpH, g_sceneEndDone ? "po" : "pred");
-    // PS
-    IDirect3DPixelShader9* ps = nullptr;
-    if (SUCCEEDED(d->GetPixelShader(&ps)) && ps) {
-        DetPs di;
-        bool have = false, check = false;
-        LightPsInfo li = {LPS_NONE, 0, 0xFF};
-        {
-            std::lock_guard<std::mutex> lk(g_psInfoMx);
-            auto it = g_detPs.find(ps);
-            if (it != g_detPs.end()) {
-                have = true;
-                check = it->second.checks < kDetChecks;
-                if (check) ++it->second.checks;
-                di = it->second;  // kopie (male), at se neloguje pod zamkem
-            }
-            auto jt = g_psInfo.find(ps);
-            if (jt != g_psInfo.end()) li = jt->second;
-        }
-        const bool fixedWhole = li.kind == LPS_LIGHT || li.kind == LPS_CSM || li.kind == LPS_SUN ||
-                                li.kind == LPS_SUNDISK;
-        if (have && check && !fixedWhole) {
-            const bool full = !g_sceneEndDone && g_rt0W == g_renderSurfW && g_rt0H == g_renderSurfH && vpW == g_renderSurfW &&
-                              vpH == g_renderSurfH;
-            if (full && !di.fullLogged) {
-                DetLog("PS %p (hash %08lX, %u B%s) kresli pres CELY povrch pred koncem sceny (%s) - uv 0..1 povrchu, obsah "
-                       "jen v sub-rectu %ux%u: %s",
-                       (void*)ps, (unsigned long)di.hash, di.size, di.vpos ? ", vPos" : "", where, g_renderW, g_renderH,
-                       di.text.c_str());
-                std::lock_guard<std::mutex> lk(g_psInfoMx);
-                g_detPs[ps].fullLogged = true;
-            }
-            const bool sub = vpW == g_renderW && vpH == g_renderH;
-            if (di.vpos && sub && !di.vposLogged && li.kind != LPS_CAMPARAMS) {
-                DetLog("PS %p (hash %08lX, %u B) pouziva vPos a kresli do sub-rectu (%s): %s", (void*)ps,
-                       (unsigned long)di.hash, di.size, where, di.text.c_str());
-                std::lock_guard<std::mutex> lk(g_psInfoMx);
-                g_detPs[ps].vposLogged = true;
-            }
-            for (const auto& rc : di.cregs) {
-                float v[8 * 4];
-                if (FAILED(d->GetPixelShaderConstantF(rc.first, v, rc.second))) continue;
-                for (UINT r = 0; r < rc.second; ++r) {
-                    const UINT reg = rc.first + r;
-                    if (li.kind == LPS_CAMPARAMS && reg == li.reg) continue;  // opravuje LightsB
-                    const uint8_t use = reg < di.cuse.size() ? di.cuse[reg] : 0xFF;
-                    char m[96];
-                    if (!DetCheckReg(&v[r * 4], use, rW, rH, sW, sH, m, sizeof m)) continue;
-                    const uint64_t key = ((uint64_t)(uintptr_t)ps << 16) | reg;
-                    if (!g_detLogged.insert(key).second) continue;
-                    DetLog("PS %p (hash %08lX, %u B%s) c%u = (%g %g %g %g), %s, cte %s%s%s%s (%s): %s", (void*)ps,
-                           (unsigned long)di.hash, di.size, di.vpos ? ", vPos" : "", reg, v[r * 4], v[r * 4 + 1],
-                           v[r * 4 + 2], v[r * 4 + 3], m, (use & 1) ? "x" : "", (use & 2) ? "y" : "",
-                           (use & 4) ? "z" : "", (use & 8) ? "w" : "", where, di.text.c_str());
-                }
-            }
-        }
-        ps->Release();
-    }
-    // VS: pojmenovane konstanty ze stinu g_vsConst (puvodni hodnoty hry), mimo clip-matice
-    const ShaderInfo* si = g_curInfo;
-    if (si && g_curVS) {
-        unsigned& n = g_detVs[g_curVS];
-        if (n < kDetChecks) {
-            ++n;
-            std::vector<std::pair<uint16_t, uint16_t>> regs;
-            DetParseRegs(si->text, regs);
-            for (const auto& rc : regs)
-                for (UINT r = 0; r < rc.second; ++r) {
-                    const UINT reg = rc.first + r;
-                    bool clip = false;
-                    for (uint8_t k = 0; k < si->nClip; ++k)
-                        if (reg >= si->clipReg[k] && reg < si->clipReg[k] + 4u) clip = true;
-                    if (clip || reg >= 256) continue;
-                    // ViewportTransformScaled (spritecard): engine ho v B plni spravne (viewport/RT), mekke castice
-                    // s nim LightsB nemeni (O2) -> neni nalez
-                    if ((int)reg == si->vpScaledReg) continue;
-                    const float* v = &g_vsConst[reg * 4];
-                    const uint8_t use = reg < si->cuse.size() ? si->cuse[reg] : 0xFF;
-                    char m[96];
-                    if (!DetCheckReg(v, use, rW, rH, sW, sH, m, sizeof m)) continue;
-                    const uint64_t key = ((uint64_t)(uintptr_t)g_curVS << 16) | 0x8000 | reg;
-                    if (!g_detLogged.insert(key).second) continue;
-                    DetLog("VS %p c%u = (%g %g %g %g), %s (%s): %s", g_curVS, reg, v[0], v[1], v[2], v[3], m, where,
-                           si->text.c_str());
-                }
-        }
-    }
-}
-
-static inline bool NearRel(float v, float want) { return fabsf(v - want) <= 1e-4f * fabsf(want); }
-
-// Radky matice (dp4 s (ndc.x, ndc.y, z, 1)) slozit s prevodem ndc z uv povrchu na ndc pohledu (viz bod 1)
-static void FoldNdcRows(float* rows, int n, float a, float b) {
-    for (int row = 0; row < n; ++row) {
-        float* m = &rows[row * 4];
-        m[3] += m[0] * (a - 1.0f) + m[1] * (1.0f - b);
-        m[0] *= a;
-        m[1] *= b;
-    }
-}
-
-// 5) mekke castice (prach/opar v kanonu; CTAB DepthSampler=sN + g_DepthFeatheringConstants): uv pro hloubku sceny
-//    pocita PS z clip pozice (xy/w * 0.5 + 0.5, konstanty jsou literaly) = uv POHLEDU, ale textura hloubky (R32F
-//    G-buffer) ma velikost povrchu se sub-rectem -> v B cte hloubku jinde (zaprasene, tmave vlnky). Konstantou nejde.
-//    Oprava: jednou za snimek StretchRect sub-rectu hloubky na vlastni texturu velikosti povrchu (POINT) a pro tyto
-//    draw ji dat do sampleru N, po draw puvodni textura zpet.
-static IDirect3DTexture9* g_softTex;          // nase kopie hloubky (D3DPOOL_DEFAULT, uvolnit pred Resetem)
-static IDirect3DSurface9* g_softSurf;
-static IDirect3DSurface9* g_softSrc;          // zdroj posledni kopie (jen identita)
-static uint64_t g_softFrame = ~0ull;          // snimek posledni kopie
-static D3DFORMAT g_softFmt;
-static UINT g_softW, g_softH;
-static DWORD g_softStage = 0xFFFFFFFF;        // po draw vratit g_softOrig do tohoto sampleru
-static IDirect3DBaseTexture9* g_softOrig;     // drzena reference (uvolni SoftDepthPost)
-static bool g_softBroken;                     // vytvoreni / kopie selhaly -> uz nezkouset
-
-static void SoftDepthRelease() {
-    if (g_softSurf) g_softSurf->Release();
-    if (g_softTex) g_softTex->Release();
-    g_softSurf = nullptr;
-    g_softTex = nullptr;
-    g_softSrc = nullptr;
-    g_softFrame = ~0ull;
-}
-
-static inline void SoftDepthPost(IDirect3DDevice9* d);
-
-static void SoftDepthPre(IDirect3DDevice9* d, DWORD stage) {
-    if (g_softStage != 0xFFFFFFFF) SoftDepthPost(d);  // pojistka: predchozi Pre bez Post (nemelo by nastat)
-    if (g_softBroken || !o_SetTexture || !o_StretchRect) return;
-    IDirect3DBaseTexture9* bt = nullptr;
-    if (FAILED(d->GetTexture(stage, &bt)) || !bt) return;
-    if (bt->GetType() != D3DRTYPE_TEXTURE || bt == (IDirect3DBaseTexture9*)g_softTex) {
-        bt->Release();
-        return;
-    }
-    IDirect3DSurface9* src = nullptr;
-    D3DSURFACE_DESC sd = {};
-    if (FAILED(((IDirect3DTexture9*)bt)->GetSurfaceLevel(0, &src)) || !src || FAILED(src->GetDesc(&sd)) ||
-        sd.Width != g_renderSurfW || sd.Height != g_renderSurfH || !(sd.Usage & D3DUSAGE_RENDERTARGET)) {
-        if (src) src->Release();
-        bt->Release();
-        return;
-    }
-    if (g_softTex && (g_softFmt != sd.Format || g_softW != sd.Width || g_softH != sd.Height)) SoftDepthRelease();
-    if (!g_softTex) {
-        if (FAILED(d->CreateTexture(sd.Width, sd.Height, 1, D3DUSAGE_RENDERTARGET, sd.Format, D3DPOOL_DEFAULT,
-                                    &g_softTex, nullptr)) ||
-            FAILED(g_softTex->GetSurfaceLevel(0, &g_softSurf))) {
-            Log("WARN: cast B + LightsB: textura pro hloubku mekkych castic nejde vytvorit (%ux%u fmt %u) - bez opravy",
-                sd.Width, sd.Height, (unsigned)sd.Format);
-            SoftDepthRelease();
-            g_softBroken = true;
-            src->Release();
-            bt->Release();
-            return;
-        }
-        g_softFmt = sd.Format;
-        g_softW = sd.Width;
-        g_softH = sd.Height;
-    }
-    if (g_softFrame != g_frame || g_softSrc != src) {
-        const RECT r = {0, 0, (LONG)g_renderW, (LONG)g_renderH};
-        if (FAILED(o_StretchRect(d, src, &r, g_softSurf, nullptr, D3DTEXF_POINT))) {
-            Log("WARN: cast B + LightsB: kopie hloubky pro mekke castice selhala (fmt %u) - bez opravy",
-                (unsigned)sd.Format);
-            SoftDepthRelease();
-            g_softBroken = true;
-            src->Release();
-            bt->Release();
-            return;
-        }
-        g_softFrame = g_frame;
-        g_softSrc = src;
-        static bool s_logged;
-        if (!s_logged) {
-            s_logged = true;
-            Log("cast B + LightsB: mekke castice - hloubka %ux%u (sub-rect %ux%u) roztazena do vlastni textury, "
-                "sampler s%lu",
-                sd.Width, sd.Height, g_renderW, g_renderH, stage);
-        }
-    }
-    src->Release();
-    if (FAILED(o_SetTexture(d, stage, g_softTex))) {
-        bt->Release();
-        return;
-    }
-    g_softStage = stage;
-    g_softOrig = bt;  // reference drzime do SoftDepthPost
-    ++g_stB.softFixed;
-}
-
-static inline void SoftDepthPost(IDirect3DDevice9* d) {
-    if (g_softStage == 0xFFFFFFFF) return;
-    const DWORD stage = g_softStage;
-    IDirect3DBaseTexture9* orig = g_softOrig;
-    g_softStage = 0xFFFFFFFF;
-    g_softOrig = nullptr;
-    if (!orig) return;  // pojistka (Pre/Post jsou parove pres DrawFixPost; null by byl jen pri rozbitem parovani)
-    o_SetTexture(d, stage, orig);
-    orig->Release();
-}
-
-static IDirect3DPixelShader9* g_sunTwinPs;  // O1: puvodni PS hry po dobu draw s kopii (reference; LightsFixPost)
-static float g_sunTwinC31[4];               // O1: hodnota c31 hry pred draw
-
-static void LightsFixPre(IDirect3DDevice9* d) {
-    if (!g_lightsPatched || !g_pathB || g_pathBad || g_sceneEndDone || !g_vpKnown || g_vp.X || g_vp.Y ||
-        !g_renderW || !g_renderH || g_rt0W != g_renderSurfW || g_rt0H != g_renderSurfH ||
-        g_renderW >= g_renderSurfW || g_renderH > g_renderSurfH)
-        return;
-    const bool vpRender = g_vp.Width == g_renderW && g_vp.Height == g_renderH;
-    const bool vpFull = g_vp.Width == g_renderSurfW && g_vp.Height == g_renderSurfH;
-    if (!vpRender && !vpFull) return;
-    IDirect3DPixelShader9* ps = nullptr;
-    if (FAILED(d->GetPixelShader(&ps)) || !ps) return;
-    LightPsInfo li = {LPS_NONE, 0, 0xFF};
-    {
-        std::lock_guard<std::mutex> lk(g_psInfoMx);
-        auto it = g_psInfo.find(ps);
-        if (it != g_psInfo.end()) li = it->second;
-        if (li.twin) li.twin->AddRef();  // drzime do LightsFixPost (zaznam se muze mezitim prepsat)
-    }
-    struct Rel {  // ps (a nepouzitou kopii) pustit pri kazdem navratu, pokud si je nevzal g_sunTwin*
-        IDirect3DPixelShader9*& a;
-        IDirect3DPixelShader9*& b;
-        ~Rel() {
-            if (a) a->Release();
-            if (b) b->Release();
-        }
-    } rel{ps, li.twin};
-    if (li.depthS != 0xFF && vpRender) {
-        // O2: spritecard (VS s ViewportTransformScaled) uv hloubky uz v B skaluje sam (c14 = viewport/RT) -> cte
-        // spravne puvodni hloubku; roztazena kopie by ji posunula podruhe (docs/svetla-B-projeti.md N2)
-        const ShaderInfo* vsi = g_curInfo;
-        if (vsi && vsi->vpScaledReg >= 0) {
-            ++g_stB.softSkipped;
-            static bool s_logged;
-            if (!s_logged) {
-                s_logged = true;
-                Log("cast B + LightsB: mekke castice s VS ViewportTransformScaled c%d (spritecard) - hloubka beze zmeny "
-                    "(uv uz skaluje engine)",
-                    (int)vsi->vpScaledReg);
-            }
-        } else {
-            SoftDepthPre(d, li.depthS);
-        }
-    }
-    if (li.kind == LPS_NONE) return;
-    const float rW = (float)g_renderW, rH = (float)g_renderH, sW = (float)g_renderSurfW, sH = (float)g_renderSurfH;
-    const float a = sW / rW, b = sH / rH;
-    if (li.kind == LPS_CSM || li.kind == LPS_SUN || li.kind == LPS_SUNDISK) {
-        if (!vpFull) return;  // tyto pruchody kresli pres cely povrch s uv 0..1 povrchu
-        float* o = g_lightFixOrig;
-        if (li.kind == LPS_CSM) {
-            // Voda: odraz a refrakce maji vlastni pohled 1024x1024 (G-buffer 1024x1024, bez sub-rectu), masku ale
-            // engine pocita do teze textury velikosti povrchu pres cely povrch -> skladat jen pro pruchod hlavniho
-            // pohledu, tj. hloubka v s0 velikosti povrchu (jinak by stiny v odrazu/refrakci byly posunute:
-            // bm_c2a5a, dno reky pod vodou ve stinu, docs/svetla-B-opravy.md O4)
-            bool mainDepth = false;
-            IDirect3DBaseTexture9* t0 = nullptr;
-            if (SUCCEEDED(d->GetTexture(0, &t0)) && t0) {
-                D3DSURFACE_DESC sd = {};
-                if (t0->GetType() == D3DRTYPE_TEXTURE && SUCCEEDED(((IDirect3DTexture9*)t0)->GetLevelDesc(0, &sd)) &&
-                    sd.Width == g_renderSurfW && sd.Height == g_renderSurfH)
-                    mainDepth = true;
-                t0->Release();
-            }
-            if (!mainDepth) {
-                ++g_stB.csmSkipped;
-                static bool s_skipLogged;
-                if (!s_skipLogged) {
-                    s_skipLogged = true;
-                    Log("cast B + LightsB: stinova maska slunce pro jiny pohled (odraz/refrakce vody, hloubka mimo "
-                        "velikost povrchu) - beze zmeny");
-                }
-                return;
-            }
-            if (FAILED(d->GetPixelShaderConstantF(94, o, 4))) return;
-            float c[4 * 4];
-            memcpy(c, o, sizeof c);
-            FoldNdcRows(c, 4, a, b);
-            if (FAILED(d->SetPixelShaderConstantF(94, c, 4))) return;
-            g_lightFixReg = 94;
-            g_lightFixCount = 4;
-            ++g_stB.csmFixed;
-            static bool s_logged;
-            if (!s_logged) {
-                s_logged = true;
-                Log("cast B + LightsB: stinova maska slunce - g_matCSMShadowBuffer c94..97 slozeno s ndc render/povrch "
-                    "(%.4f, %.4f)",
-                    a, b);
-            }
-            return;
-        }
-        // Paprsky slunce: c10 = (_SunPosUV.xy, polomer kotouce, pomer stran); kotouc: c12.w vnitrni polomer
-        const UINT n = li.kind == LPS_SUNDISK ? 3 : 1;
-        if (FAILED(d->GetPixelShaderConstantF(10, o, n))) return;
-        float c[3 * 4];
-        memcpy(c, o, n * 16);
-        const float rx = rW / sW, ry = rH / sH;
-        c[0] *= rx;
-        c[1] *= ry;
-        // O1: zare pres upravenou kopii (vzdalenost v UV pohledu) - polomery kotouce pak bez skalovani
-        bool twin = false;
-        if (li.twin && g_cfg.lightsBSunFix && g_sunTwinPs == nullptr &&
-            SUCCEEDED(d->GetPixelShaderConstantF(kSunTwinReg, g_sunTwinC31, 1))) {
-            const float k[4] = {a, b, 0.0f, 0.0f};
-            if (SUCCEEDED(d->SetPixelShaderConstantF(kSunTwinReg, k, 1))) {
-                if (SUCCEEDED(d->SetPixelShader(li.twin))) {
-                    twin = true;
-                    g_sunTwinPs = ps;  // puvodni PS hry (reference) vrati LightsFixPost
-                    ps = nullptr;
-                    ++g_stB.sunTwin;
-                } else {
-                    d->SetPixelShaderConstantF(kSunTwinReg, g_sunTwinC31, 1);
-                }
-            }
-        }
-        if (li.kind == LPS_SUNDISK && !twin) {
-            c[2] *= ry;  // vzdalenost v UV s osou x prenasobenou pomerem stran -> meritko jako y
-            c[11] *= ry;
-        }
-        if (FAILED(d->SetPixelShaderConstantF(10, c, n))) return;
-        g_lightFixReg = 10;
-        g_lightFixCount = n;
-        ++g_stB.sunFixed;
-        if (twin) {
-            static bool s_twinLogged;
-            if (!s_twinLogged) {
-                s_twinLogged = true;
-                Log("cast B + LightsB: zare slunce - upravena kopie grfinal, c%u = (%.4f %.4f) (vzdalenost v UV pohledu)",
-                    kSunTwinReg, a, b);
-            }
-        }
-        static bool s_logged;
-        if (!s_logged) {
-            s_logged = true;
-            Log("cast B + LightsB: paprsky slunce - _SunPosUV (%.4f %.4f) -> (%.4f %.4f)", o[0], o[1], c[0], c[1]);
-        }
-        return;
-    }
-    if (li.kind == LPS_CAMPARAMS) {
-        if (!vpRender) return;
-        float* o = g_lightFixOrig;
-        if (FAILED(d->GetPixelShaderConstantF(li.reg, o, 1))) return;
-        if (!NearRel(o[0], 1.0f / rW) || !NearRel(o[1], 1.0f / rH) || !NearRel(o[2], 0.5f / rW) ||
-            !NearRel(o[3], 0.5f / rH))
-            return;
-        const float c[4] = {1.0f / sW, 1.0f / sH, 0.5f / sW, 0.5f / sH};
-        if (FAILED(d->SetPixelShaderConstantF(li.reg, c, 1))) return;
-        g_lightFixReg = li.reg;
-        g_lightFixCount = 1;
-        ++g_stB.camParFixed;
-        static bool s_logged;
-        if (!s_logged) {
-            s_logged = true;
-            Log("cast B + LightsB: g_CamParams c%u (%.6f %.6f %.6f %.6f) -> (%.6f %.6f %.6f %.6f) - cteni light bufferu "
-                "v sub-rectu",
-                li.reg, o[0], o[1], o[2], o[3], c[0], c[1], c[2], c[3]);
-        }
-        return;
-    }
-    // LPS_LIGHT: viewSize, matCamProjToWorld a pripadne _viewmodel v jednom souvislem rozsahu registru
-    const UINT lo = std::min<UINT>(li.v, std::min<UINT>(li.m, li.mv != 0xFF ? li.mv : li.m));
-    const UINT hi = std::max<UINT>(li.v, std::max<UINT>(li.m + 3u, li.mv != 0xFF ? li.mv + 3u : li.m + 3u));
-    const UINT cnt = hi - lo + 1;
-    float* o = g_lightFixOrig;
-    if (cnt > kLightFixMaxRegs || FAILED(d->GetPixelShaderConstantF(lo, o, cnt))) return;
-    const float* vs = &o[(li.v - lo) * 4];
-    if (!NearRel(vs[0], 1.0f / rW) || !NearRel(vs[1], 1.0f / rH)) return;
-    float c[kLightFixMaxRegs * 4];
-    memcpy(c, o, cnt * 16);
-    c[(li.v - lo) * 4] = 1.0f / sW;
-    c[(li.v - lo) * 4 + 1] = 1.0f / sH;
-    FoldNdcRows(&c[(li.m - lo) * 4], 4, a, b);
-    if (li.mv != 0xFF) FoldNdcRows(&c[(li.mv - lo) * 4], 4, a, b);
-    if (FAILED(d->SetPixelShaderConstantF(lo, c, cnt))) return;
-    g_lightFixReg = lo;
-    g_lightFixCount = cnt;
-    ++g_stB.lightPsFixed;
-    static bool s_logged;
-    if (!s_logged) {
-        s_logged = true;
-        Log("cast B + LightsB: svetla - viewSize c%u (%.6f %.6f) -> (%.6f %.6f), matCamProjToWorld c%u(+_viewmodel) "
-            "slozeno s ndc render/povrch (%.4f, %.4f)",
-            li.v, vs[0], vs[1], 1.0f / sW, 1.0f / sH, li.m, a, b);
-    }
-    if (g_capState == CAP_ACTIVE)
-        Cap("# svetla: viewSize c%u -> % .6f % .6f, c%u -> % .6f % .6f % .6f % .6f (po draw zpet)", li.v, 1.0f / sW, 1.0f / sH,
-            li.m, c[(li.m - lo) * 4], c[(li.m - lo) * 4 + 1], c[(li.m - lo) * 4 + 2], c[(li.m - lo) * 4 + 3]);
-}
-
 static inline void LightsFixPost(IDirect3DDevice9* d) {
-    SoftDepthPost(d);
-    if (g_sunTwinPs) {  // O1: puvodni grfinal a c31 hry zpet
-        d->SetPixelShader(g_sunTwinPs);
-        d->SetPixelShaderConstantF(kSunTwinReg, g_sunTwinC31, 1);
-        g_sunTwinPs->Release();
-        g_sunTwinPs = nullptr;
-    }
     if (!g_lightFixCount) return;
     d->SetPixelShaderConstantF(g_lightFixReg, g_lightFixOrig, g_lightFixCount);
     g_lightFixCount = 0;
 }
 
-// [upscale] LightJitterFix, cast A: shader svetla / stinove masky slunce pocita polohu ve svete z ndc stredu pixelu
+// [upscale] LightJitterFix: shader svetla / stinove masky slunce pocita polohu ve svete z ndc stredu pixelu
 // (bez jitteru) a hloubky G-bufferu (kreslen s jitterem) pres matici hry (bez jitteru). Bod v pixelu ma ve skutecnosti
 // ndc = ndc pixelu - (jx, jy) -> radky matice: m3 -= m0 jx + m1 jy. Puvodni hodnoty vrati LightsFixPost.
 static unsigned g_ljFixed;  // pocet opravenych draw (log prvniho)
@@ -4254,13 +2975,13 @@ static void UnjitterNdcRows(float* rows, int n, float jx, float jy) {
     }
 }
 static void LightJitterPre(IDirect3DDevice9* d) {
-    if (!g_cfg.lightJitterFix || !g_jitterActive || g_pathB || g_sceneEndDone || g_lightFixCount || !g_bbW ||
+    if (!g_cfg.lightJitterFix || !g_jitterActive || g_sceneEndDone || g_lightFixCount || !g_bbW ||
         g_rt0W != g_bbW || g_rt0H != g_bbH)
         return;
     if (g_vpKnown && (g_vp.X || g_vp.Y || g_vp.Width != g_bbW || g_vp.Height != g_bbH)) return;
     IDirect3DPixelShader9* ps = nullptr;
     if (FAILED(d->GetPixelShader(&ps)) || !ps) return;
-    LightPsInfo li = {LPS_NONE, 0, 0xFF};
+    LightPsInfo li;
     {
         std::lock_guard<std::mutex> lk(g_psInfoMx);
         auto it = g_psInfo.find(ps);
@@ -4310,9 +3031,8 @@ static void LightJitterPre(IDirect3DDevice9* d) {
 
 // Po draw, jen kdyz PreDraw vratil post = true (hlavni zarizeni, stejne vlakno jako Pre). Drive se volalo po kazdem
 // draw: draw vedlejsiho zarizeni (ANGLE, jine vlakno) pak soubezne s vlaknem renderu vracel texturu / konstanty
-// hlavniho zarizeni do sveho zarizeni a uvolnoval g_softOrig -> pad 0xC0000005 v SoftDepthPost (ukazatel null).
+// hlavniho zarizeni do sveho zarizeni (pad 0xC0000005).
 static inline void DrawFixPost(IDirect3DDevice9* d) {
-    ScopeFixPost(d);
     FxaaPost(d);
     LightsFixPost(d);
 }
@@ -4339,8 +3059,7 @@ static void NoteViewport() {
 
 // Tesne pred draw callem: nahrat jitterovane nebo puvodni clip-matice.
 // args = argumenty draw callu pro zachyt (mimo zachyt prazdne).
-// true = draw nepustit dal (cast B: roztazeni sceny, ktere nahradil vystup DLSS).
-// post = true: probehly opravy pred draw (ScopeFixPre, LightsFixPre), po draw zavolat DrawFixPost na stejnem vlakne.
+// post = true: probehly opravy pred draw (FxaaPre, LightJitterPre), po draw zavolat DrawFixPost na stejnem vlakne.
 // Jen hlavni zarizeni mimo davku MV objektu. Pozor: DXVK ma jednu vtable pro vsechna zarizeni - draw vedlejsiho
 // zarizeni (ANGLE/libGLESv2 menu Qt, 1x1, vlastni vlakno) jdou taky pres nase hooky a soubezne s vlaknem renderu.
 // Orezove roviny hry pred draw: draw s jitterem dostane roviny posunute o stejny jitter (v clip prostoru
@@ -4390,9 +3109,10 @@ static HRESULT STDMETHODCALLTYPE H_SetClipPlane(IDirect3DDevice9* d, DWORD idx, 
     return o_SetClipPlane(d, idx, pl);
 }
 
-static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const char* args, bool& post) {
+static void PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const char* args, bool& post) {
+    if (g_flashCur) FlashOnDraw(d);  // svitilna hrace
     post = false;
-    if (d != g_main || OmGuarded()) return false;
+    if (d != g_main || OmGuarded()) return;
     // ReShade D3D9 v retezu: prvni draw s pixel shaderem ReShade po konci sceny = ReShade zacina kreslit (do naseho
     // Present). ReShade nastavuje shadery efektu pres state block, hacek SetPixelShader je pri kresleni nevidi, proto
     // se to pozna az pri draw (GetPixelShader; jen po konci sceny, do prvniho takoveho draw ve snimku). Plati pro vse,
@@ -4410,7 +3130,7 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
     }
     if (RsDrawing()) {  // kresli ReShade (D3D9 v retezu): ne scena, ne mip bias, ne statistiky
         ++g_rsStatDraws;
-        return false;
+        return;
     }
     if (g_sceneEndPending) FirePendingSceneEnd(d, "dalsim draw");
     ++g_statDraws;
@@ -4436,7 +3156,7 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
     if (g_cfg.liveScreens && perspClip && !mainView && g_rt0Fmt == D3DFMT_A8R8G8B8) ScrNoteView();
     if (mainView && perspClip) {
         if (g_rt0Fmt == D3DFMT_A8R8G8B8) {
-            // Po konci sceny (ScenePrep) uz ne: cast B z nich jeste spousti most na draw roztazeni
+            // Po konci sceny (ScenePrep) uz ne
             if (!g_sceneEndDone) {
                 g_sceneRT = g_rt0;
                 g_sceneDS = g_ds;
@@ -4492,80 +3212,20 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
     if (g_sceneRT && g_rt0 == g_sceneRT) g_sceneWiped = false;  // do barvy sceny se zase kresli
     // Zachyt: co ctou draw do sceny po konci sceny (i ten, ktery konec sceny spustil)
     if (g_capState == CAP_ACTIVE && g_sceneEndDone && g_sceneRT && g_rt0 == g_sceneRT) CapPostDraw(d);
-    // K5: bod pred HUD (POST draw vcetne potlaceneho roztazeni casti B nize / prvni draw HUD)
+    // K5: bod pred HUD (POST draw / prvni draw HUD)
     if (g_sceneEndDone && g_sceneRT && g_rt0 == g_sceneRT && Present_Enabled()) HlOnSceneWrite(d, HlIsPost());
 
-    // Cast B: roztazeni sceny. Bez post-processingu (mat_postprocess_enable 0) konec sceny spustil az tento draw
-    // (pravidlo CTAB vyse), takze ScenePrep uz probehl.
-    if (g_sceneRT && g_rt0 == g_sceneRT && (g_bFollow || (g_pathB && g_sceneEndDone && !g_pathBad))) {
-        const bool sig = IsUpscaleDraw(perspClip);
-        if (g_bFollow) {
-            // engine roztahuje vic draw cally: dalsi by prepsal vystup DLSS
-            if (sig && g_curVS == g_bFollowVS && prims == g_bFollowPrims && CurPS(d) == g_bFollowPS) {
-                ++g_stB.extra;
-                if (g_capState == CAP_ACTIVE) Cap("# potlaceno (cast B: dalsi draw roztazeni sceny)");
-                return true;
-            }
-            g_bFollow = false;
-        } else if (sig && !g_bHandled) {
-            if (g_lastSceneSR.drawsSince == 0) {
-                // Barva sceny v sub-rectu je ted totozna s tim, co by roztazeni cetlo z kopie: vstup DLSS jde primo
-                // ze sceny, vystup W x H prijde kopii B do cele sceny - tam, kam by kreslil tento draw.
-                g_bHandled = true;
-                if (!g_bFoundLogged) {
-                    g_bFoundLogged = true;
-                    Log("cast B: roztazeni sceny nalezeno (draw%s prims=%u, VS %p, textura 0 %p = kontejner cile kopie "
-                        "sceny %p, kopie src %ld,%ld-%ld,%ld%s dst %ld,%ld-%ld,%ld%s)",
-                        kind, prims, g_curVS, (void*)g_tex4[0], (void*)g_lastSceneSR.dst, g_lastSceneSR.sr.left,
-                        g_lastSceneSR.sr.top, g_lastSceneSR.sr.right, g_lastSceneSR.sr.bottom,
-                        g_lastSceneSR.hasSr ? "" : " (cely)", g_lastSceneSR.dr.left, g_lastSceneSR.dr.top,
-                        g_lastSceneSR.dr.right, g_lastSceneSR.dr.bottom, g_lastSceneSR.hasDr ? "" : " (cely)");
-                }
-                if (SceneBridge(d)) {
-                    ++g_stB.suppressed;
-                    g_bFollow = true;
-                    g_bFollowVS = g_curVS;
-                    g_bFollowPS = CurPS(d);
-                    g_bFollowPrims = prims;
-                    if (g_capState == CAP_ACTIVE)
-                        Cap("# potlaceno (cast B: roztazeni sceny nahradil vystup DLSS, render %ux%u -> %ux%u)",
-                            g_renderW, g_renderH, g_sceneW, g_sceneH);
-                    return true;
-                }
-                ++g_stB.notQueued;  // most snimek nezaradil: roztahne engine (dalsi snimek bez jitteru)
-                if (g_capState == CAP_ACTIVE) Cap("# cast B: most snimek nezaradil, roztazeni kresli engine");
-            } else if (!g_bBetween) {
-                // Od kopie sceny uz se do sceny kreslilo: kopie (z ni cte roztazeni) a scena se lisi -> nechat enginu
-                g_bBetween = true;
-                ++g_stB.between;
-                if (g_capState == CAP_ACTIVE)
-                    Cap("# cast B: %u draw do sceny mezi kopii a roztazenim, roztazeni kresli engine",
-                        g_lastSceneSR.drawsSince);
-            }
-        }
-    }
-    // Cast B: chyba hry v masce hledi kuse (uvOffsets podle renderu, kresli se pres cely povrch)
-    post = true;  // od ted se draw uz nepotlaci: Pre opravy maji parovy DrawFixPost
-    ScopeFixPre(d);
+    post = true;  // Pre opravy maji parovy DrawFixPost
     FxaaPre(d);        // FXAA hry po DLSS / FSR neutralizovat ([upscale] SkipGameFxaa)
-    DetectPre(d);      // cast B + [upscale] LightsBDetect: hledani dalsich shaderu s konstantami podle renderu
-    LightsFixPre(d);  // cast B + LightsB: UV svetel a cteni light bufferu podle povrchu
-    LightJitterPre(d);  // cast A + LightJitterFix: svetla a stiny slunce bez posunu jitteru
-    if (g_lastSceneSR.valid && g_rt0 == g_sceneRT) ++g_lastSceneSR.drawsSince;
+    LightJitterPre(d);  // LightJitterFix: svetla a stiny slunce bez posunu jitteru
 
     // Mip bias pro DLAA: jen perspektivni drawy hlavniho pohledu pred koncem sceny (jako jitter);
     // vsechny ostatni drawy (post-process, HUD, mensi cile) dostanou zpet hodnoty hry.
-    {
-        const bool scene = g_mipSceneOn && mainView && perspClip && !g_sceneEndDone;
-        uint16_t mipN = 0;
-        bool mipA = false;
-        if (scene) MipDrawKind(d, &mipN, &mipA);
-        ApplyMipBias(d, scene && (g_mipBiasOn || mipN || mipA), mipN, mipA, g_mipBiasOn);
-    }
+    ApplyMipBias(d, g_mipBiasOn && mainView && perspClip && !g_sceneEndDone);
 
     if (!si || !si->nClip) {
         ClipPlanesSync(d, false);
-        return false;
+        return;
     }
     if (mainView) ++g_statMainDraws;
     bool jitDraw = false;
@@ -4582,16 +3242,11 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
         if (g_jitterActive && mainView && persp && !g_sceneEndDone) {
             // draw uvnitr okluzniho dotazu hry (test viditelnosti zare): pocet pixelu zavisi na fazi jitteru
             for (int k = 0; k < g_nOcclOpen; ++k) g_occlOpenJit[k] = true;
-            // Posun v clip prostoru: podle sub-rectu jen u draw, ktery kresli presne do renderu casti B (viewport od
-            // 0,0 velikosti renderu - kamera sceny, zbran v ruce i linearni hloubka); vsechno ostatni (a cela cast A)
-            // podle celeho povrchu jako pred verzi 10. Pri zmene jitterovane matice v zarizeni neplati -> nahrat znovu.
-            const bool rr = g_pathB && g_vpKnown && !g_vp.X && !g_vp.Y && g_vp.Width == g_renderW &&
-                            g_vp.Height == g_renderH;
-            const UINT vw = rr ? g_renderW : g_bbW, vh = rr ? g_renderH : g_bbH;
-            if (vw != g_jitVpW || vh != g_jitVpH) {
-                g_jitVpW = vw;
-                g_jitVpH = vh;
-                JitterForViewport(vw, vh, &g_jx, &g_jy);
+            // Posun v clip prostoru podle celeho povrchu. Pri zmene velikosti jitterovane matice v zarizeni neplati.
+            if (g_bbW != g_jitVpW || g_bbH != g_jitVpH) {
+                g_jitVpW = g_bbW;
+                g_jitVpH = g_bbH;
+                JitterForViewport(g_bbW, g_bbH, &g_jx, &g_jy);
                 for (int b = 0; b < 256; ++b)
                     if (g_blkState[b] == 1) g_blkState[b] = 2;
             }
@@ -4611,7 +3266,6 @@ static bool PreDraw(IDirect3DDevice9* d, const char* kind, unsigned prims, const
         }
     }
     ClipPlanesSync(d, jitDraw);
-    return false;
 }
 
 static thread_local int t_inPresent;
@@ -4627,7 +3281,7 @@ static HRESULT STDMETHODCALLTYPE H_Present(IDirect3DDevice9* d, const RECT* a, c
         LatBeforePresent(d);
         LcEnter();
     }
-    if (t_inPresent == 1 && Present_Enabled())  // spike S2: snimek helperu, cil prezentace DXVK
+    if (t_inPresent == 1 && Present_Enabled())  // snimek pro helper, cil prezentace DXVK
         h = Present_OnPresent(d, nullptr, h, mine, _ReturnAddress(), (void*)&H_Present);
     HRESULT hr = o_Present(d, a, b, h, r);
     if (t_inPresent == 1 && Present_Enabled()) Present_AfterPresent(d, mine);
@@ -4713,13 +3367,6 @@ static HRESULT STDMETHODCALLTYPE H_CreateVS(IDirect3DDevice9* d, const DWORD* co
             const long r = strtol(p, &e, 10);
             if (e != p && r >= 0 && r < 256) info.vpScaledReg = (int16_t)r;
         }
-        if (g_cfg.lightsBDetect) {  // O3: ctene slozky konstant VS
-            UINT fnSize = 0;
-            if (SUCCEEDED((*out)->GetFunction(nullptr, &fnSize)) && fnSize >= 8 && fnSize <= 256 * 1024) {
-                info.cuse.resize(kConstUseRegs);
-                if (!ShaderConstUse(code, fnSize / 4, info.cuse.data(), nullptr)) info.cuse.clear();
-            }
-        }
         // posouvane textury (ScrollFix=2) a maska laseru podle textury: vystup se souradnicemi zakladni textury
         if ((g_cfg.scrollFix >= 2 || g_cfg.laserFix) && info.xfBase >= 0) {
             UINT fnSize = 0;
@@ -4777,11 +3424,12 @@ static HRESULT STDMETHODCALLTYPE H_DrawPrim(IDirect3DDevice9* d, D3DPRIMITIVETYP
         if (d == g_main && !OmGuarded()) CapQuadVerts(d, nullptr, 0, s, PrimVerts(t, n));
     }
     bool post;
-    if (PreDraw(d, "", n, a, post)) return D3D_OK;
+    PreDraw(d, "", n, a, post);
     g_rmPrim = t;  // paprsky podle shaderu (RmClassify)
     g_rmGeo = ((uint64_t)s << 32) ^ (uint64_t)n ^ 0x1000000000000000ull;  // posouvane textury: identita geometrie
     RmReplay(d, [&] { o_DrawPrim(d, t, s, n); });
     const HRESULT hr = o_DrawPrim(d, t, s, n);
+    if (const LaserTexEntry* mz = MeshZWanted(d)) MeshZDraw(d, *mz, [&] { o_DrawPrim(d, t, s, n); });
     if (post) DrawFixPost(d);
     return hr;
 }
@@ -4794,12 +3442,13 @@ static HRESULT STDMETHODCALLTYPE H_DrawIdxPrim(IDirect3DDevice9* d, D3DPRIMITIVE
         if (d == g_main && !OmGuarded() && nv <= 4 && b + (INT)mi >= 0) CapQuadVerts(d, nullptr, 0, (UINT)(b + (INT)mi), nv);
     }
     bool post;
-    if (PreDraw(d, "I", n, a, post)) return D3D_OK;
+    PreDraw(d, "I", n, a, post);
     if (d == g_main) OmRecord(d, t, b, mi, nv, si, n);  // MV objektu: zaznam draw callu v G-bufferu
     g_rmPrim = t;  // paprsky podle shaderu (RmClassify)
     g_rmGeo = ((uint64_t)(uint32_t)b << 40) ^ ((uint64_t)si << 20) ^ (uint64_t)n ^ ((uint64_t)nv << 52) ^ ((uint64_t)mi << 8);
     RmReplay(d, [&] { o_DrawIdxPrim(d, t, b, mi, nv, si, n); });
     const HRESULT hr = o_DrawIdxPrim(d, t, b, mi, nv, si, n);
+    if (const LaserTexEntry* mz = MeshZWanted(d)) MeshZDraw(d, *mz, [&] { o_DrawIdxPrim(d, t, b, mi, nv, si, n); });
     if (post) DrawFixPost(d);
     return hr;
 }
@@ -4812,7 +3461,7 @@ static HRESULT STDMETHODCALLTYPE H_DrawPrimUP(IDirect3DDevice9* d, D3DPRIMITIVET
         if (d == g_main && !OmGuarded() && v) CapQuadVerts(d, v, st, 0, PrimVerts(t, n));
     }
     bool post;
-    if (PreDraw(d, "UP", n, a, post)) return D3D_OK;
+    PreDraw(d, "UP", n, a, post);
     g_rmPrim = t;  // paprsky podle shaderu (RmClassify)
     g_rmGeo = (uint64_t)(uintptr_t)v ^ ((uint64_t)n << 32);
     RmReplay(d, [&] { o_DrawPrimUP(d, t, n, v, st); });
@@ -4827,7 +3476,7 @@ static HRESULT STDMETHODCALLTYPE H_DrawIdxPrimUP(IDirect3DDevice9* d, D3DPRIMITI
     if (g_capState == CAP_ACTIVE)
         snprintf(a, sizeof a, "t=%d min=%u nv=%u ifmt=%u stride=%u", (int)t, mi, nv, (unsigned)f, st);
     bool post;
-    if (PreDraw(d, "IUP", n, a, post)) return D3D_OK;
+    PreDraw(d, "IUP", n, a, post);
     g_rmPrim = t;  // paprsky podle shaderu (RmClassify)
     g_rmGeo = (uint64_t)(uintptr_t)v ^ ((uint64_t)(uintptr_t)id << 32) ^ (uint64_t)n;
     RmReplay(d, [&] { o_DrawIdxPrimUP(d, t, mi, nv, n, id, f, v, st); });
@@ -5317,11 +3966,10 @@ static HRESULT STDMETHODCALLTYPE H_SetRT(IDirect3DDevice9* d, DWORD i, IDirect3D
         g_vp.MaxZ = 1.0f;
         g_vpKnown = s != nullptr;
         if (g_capState == CAP_ACTIVE) CapSurface("RT", i, s, desc);
-    } else if (d == g_main && (g_capState == CAP_ACTIVE || (g_pathB && i == 1 && s))) {
+    } else if (d == g_main && g_capState == CAP_ACTIVE) {
         D3DSURFACE_DESC desc = {};
         if (s) s->GetDesc(&desc);
-        LightsNoteRT(i, desc);
-        if (g_capState == CAP_ACTIVE) CapSurface("RT", i, s, desc);
+        CapSurface("RT", i, s, desc);
     }
     return o_SetRT(d, i, s);
 }
@@ -5348,7 +3996,7 @@ static HRESULT STDMETHODCALLTYPE H_Clear(IDirect3DDevice9* d, DWORD n, const D3D
         g_rt0 == g_sceneRT && g_sceneCopy.valid && g_sceneCopy.drawsAfter == 0 &&
         (!g_vpKnown || (!g_vp.X && !g_vp.Y &&
                         ((g_vp.Width == g_rt0W && g_vp.Height == g_rt0H) ||
-                         (g_renderKnown && g_vp.Width == g_renderW && g_vp.Height == g_renderH)))))
+                         (g_renderW && g_vp.Width == g_renderW && g_vp.Height == g_renderH)))))
         g_sceneWiped = true;  // scena je jen v kopii (viz g_sceneWiped)
     if (d == g_main && (fl & D3DCLEAR_ZBUFFER) && !g_sceneEndDone) {  // pro vyber kamery (skybox x svet)
         g_zClearSeq = g_drawSeq;
@@ -5374,24 +4022,6 @@ static HRESULT STDMETHODCALLTYPE H_StretchRect(IDirect3DDevice9* d, IDirect3DSur
                                                IDirect3DSurface9* dst, const RECT* dr, D3DTEXTUREFILTERTYPE f) {
     if (d == g_main) {
         if (g_sceneEndPending && !OmGuarded()) FirePendingSceneEnd(d, "StretchRect");
-        // Cast B + LightsB (bod 6): kopie cele sceny do mensi textury (refrakce _rt_RefractTexture 1024x1024) - v B je
-        // platny jen sub-rect, shadery refrakce ctou uv pohledu -> kopirovat jen sub-rect (jako v A cely obraz).
-        RECT subr;
-        if (g_lightsPatched && g_pathB && !g_pathBad && !g_sceneEndDone && src && src == g_sceneRT && !sr && dst &&
-            !OmGuarded() && g_renderW && g_renderH && g_renderW < g_renderSurfW) {
-            D3DSURFACE_DESC dd = {};
-            if (SUCCEEDED(dst->GetDesc(&dd)) && (dd.Width != g_renderSurfW || dd.Height != g_renderSurfH)) {
-                subr = {0, 0, (LONG)g_renderW, (LONG)g_renderH};
-                sr = &subr;
-                ++g_stB.refractFixed;
-                static bool s_logged;
-                if (!s_logged) {
-                    s_logged = true;
-                    Log("cast B + LightsB: kopie sceny do %ux%u (refrakce) jen ze sub-rectu %ux%u", dd.Width, dd.Height,
-                        g_renderW, g_renderH);
-                }
-            }
-        }
         if (g_capState == CAP_ACTIVE) {
             D3DSURFACE_DESC sd = {}, dd = {};
             if (src) src->GetDesc(&sd);
@@ -5404,22 +4034,15 @@ static HRESULT STDMETHODCALLTYPE H_StretchRect(IDirect3DDevice9* d, IDirect3DSur
         }
         // K5: StretchRect DO sceny po postu (prekryti obrazu) = HUD-less nejdriv
         if (dst && dst == g_sceneRT && g_sceneEndDone && !OmGuarded() && Present_Enabled()) HlOnSceneWrite(d, false);
-        // Cast B: posledni kopie sceny ve snimku (i po konci sceny) - roztazeni pak cte jeji cil jako texturu 0
+        // Posledni kopie sceny ve snimku (i po konci sceny): POST draw z ni cte (HlIsPost)
         if (src && src == g_sceneRT && dst) {
-            g_lastSceneSR.dst = dst;
             g_lastSceneSR.tex = nullptr;
             IDirect3DTexture9* cont = nullptr;
             if (SUCCEEDED(dst->GetContainer(__uuidof(IDirect3DTexture9), (void**)&cont)) && cont) {
-                g_lastSceneSR.tex = cont;  // jen identita (porovnava se s g_tex4[0] v tomtez snimku)
+                g_lastSceneSR.tex = cont;  // jen identita (porovnava se s g_tex4 v tomtez snimku)
                 cont->Release();
             }
-            g_lastSceneSR.hasSr = sr != nullptr;
-            g_lastSceneSR.hasDr = dr != nullptr;
-            g_lastSceneSR.sr = sr ? *sr : RECT{};
-            g_lastSceneSR.dr = dr ? *dr : RECT{};
             g_lastSceneSR.valid = true;
-            g_lastSceneSR.drawsSince = 0;
-            g_bFollow = false;  // nova kopie: pripadny dalsi draw uz neni "hned nasledujici" roztazeni
         }
         if (src && src == g_sceneRT && !g_sceneEndDone && dst) {
             g_sceneCopy.dst = dst;
@@ -5454,6 +4077,7 @@ static HRESULT STDMETHODCALLTYPE H_SetPS(IDirect3DDevice9* d, IDirect3DPixelShad
     if (d == g_main) {
         if (g_rsChain) RsOnSetPs(ps);
         if ((WtrOn() || g_cfg.scrollFix) && !OmGuarded()) WtrOnSetPs(ps);  // posouvane textury: voda se vynechava
+        if (!OmGuarded()) FlashOnSetPs(ps);
         if (g_cfg.laserFix && !OmGuarded()) BeamOnSetPs(ps);                 // paprsky podle shaderu (LaserFix)
     }
     return o_SetPS(d, ps);
@@ -5495,23 +4119,19 @@ static void BeforeDeviceReset() {
     // (az po mostu - kopie OBJMV z posledniho snimku uz dobehla). Po Resetu se vytvori znovu; selhani se zkusi znovu.
     OmReleaseDevice("Reset zarizeni");
     g_omBroken = g_omSkinOff = g_omFailLogged = false;
-    SoftDepthRelease();  // cast B + LightsB: nase kopie hloubky (D3DPOOL_DEFAULT)
     RmBeforeReset();     // maska reaktivity (D3DPOOL_DEFAULT)
     HrBeforeReset();     // obraz bez HUD s ReShade: pomocne cile (D3DPOOL_DEFAULT)
-    g_softBroken = false;
     MenuBeforeReset();  // textura atlasu pisma, kdyz je v D3DPOOL_DEFAULT
     LatRelease("Reset zarizeni");  // regulator latence: dotazy znovu az po Resetu, zapnuti az po 120 snimcich
     // Ukazatele na povrchy hry po Resetu neplati (povrchy jsou uvolnene)
     g_rt0 = g_ds = g_sceneRT = g_sceneDS = nullptr;
     g_sceneCopy.valid = false;
     g_sceneCopy.dst = nullptr;
-    // cast B: kopie sceny, textura 0 a stav snimku (po Resetu maji povrchy i textury nove ukazatele)
+    // kopie sceny a textury 0-3 (po Resetu maji povrchy i textury nove ukazatele)
     g_lastSceneSR.valid = false;
-    g_lastSceneSR.dst = nullptr;
     g_lastSceneSR.tex = nullptr;
     memset(g_tex4, 0, sizeof g_tex4);
     g_hl.pending = g_hl.valid = false;
-    g_bHandled = g_bFollow = g_bBetween = false;
     g_sceneObjDraws = 0;
     g_nVpHist = 0;
     g_vpHistLast = -1;
@@ -5574,13 +4194,12 @@ static void AfterDeviceReset(IDirect3DDevice9* d, HRESULT hr, const char* what) 
         if (g_blkState[r] == 1) g_blkState[r] = 2;
     UpdateJitterState();
     UpdateJitter();
-    g_mipSceneOn = Interop_GetMode() == BMSD_MODE_DLAA && g_jitterForced && g_jitterActive;
-    g_mipBiasOn = MipBiasWanted() && g_mipSceneOn;
+    g_mipBiasOn = g_mipBiasEnabled && Interop_GetMode() == BMSD_MODE_DLAA && g_jitterForced && g_jitterActive;
     Log("%s zarizeni -> 0x%08X: backbuffer %ux%u, RT0 %ux%u; most znovu po %s, historie DLSS se resetuje", what,
         (unsigned)hr, g_bbW, g_bbH, g_rt0W, g_rt0H, Interop_GetMode() ? "nekolika snimcich" : "zapnuti");
 }
 
-// Spike S2 ([present] HelperPresent=1): DXVK dostane upravenou kopii parametru (okno, Windowed), hra zpet sve - jen
+// Frame Generation (src/present.cpp): DXVK dostane upravenou kopii parametru (okno, Windowed), hra zpet sve - jen
 // s tim, co D3D9 do parametru doplnuje (velikost a format backbufferu, pocet). Jen nejvnejsi volani (DXVK muze
 // volat Reset/ResetEx vnitrne pres vtable).
 static thread_local int t_s2Nest;
@@ -5897,9 +4516,9 @@ static HRESULT STDMETHODCALLTYPE H_ResetEx(IDirect3DDevice9Ex* d, D3DPRESENT_PAR
     return hr;
 }
 
-static HWND g_mainWnd;  // okno hry hlavniho zarizeni (pred presmerovanim spiku S2); viz EngineRestartCheck
+static HWND g_mainWnd;  // okno hry hlavniho zarizeni (pred presmerovanim do skryteho okna); viz EngineRestartCheck
 static const wchar_t kMainWndProp[] = L"bms_dlss_main_window";  // znacka na okne hry (zanikne s oknem)
-// gameWnd = okno hry z parametru CreateDevice (pred presmerovanim spiku S2): pro hacek klavesnice menu.
+// gameWnd = okno hry z parametru CreateDevice (pred presmerovanim do skryteho okna): pro hacek klavesnice menu.
 static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWND gameWnd) {
     UINT w = pp ? pp->BackBufferWidth : 0, h = pp ? pp->BackBufferHeight : 0;
     if (!w || !h) {  // 0 = velikost okna
@@ -5957,10 +4576,9 @@ static void HookDevice(IDirect3DDevice9* d, const D3DPRESENT_PARAMETERS* pp, HWN
     HookVtbl(d, 83, (PFN_DrawPrimUP)H_DrawPrimUP, o_DrawPrimUP, "Device::DrawPrimitiveUP");
     HookVtbl(d, 84, (PFN_DrawIdxPrimUP)H_DrawIdxPrimUP, o_DrawIdxPrimUP, "Device::DrawIndexedPrimitiveUP");
     HookVtbl(d, 91, (PFN_CreateVS)H_CreateVS, o_CreateVS, "Device::CreateVertexShader");
-    // cast B + LightsB / detektor: rozpoznani shaderu svetel a cteni light bufferu (LightsFixPre); FXAA hry (FxaaNotePs)
-    // + mip bias normalovych map (MipNotePs)
+    // rozpoznani shaderu svetel (LightJitterPre) a FXAA hry (FxaaNotePs)
     // + ReShade D3D9 v retezu: shadery ReShade (reshade.inl)
-    if (g_cfg.lightsB || g_cfg.lightsBDetect || g_cfg.lightJitterFix || g_cfg.skipGameFxaa || g_cfg.mipBiasNormal != 0.0f || g_rsChain ||
+    if (g_cfg.lightJitterFix || g_cfg.skipGameFxaa || g_rsChain ||
         g_cfg.liveScreens || g_cfg.waterReactive > 0.0f || g_cfg.waterDlss || g_cfg.scrollFix || g_cfg.laserFix)
         HookVtbl(d, 106, (PFN_CreatePS)H_CreatePS, o_CreatePS, "Device::CreatePixelShader");
     if (g_rsChain || g_cfg.waterReactive > 0.0f || g_cfg.waterDlss || g_cfg.scrollFix || g_cfg.laserFix)
@@ -6237,13 +4855,13 @@ static void EngineRestartCheck(HWND newWnd, const D3DPRESENT_PARAMETERS* pp) {
 static HRESULT STDMETHODCALLTYPE H_CreateDevice(IDirect3D9* self, UINT a, D3DDEVTYPE t, HWND w, DWORD f,
                                                 D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
     HRESULT hr;
-    const HWND gameWnd = pp && pp->hDeviceWindow ? pp->hDeviceWindow : w;  // (spike S2 nize okna meni)
+    const HWND gameWnd = pp && pp->hDeviceWindow ? pp->hDeviceWindow : w;  // (nize se okna meni)
     if (!t_s2Nest) EngineRestartCheck(gameWnd, pp);
     D3DPRESENT_PARAMETERS* const gamePP = pp;
     D3DPRESENT_PARAMETERS msx;
     const bool msaaStripped = !t_s2Nest && MsaaStripPP(pp, msx, "CreateDevice (backbuffer)");
     if (msaaStripped) pp = &msx;
-    if (Present_Enabled() && pp && !t_s2Nest) {  // spike S2: DXVK do skryteho okna
+    if (Present_Enabled() && pp && !t_s2Nest) {  // DXVK do skryteho okna
         ++t_s2Nest;
         D3DPRESENT_PARAMETERS dx = *pp;
         void* tok = nullptr;
@@ -6272,7 +4890,7 @@ static HRESULT STDMETHODCALLTYPE H_CreateDeviceEx(IDirect3D9Ex* self, UINT a, D3
     D3DPRESENT_PARAMETERS msx;
     const bool msaaStripped = !t_s2Nest && MsaaStripPP(pp, msx, "CreateDeviceEx (backbuffer)");
     if (msaaStripped) pp = &msx;
-    if (Present_Enabled() && pp && !t_s2Nest) {  // spike S2: DXVK do skryteho okna
+    if (Present_Enabled() && pp && !t_s2Nest) {  // DXVK do skryteho okna
         ++t_s2Nest;
         D3DPRESENT_PARAMETERS dx = *pp;
         void* tok = nullptr;
@@ -6291,7 +4909,46 @@ static HRESULT STDMETHODCALLTYPE H_CreateDeviceEx(IDirect3D9Ex* self, UINT a, D3
     return hr;
 }
 
+// tier0.dll hry pri uklidu haldy vraci systemu stranky bez zamku vuci vlaknum, ktera v tu chvili pamet prideluji (konec
+// nacitani mapy, soubory se jeste ctou): blok pak lezi v odebrane pameti a hra spadne ve filesystem_stdio.dll. Uklid se
+// proto vynecha; adresni prostor bazenu je vyhrazeny tak jako tak. [debug] HeapCompactOff=0 = nechat hru byt.
+static void __fastcall NoHeapCompact(void*, void*) {}
+static void HeapCompactOff() {
+    static bool s_done;
+    if (s_done) return;
+    s_done = true;
+    if (!wcstol(IniStr(L"debug", L"HeapCompactOff", L"1").c_str(), nullptr, 0)) return;
+    HMODULE t = GetModuleHandleW(L"tier0.dll"), o = nullptr, self = nullptr;
+    void** pm = t ? (void**)GetProcAddress(t, "g_pMemAlloc") : nullptr;
+    if (!pm || !*pm) return;
+    void** slot = *(void***)*pm + 0x74 / 4;  // IMemAlloc::CompactHeap
+    const BYTE* f = (const BYTE*)*slot;
+    static const BYTE kSig[] = {0x83, 0xC1, 0x10, 0xE8};  // add ecx, 10h; call uklid; push eax; push "Compact freed ..."
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)f, &o) ||
+        o != t || memcmp(f, kSig, sizeof kSig) || f[8] != 0x50 || f[9] != 0x68) {
+        Log("WARN: uklid haldy v tier0.dll nema znamy kod -> ponechan");
+        return;
+    }
+    const char* msg;
+    memcpy(&msg, f + 10, sizeof msg);
+    HMODULE om = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)msg, &om) ||
+        om != t || strncmp(msg, "Compact freed", 13)) {
+        Log("WARN: uklid haldy v tier0.dll nema znamy kod -> ponechan");
+        return;
+    }
+    // ukazatel zustane v tabulce do konce procesu: tuhle knihovnu uz neuvolnit
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(void*)&NoHeapCompact, &self))
+        return;
+    DWORD old = 0, tmp;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return;
+    InterlockedExchange((volatile LONG*)slot, (LONG)(uintptr_t)&NoHeapCompact);
+    VirtualProtect(slot, sizeof(void*), old, &tmp);
+    Log("tier0.dll: uklid haldy vynechan (soubeh s nacitanim souboru)");
+}
+
 extern "C" IDirect3D9* WINAPI Hook_Direct3DCreate9(UINT sdk) {
+    HeapCompactOff();
     auto fn = (IDirect3D9*(WINAPI*)(UINT))g_fn[10];
     IDirect3D9* d3d = fn ? fn(sdk) : nullptr;
     Log("Direct3DCreate9(%u) -> %p", sdk, (void*)d3d);
@@ -6300,6 +4957,7 @@ extern "C" IDirect3D9* WINAPI Hook_Direct3DCreate9(UINT sdk) {
 }
 
 extern "C" HRESULT WINAPI Hook_Direct3DCreate9Ex(UINT sdk, IDirect3D9Ex** out) {
+    HeapCompactOff();
     auto fn = (HRESULT(WINAPI*)(UINT, IDirect3D9Ex**))g_fn[11];
     HRESULT hr = fn ? fn(sdk, out) : E_FAIL;
     Log("Direct3DCreate9Ex(%u) -> 0x%08X", sdk, hr);
@@ -6676,7 +5334,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         CrashLogInstall(h);
         LoadConfig();
         DpiAwareEarly();
-        Present_LoadConfig(IniPath().c_str());  // S2 a Frame Generation; pri HelperPresent=0 a [fg] Mode=0 nic (ani log)
+        Present_LoadConfig(IniPath().c_str());  // Frame Generation
         g_jitterOn = g_cfg.startEnabled;
         g_preset = g_cfg.preset;
         Interop_SetPreset(g_preset);
@@ -6684,13 +5342,10 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         g_inputModeL = g_cfg.inputModeL;
         g_inputModeK = g_cfg.inputModeK;
         Interop_SetInputMode(PresetInput());
-        g_depthMode = g_cfg.depthMode;
-        Interop_SetDepthMode(g_depthMode);
         g_sharpness = g_cfg.sharpness;
         Interop_SetSharpness(g_sharpness);
         g_mipBiasEnabled = g_cfg.mipBias != 0.0f;  // 0 = vypnuto; Alt+Delete pak zapne -0.5
         g_mipBiasBase = g_mipBiasValue = g_mipBiasEnabled ? g_cfg.mipBias : -0.5f;
-        g_mipBIdx = g_mipBiasEnabled ? 0 : 3;  // cast B: 0 = log2(render/vystup) + MipBias; MipBias=0 -> vypnuto
         g_outScale = g_cfg.outScale;  // helperu ho preda SyncOutScale po volbe upscaleru nize
         g_downFilter = g_cfg.downsampleFilter;
         Interop_SetDownsampleFilter(g_downFilter);

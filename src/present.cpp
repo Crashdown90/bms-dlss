@@ -1,14 +1,13 @@
-// bms-dlss, spike S2 (FG varianta 2, docs/fg-prezentace-varianty.md): helper prezentuje do okna hry.
+// bms-dlss: Frame Generation zobrazuje helper do okna hry (docs/fg-prezentace-varianty.md, docs/fg-dlss-plan.md).
 //
-// [present] HelperPresent=1 (vychozi 0 = proxy se chova presne jako bez spiku):
+// Od verze BMSD_VERSION 12 ([fg] Mode != 0 pri startu, nebo LiveSwitch=1 = i pozdejsi zapnuti za behu):
 //   * CreateDevice(Ex)/Reset(Ex): zarizeni, ktere by kreslilo do okna hry (hlavni, pripadne ANGLE z Qt menu), dostane
 //     od proxy kopii parametru: Windowed = TRUE, hDeviceWindow i focus = vlastni skryte okno (velikost backbufferu,
 //     vlakno proxy), D3DCREATE_NOWINDOWCHANGES, bez VSync. Hra dostane zpet sve hodnoty. DXVK tak okno hry nikdy
 //     nevidi (zadna vyhradni cela obrazovka, zadny Lost pri alt-tab) a jeho swapchain je na skrytem okne.
 //   * Present hlavniho zarizeni: kopie celeho backbufferu (finalni snimek i s HUD, menu a vystupem DLSS) na fronte
-//     DXVK do sdileneho obrazu (3 obrazy, timeline semafory jako most), signal helperu. Druha instance helperu
-//     ("bms_dlss_helper.exe <pid> present", src/helper/present.cpp) ma VkSwapchain na HWND hry, obraz do nej zkopiruje
-//     (blit) a prezentuje. DXVK dal prezentuje do skryteho okna (tempo hry, strop FPS ovladace, interni logika DXVK).
+//     DXVK do sdileneho obrazu (3 obrazy, timeline semafory jako most), signal helperu (src/helper/fg.inl), ktery ma MV,
+//     hloubku a kameru z mostu DLSS, vklada generovane snimky a prezentuje. DXVK dal prezentuje do skryteho okna (tempo hry, strop FPS ovladace, interni logika DXVK).
 //   * Zaloha: helper skonci, spadne, nereaguje nebo okno nedostane -> DXVK prezentuje primo do okna hry
 //     (hDestWindowOverride). Po tvrdem ukonceni helperu zustava HWND hry pro Vulkan "in use" (spike S1), a DXVK by
 //     na nem selhal (a ovladac pri chybe vraci nenulovy handle swapchainu, jehoz zniceni spadne). Proto se okno hry
@@ -18,9 +17,7 @@
 // Volano jen z vlakna, ktere vola Present/Reset (vlakno hry); vlastni je vlakno oken (skryta a dcerina okna, smycka
 // zprav) a strazce (konec helperu -> GPU nesmi zustat cekat na semafor helperu).
 //
-// Frame Generation (od BMSD_VERSION 12 / BMSD_PRESENT_VERSION 2, docs/fg-dlss-plan.md): [fg] Mode != 0 pri startu hry
-// zapne stejnou cestu (i bez HelperPresent=1), ale prezentuje HLAVNI helper (ma MV, hloubku a kameru z mostu DLSS,
-// src/helper/fg.inl) - druhy proces se nespousti. Proxy navic:
+// Proxy navic:
 //   * ke kazdemu snimku zapise bridgeFrame = N snimku mostu, ktery k nemu patri (Interop_TakeBridgeN; 0 = snimek hry
 //     nesel mostem), sdilene obrazy maji i SAMPLED (generator cte backbuffer primo z nich),
 //   * kdyz helper hlasi fgState = BMSD_FGS_ACTIVE (generuje), omezi po o_Present skutecne snimky hry na TargetFps / N
@@ -81,7 +78,7 @@ struct PCfg {
     DWORD testStopSec = 0;         // test zalohy: po N s helper pozadat o cisty konec (0 = vypnuto)
     int target = 0;                // cil helperu: 0 = dcerine okno proxy pres klientskou plochu hry, 1 = HWND hry
     // Frame Generation ([fg]):
-    bool inMain = false;           // prezentuje hlavni helper ([fg] Mode != 0 pri startu hry); jinak S2 (druhy proces)
+    bool inMain = false;           // = on (prezentuje hlavni helper)
     int fgAutoMax = 4, fgAutoMin = 2;  // [fg] AutoMaxMultiplier / AutoMinMultiplier pro Multiplier=auto (v25j)
     int fgAutoUpBelow = 75;  // [fg] AutoUpBelow: auto zvysi nasobek az pri stropu skutecnych pod tolik % (v25q 85, v25s 75)
     double fgAutoUpHold = 3.0, fgAutoDownHold = 1.0;  // [fg] AutoUpHold / AutoDownHold (s): drzeni pred zmenou (v25r)
@@ -102,7 +99,6 @@ struct PCfg {
     int prefHyst = 10;             // v103f2: vlastni profil - vypnout o tolik procentnich bodu vys (3 .. 40)
     int prefMinGain = -1;
     bool prefBp = true;            // [debug] PrefBackpressure (v103f3, vychozi 1 od f4): zpetny tlak ve stavu jen skutecne
-    bool prefCap = true;           // [debug] PrefCap (v103f, testy S1): 0 = stav jen skutecne s preferenci nikdy bez stropu
     bool noGenCap = true;          // [debug] NoGenCap: strop a zpetny tlak, kdyz je FG zapnuta, ale negeneruje (FgNoGen)
     int gpPrio = 0;                // [fg] GamePresentPriority (v103f): globalni priorita fronty presenteru 0 / 1 HIGH / 2 REALTIME
     bool fgPauseInMenu = false;    // [fg] PauseInMenu: otevrene menu modu = FG pozastavit (vychozi 0 od 2026-11-21:
@@ -125,10 +121,8 @@ struct PCfg {
     // startu) a cil presentu DXVK se meni za behu pres hDestWindowOverride - bez FG DXVK prezentuje primo do okna hry
     // (stav PS_OFF, jako zaloha), s FG prezentuje helper. Reset zarizeni ani restart hry netreba.
     bool live = true;
-    int noFgCap = 0;     // [present] NoFgCap (v103k44): strop FPS bez FG - 0 vyp, -1 auto (Hz - Hz^2/3600), N presne
-    int fgLimAdapt = 3;  // [fg] LimiterAdapt: strop skutecnych snimku pod moznosti GPU; 1 = puvodni pokus (pilovity),
-                         // 2 = s pameti hranice (drzi se pod ni, zkousi vys jen zridka); 3 = regulator podle casu GPU
-                         // (helper meri post -> hotovo; obdoba Reflexu, v24u)
+    int fgLimAdapt = 3;  // [fg] LimiterAdapt: strop skutecnych snimku pod moznosti GPU; 3 = regulator podle casu GPU
+                         // (helper meri post -> hotovo; obdoba Reflexu, v24u), 0 = vypnuto; 1 a 2 z ini se ctou jako 3
     int fgLimAdaptFsr = 0;  // [fg] LimiterAdaptFsr (v24z, vychozi 0 - 4K: vystup 156 -> 132-150/s, sd 0,3 -> 1,3-2,6 ms, latence 66 -> 48 ms): regulator 3 i pro adaptivni FSR (strop skutecnych snimku
                             // podle casu GPU; generovany snimek je levnejsi nez skutecny, takze nizsi strop GPU ulevi)
     int fgResumeGuard = 8;  // [fg] ResumeGuard: ochrana po navratu (Alt+Tab, pauza snimku hry) nejvys tolik s - strop
@@ -138,17 +132,6 @@ struct PCfg {
     DWORD liveRefreshMs = 800; // (+ [fg] LiveRefreshMode: 1 = novy swapchain, 2 = okno hry WS_EX_LAYERED tam a zpet)
     DWORD liveRefreshMode = 4;
 // [fg] LiveRefreshMs: obnova swapchainu presenteru po zapnuti FG za behu
-    bool offChild = false;    // [fg] OffTarget=1: bez FG DXVK do dcerineho okna proxy misto primo do okna hry (ladeni)
-    // [fg] OffWindow=0 (vychozi od v103j): bez FG DXVK primo do okna hry, flip ridi DxQueuePresent (g_dxWantFlip).
-    // 1 (vychozi v102v az v103i): bez FG DXVK do vlastniho dcerineho okna proxy; flip na nem po Alt+Tabu ovladac
-    // neuvolni, proto je s 1 vychozi DxvkFse=0.
-    // Swapchain DXVK s celoobrazovkovym flipem ovladace (Present_HookDxvkVulkan) drzi flip i potom, co do nej DXVK
-    // prestane prezentovat, a presenter FG pak jde jen "Hardware: Legacy Copy to front buffer" (~120 misto 156
-    // snimku/s). Skryti okna ani jeho zniceni nepomuze (zniceni: dalsi swapchain DXVK uz jen pres kompozici). Proto se
-    // pri zapnuti FG okno DXVK (pod oknem presenteru) zmensi na 1x1, DXVK do nej posle 2 snimky (swapchain znovu 1x1,
-    // flip uvolnen), okno se skryje a presenter si swapchain jednou vytvori znovu. Pri vypnuti FG ho SyncChild vrati
-    // na celou plochu a DXVK si swapchain zase vytvori sam.
-    bool offOwn = false;
     // [fg] HealComposed=1 (vychozi, v102x): presenter FG jde pres kompozici DWM, ackoli je okno hry v popredi pres cely
     // monitor -> swapchain presenteru znovu (ScHealComposed). 0 = vypnuto.
     bool healComposed = true;
@@ -178,8 +161,7 @@ int g_gpuFailTest;   // [debug] GpuFailTest (ladeni zalozni cesty adaptivniho FG
                      // trvale selhava (i s novym handlem) -> odhad z casovych znacek, bit 1 (2) = casove znacky GPU chybi
 int g_scTest;        // [debug] SelfCheckTest (ladeni, overeni samokontrol): bit 0 (1) = TargetFps bez omezeni stropem
                      // zobrazeni (stav pred v102u), bit 1 (2) = helper nevypina zbytecne generovani (cte helper),
-                     // bit 2 (4) = zamek adaptivniho rezimu drzet na nejnizsim stupni, bit 3 (8) = SampleSync: pumpa
-                     // spi aspon 1,25 periody limiteru (overeni SC_UNDERLIM a vypnuti SampleSync, v103k41)
+                     // bit 2 (4) = zamek adaptivniho rezimu drzet na nejnizsim stupni
 bool g_menuOpenNow;  // menu modu otevrene (Present_FgSetPause, proxy kazdy snimek)
 bool g_noteScene;  // v tomto snimku hra kreslila svet (Present_NoteScene; cte a nuluje FgNoGen)
 int g_sceneSeen;  // snimky s koncem sceny od startu (Present_NoteScene; jen do startSkip + 1)
@@ -193,10 +175,9 @@ const UINT WMP_SHOW = WM_APP + 0x55;     // wParam = dcerine okno proxy, lParam 
 const UINT WMP_REUSE = WM_APP + 0x56;    // wParam = skryte prezentacni okno, lParam = rodic -> 1 = na celou plochu, nahoru, ukazat
 HINSTANCE g_hinst;
 HWND g_ctl;  // okno pro zpravy (HWND_MESSAGE) vlakna oken
-// alttab.inl: flip DXVK podle popredi okna hry (vlakno oken; udalost zmeny popredi a pro jistotu kazdych ~50 ms)
+// alttab.inl: samokontrola Alt+Tabu (vlakno oken; udalost zmeny popredi a pro jistotu kazdych ~50 ms)
 void AtTick();
 void CALLBACK AtWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
-extern volatile LONG g_atFrames;
 extern volatile LONG g_atLostTop;
 
 LRESULT CALLBACK ChildProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -236,10 +217,7 @@ LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (m == WMP_SHOW) {
-        if ((int)l < 0)  // zmensit na 1x1 (swapchain DXVK na nem pri dalsim Present znovu, bez celoobrazovkoveho flipu)
-            SetWindowPos((HWND)w, nullptr, 0, 0, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
-        else
-            ShowWindow((HWND)w, (int)l);
+        ShowWindow((HWND)w, (int)l);
         return 1;
     }
     if (m == WMP_UNSTICK) {  // pokus: DWM prepnout presmerovani okna (vrstvene okno tam a zpet)
@@ -436,7 +414,6 @@ HWND g_presWnd;
 // zapnuti pouzije znovu (Steam overlay pak nevidi pri kazdem prepnuti nove okno). Jen kdyz na nem uz zadny swapchain
 // neni (vlakno zobrazeni skoncilo, helper swapchain uvolnil); pri zaloze se nici jako drive.
 HWND g_presWndKept;
-int g_offShrink;  // [fg] OffWindow: 1..2 = DXVK jeste tolik snimku do zmenseneho okna, 3 = skryt
 
 void SyncChild(HWND child) {
     RECT pr = {}, cr = {};
@@ -468,7 +445,6 @@ volatile LONG g_dxGamePres;       // presenty na tomto swapchainu
 int g_dxRel;                      // 1 = ceka se na uvolneni flipu pred startem presenteru
 LONGLONG g_dxRelQpc;
 bool DxSwapOn();
-bool g_fbOffWin;  // zaloha s [fg] OffWindow: DXVK do dcerineho okna proxy (jako PS_OFF), bez sondy okna hry
 bool g_fbRetry;  // zaloha z pomalosti (helper zije): vypnuti FG v menu -> PS_OFF, dalsi zapnuti = novy pokus
 // Automaticky novy pokus po zaloze z pomalosti (helper zije; start, "nereaguje", GPU nedobehla, chyba presenteru):
 // odstup 5 / 15 / 45 / 135 s, nejvys kFbAutoMax pokusu; pocitadlo se vynuluje po 120 s bezne prezentace. Pak uz jen
@@ -654,8 +630,6 @@ double FgTgtEff() { return cfg.fgTargetFps > 0 ? g_fgTargetD : g_fgTargetD * (1.
 
 // Adaptivni FSR: nastaveni pro helper (cil vystupu po rezerve LimiterMargin, frekvence, hranice, zamek, strop)
 static bool g_gpRt;  // fronty presenteru s prioritou REALTIME (gamepresent.inl)
-static volatile LONG g_abFlags = -1;  // pokusne priznaky z planu ([debug] AbPlan qN), -1 = bezna cesta
-static int g_adPin;  // pokus: pevny nasobek mrizkou A - zamek jen na 1/m (0 = automatika)
 static LONGLONG g_qualEvQ;  // posledni udalost, po ktere se rytmus 4 s neposuzuje (menu, kurzor, dlouhy snimek, navrat do hry)
 static double g_adOutReg;  // v103h: efektivni cil, kdyz na zadany nestaci ani 6x (FgAdaptLock; 0 = zadany cil)
 static double g_adOutCap;  // AdaptMinFps / AdaptLowMult: cil vystupu adaptivnich rezimu pri pomale hre (0 = bez omezeni)
@@ -675,7 +649,7 @@ void FgPublishAdapt() {
     g_sh->refreshMilli = g_fgHz > 1 ? (uint32_t)g_fgHz * 1000u : 0u;
     g_sh->outCapMilli = (uint32_t)(g_fgOutCap * 1000.0);
     g_sh->gpQueue = g_fgFree ? 1u : 0u;
-    if (g_abFlags < 0) g_sh->abFlags = FgPathFlags();
+    g_sh->abFlags = FgPathFlags();
     g_sh->adaptFillMilli = cfg.adaptFill > 0 ? (uint32_t)cfg.adaptFill * 1000u : 0u;
     g_sh->adaptLock = g_adLockWord;  // zlomkovy zamek (stupen voli limiter, FgAdaptLock)
     g_sh->adaptMaxMul = (uint32_t)cfg.fgAutoMax;
@@ -931,50 +905,35 @@ bool StartHelper(IDirect3DDevice9* d) {
     memcpy(g_sh->deviceUUID, g_uuid, 16);
     g_sh->gameHwnd = (uint64_t)(uintptr_t)g_presWnd;  // cil helperu = prezentacni (dcerine) okno
     g_sh->measureDisplay = cfg.measure ? 1 : 0;
-    if (cfg.inMain) {  // vse, co helper cte hned po otevreni mapovani, musi byt zapsano pred jeho spustenim
-        g_sh->presenterInMain = 1;
-        g_sh->gpEnable = g_gpActive ? (1u | ((cfg.gamePresentEarly || (g_gpDebug & 16384)) ? 2u : 0u)) : 0u;
-        g_sh->fgMode = (uint32_t)g_fgMode;
-        g_sh->fgMultiplier = FgMultShared();
-        g_sh->fgPause = g_fgPause ? 1 : 0;
-        UpdateFgTarget();
-    }
+    // vse, co helper cte hned po otevreni mapovani, musi byt zapsano pred jeho spustenim
+    g_sh->presenterInMain = 1;
+    g_sh->gpEnable = g_gpActive ? (1u | ((cfg.gamePresentEarly || (g_gpDebug & 16384)) ? 2u : 0u)) : 0u;
+    g_sh->fgMode = (uint32_t)g_fgMode;
+    g_sh->fgMultiplier = FgMultShared();
+    g_sh->fgPause = g_fgPause ? 1 : 0;
+    UpdateFgTarget();
     swprintf(name, 128, L"Local\\bms_dlss_%lu_pframe", pid);
     g_evFrame = CreateEventW(nullptr, FALSE, FALSE, name);
     swprintf(name, 128, L"Local\\bms_dlss_%lu_pdone", pid);
     g_evDone = CreateEventW(nullptr, FALSE, FALSE, name);
     if (!g_evFrame || !g_evDone) return false;
-    if (cfg.inMain) {
-        // Prezentuje hlavni helper (most DLSS): spustit ho uz ted (jinak startuje az pri prvnim konci sceny) a drzet
-        // vlastni kopii handle procesu (most ho pri vypnuti zavira po svem).
-        MemoryBarrier();
-        Interop_FgPresenterStarting();  // most jeste nezacal: prvni konce sceny vynechat ([fg] BridgeStartSkip)
-        HANDLE hp = Interop_EnsureHelper(d);
-        if (!hp) return Log("prezentace: hlavni helper nebezi (most selhal nebo je vypnuty)"), false;
-        if (!DuplicateHandle(GetCurrentProcess(), hp, GetCurrentProcess(), &g_proc, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
-            !g_proc) {
-            g_proc = nullptr;
-            return Log("prezentace: handle hlavniho helperu nejde zdvojit (chyba %lu)", GetLastError()), false;
-        }
-        g_helperPid = GetProcessId(g_proc);
-    } else {
-        std::wstring exe = std::wstring(ProxyDir()) + L"\\bms_dlss_helper.exe";
-        std::wstring cmd = L"\"" + exe + L"\" " + std::to_wstring(pid) + L" present";
-        STARTUPINFOW si = {sizeof si};
-        PROCESS_INFORMATION pi = {};
-        if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, ProxyDir(), &si,
-                            &pi))
-            return Log("prezentace: nelze spustit %ls (chyba %lu)", exe.c_str(), GetLastError()), false;
-        CloseHandle(pi.hThread);
-        g_proc = pi.hProcess;
-        g_helperPid = pi.dwProcessId;
+    // Prezentuje hlavni helper (most DLSS): spustit ho uz ted (jinak startuje az pri prvnim konci sceny) a drzet
+    // vlastni kopii handle procesu (most ho pri vypnuti zavira po svem).
+    MemoryBarrier();
+    Interop_FgPresenterStarting();  // most jeste nezacal: prvni konce sceny vynechat ([fg] BridgeStartSkip)
+    HANDLE hp = Interop_EnsureHelper(d);
+    if (!hp) return Log("prezentace: hlavni helper nebezi (most selhal nebo je vypnuty)"), false;
+    if (!DuplicateHandle(GetCurrentProcess(), hp, GetCurrentProcess(), &g_proc, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+        !g_proc) {
+        g_proc = nullptr;
+        return Log("prezentace: handle hlavniho helperu nejde zdvojit (chyba %lu)", GetLastError()), false;
     }
+    g_helperPid = GetProcessId(g_proc);
     g_sh->semReadyHandle = ExportSem(g_semReady);
     g_sh->semDoneHandle = ExportSem(g_semDone);
     if (!g_sh->semReadyHandle || !g_sh->semDoneHandle) return Log("prezentace: export semaforu selhal"), false;
     if (HANDLE watch = CreateThread(nullptr, 0, WatchProc, nullptr, 0, nullptr)) CloseHandle(watch);  // vlakno bezi dal
-    Log("prezentace: %s (pid %lu), okno hry %p, prezentacni okno helperu %p",
-        cfg.inMain ? "prezentuje hlavni helper" : "helper spusten", g_helperPid, (void*)g_gameWnd, (void*)g_presWnd);
+    Log("prezentace: prezentuje hlavni helper (pid %lu), okno hry %p, prezentacni okno helperu %p", g_helperPid, (void*)g_gameWnd, (void*)g_presWnd);
     return true;
 }
 
@@ -1281,53 +1240,33 @@ bool ProbeWindow(HWND w) {
 // Helper ukoncit: nejdriv pozadat (sam uvolni swapchain), az pak TerminateProcess.
 void StopHelper(DWORD waitMs) {
     if (!g_proc) return;
-    if (cfg.inMain) {
-        // Hlavni helper se neukoncuje (bezi v nem most DLSS): jen ho pozadat, at prestane prezentovat a uvolni
-        // swapchain. Kdyz se jeste nepripojil (helperReady = 0), neni na co cekat - stop uvidi pri pripojeni.
-        bool dead = WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0;
-        bool stopped = false;
-        if (!dead) {
-            g_sh->stop = 1;
-            MemoryBarrier();
-            SetEvent(g_evFrame);
-            const ULONGLONG t0 = GetTickCount64();
-            while (g_sh->helperReady) {
-                MemoryBarrier();
-                const int32_t st = g_sh->helperState;
-                stopped = !g_sh->swapchainAlive && (st == BMSD_PST_STOPPED || st == BMSD_PST_FAILED);
-                if (stopped || GetTickCount64() - t0 >= waitMs) break;
-                if (WaitForSingleObject(g_proc, 5) == WAIT_OBJECT_0) {
-                    dead = true;
-                    break;
-                }
-            }
-        }
-        Log("prezentace: hlavni helper %s (stav presenteru %d, swapchain %s, zprava: %s)",
-            dead ? "uz nebezi" : stopped ? "prestal prezentovat" : g_sh->helperReady
-                ? "na zadost neprestal prezentovat vcas (prezentacni okno se presto znici)" : "se jeste nepripojil",
-            g_sh->helperState, g_sh->swapchainAlive ? "NEUVOLNEN" : "uvolnen", g_sh->helperMsg[0] ? g_sh->helperMsg : "-");
-        // Zivy helper signaly semDone pro potvrzene snimky odesle sam (dvoji signal stejne hodnoty je chyba); po jeho
-        // konci uz zadny neprijde -> uvolnit z CPU (totez dela strazce WatchProc).
-        if (dead) ReleaseGpuWaits("helper skoncil");
-        return;
-    }
-    if (WaitForSingleObject(g_proc, 0) != WAIT_OBJECT_0) {
+    // Hlavni helper se neukoncuje (bezi v nem most DLSS): jen ho pozadat, at prestane prezentovat a uvolni
+    // swapchain. Kdyz se jeste nepripojil (helperReady = 0), neni na co cekat - stop uvidi pri pripojeni.
+    bool dead = WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0;
+    bool stopped = false;
+    if (!dead) {
         g_sh->stop = 1;
         MemoryBarrier();
         SetEvent(g_evFrame);
-        if (WaitForSingleObject(g_proc, waitMs) != WAIT_OBJECT_0) {
-            Log("prezentace: helper na zadost do %lu ms neskoncil - TerminateProcess (okno hry pak muze zustat "
-                "obsazene)", waitMs);
-            TerminateProcess(g_proc, 5);
-            WaitForSingleObject(g_proc, 3000);
+        const ULONGLONG t0 = GetTickCount64();
+        while (g_sh->helperReady) {
+            MemoryBarrier();
+            const int32_t st = g_sh->helperState;
+            stopped = !g_sh->swapchainAlive && (st == BMSD_PST_STOPPED || st == BMSD_PST_FAILED);
+            if (stopped || GetTickCount64() - t0 >= waitMs) break;
+            if (WaitForSingleObject(g_proc, 5) == WAIT_OBJECT_0) {
+                dead = true;
+                break;
+            }
         }
     }
-    DWORD code = 0;
-    GetExitCodeProcess(g_proc, &code);
-    Log("prezentace: helper skoncil (kod %lu, swapchain %s, stav %d, zprava: %s)", code,
-        g_sh->swapchainAlive ? "NEUVOLNEN (tvrdy konec?)" : "uvolnen", g_sh->helperState,
-        g_sh->helperMsg[0] ? g_sh->helperMsg : "-");
-    ReleaseGpuWaits("helper skoncil");
+    Log("prezentace: hlavni helper %s (stav presenteru %d, swapchain %s, zprava: %s)",
+        dead ? "uz nebezi" : stopped ? "prestal prezentovat" : g_sh->helperReady
+            ? "na zadost neprestal prezentovat vcas (prezentacni okno se presto znici)" : "se jeste nepripojil",
+        g_sh->helperState, g_sh->swapchainAlive ? "NEUVOLNEN" : "uvolnen", g_sh->helperMsg[0] ? g_sh->helperMsg : "-");
+    // Zivy helper signaly semDone pro potvrzene snimky odesle sam (dvoji signal stejne hodnoty je chyba); po jeho
+    // konci uz zadny neprijde -> uvolnit z CPU (totez dela strazce WatchProc).
+    if (dead) ReleaseGpuWaits("helper skoncil");
 }
 
 // Presenter FG presel do zalohy (jednou true): proxy ukaze OSD (Present_TakeFallbackNote)
@@ -1345,7 +1284,6 @@ void Fallback(const char* reason) {
     GpStop("zaloha");  // swapchain proxy pryc pred znicenim prezentacniho okna
     g_gpActive = false;
     g_state = PS_FALLBACK;
-    g_offShrink = 0;
     g_fbReason = reason;
     g_fbTick = GetTickCount64();
     g_direct = false;
@@ -1364,25 +1302,10 @@ void Fallback(const char* reason) {
             ok ? "zniceno" : "NEJDE znicit", helperRan && g_sh && g_sh->swapchainAlive ? "neuvolnen" : "uvolnen");
         g_presWnd = nullptr;
     }
-    // [fg] OffWindow (vychozi): DXVK jako s vypnutou FG do dcerineho okna proxy pres celou klientskou plochu (flip bez
-    // kompozice; primo do okna hry jde DXVK jen pres kompozici DWM, v102v). Dcerine okno mohlo zustat 1x1 a skryte
-    // (zmenseni pri startu presenteru) - SyncChild ho vrati na celou plochu. Sonda okna hry se nepousti.
-    g_fbOffWin = false;
-    if (cfg.offChild && g_vkReady && EnsureWndThread()) {
-        if (!g_child) g_child = (HWND)SendMessageW(g_ctl, WMP_CHILD, (WPARAM)g_gameWnd, 0);
-        if (g_child) {
-            g_fbOffWin = true;
-            g_probeGaveUp = true;
-            SyncChild(g_child);
-            ShowWindowAsync(g_child, SW_SHOWNA);
-            Log("prezentace: ZALOHA (%s) - DXVK prezentuje do dcerineho okna proxy (jako s vypnutou FG)", reason);
-        }
-    }
     // Okno hry (zadny swapchain na nem nebyl): vyzkouset - volne -> DXVK primo; obsazene -> dcerine okno a sonda.
     // (DXVK uz do okna hry prezentoval - FG byla za behu vypnuta: swapchain na nem drzi DXVK sam, sonda by selhala.)
-    const bool free = !g_fbOffWin && (g_dxvkOnGame || (g_vkReady && ProbeWindow(g_gameWnd)));
-    if (g_fbOffWin) {
-    } else if (free || !g_vkReady) {
+    const bool free = g_dxvkOnGame || (g_vkReady && ProbeWindow(g_gameWnd));
+    if (free || !g_vkReady) {
         g_direct = true;
         if (g_child) ShowWindowAsync(g_child, SW_HIDE);
         Log("prezentace: ZALOHA (%s) - DXVK prezentuje primo do okna hry%s", reason,
@@ -1449,9 +1372,9 @@ HWND FallbackTarget() {
 }
 
 // ---- FG zap / vyp za behu ([fg] LiveSwitch) ----
-// Presenter je potreba: S2 vzdy; v hlavnim helperu jen s FG (nebo [fg] ForcePresenter=1)
-bool DxSwapOn() { return g_dxFse == 1 && !cfg.offChild; }
-bool PresenterWanted() { return !cfg.inMain || cfg.fgForce || (g_fgMode != BMSD_FG_OFF && !g_ovlHold); }
+// Presenter je potreba jen s FG (nebo [fg] ForcePresenter=1)
+bool DxSwapOn() { return g_dxFse == 1; }
+bool PresenterWanted() { return cfg.fgForce || (g_fgMode != BMSD_FG_OFF && !g_ovlHold); }
 
 // ---- Steam overlay s FG ([fg] OverlayFallback=1) ----
 // Presenter FG kresli primo na ovladaci mimo vrstvu Steam overlaye: overlay (Shift+Tab) se otevre, hra se pozastavi,
@@ -1563,25 +1486,11 @@ static void OvlHoldUpdate() {
             raw ? "FG docasne stranou, zobrazuje DXVK" : "zpet k Frame Generation");
 }
 
-// Cil DXVK s vypnutym presenterem: okno hry (nebo s [fg] OffTarget=1 dcerine okno proxy pres jeho klientskou plochu)
+// Cil DXVK s vypnutym presenterem: okno hry
 HWND OffTarget() {
     g_seVisible = true;
-    if (g_direct) {
-        g_dxvkOnGame = true;
-        return g_gameWnd;
-    }
-    if (g_child) SyncChild(g_child);
-    InterlockedIncrement(&g_atFrames);
-    return g_child;
-}
-
-void EnterOffTarget() {
-    g_direct = !cfg.offChild;
-    if (cfg.offChild) {
-        if (!g_child && EnsureWndThread()) g_child = (HWND)SendMessageW(g_ctl, WMP_CHILD, (WPARAM)g_gameWnd, 0);
-        if (g_child) ShowWindowAsync(g_child, SW_SHOWNA);
-        else g_direct = true;
-    }
+    g_dxvkOnGame = true;
+    return g_gameWnd;
 }
 
 // FG vypnuta: helper prestane prezentovat (uvolni swapchain, generator, snapshoty a obrazy), prezentacni okno pryc,
@@ -1620,11 +1529,10 @@ bool StopPresenter(const char* why) {
     }
     g_state = PS_OFF;
     g_limNext = 0;
-    g_offShrink = 0;
-    EnterOffTarget();
+    g_direct = true;
     ++g_switches;
-    Log("prezentace: presenter VYPNUT (%s) za %.1f ms - DXVK prezentuje %s (prepnuti %u)", why, Ms(t0, Qpc()),
-        g_direct ? "primo do okna hry" : "do dcerineho okna proxy", g_switches);
+    Log("prezentace: presenter VYPNUT (%s) za %.1f ms - DXVK prezentuje primo do okna hry (prepnuti %u)", why, Ms(t0, Qpc()),
+        g_switches);
     return true;
 }
 
@@ -1679,28 +1587,20 @@ bool StartPresenter(IDirect3DDevice9* d) {
         }
     }
     if (!g_presWnd) return Fallback("prezentacni okno helperu nevzniklo"), false;
-    const bool shrink = g_child && g_state == PS_OFF && cfg.offOwn;
-    if (shrink)
-        g_offShrink = 1;  // okno zatim viditelne (DXVK do nej do prvniho snimku presenteru), pak zmensit (Present_OnPresent)
-    else if (g_child)
-        ShowWindowAsync(g_child, SW_HIDE);  // dcerine okno DXVK z PS_OFF ([fg] OffTarget=1)
+    if (g_child) ShowWindowAsync(g_child, SW_HIDE);  // dcerine okno ze zalohy
     // Zobrazeni v procesu hry (VRR): vlakno presenteru proxy na prezentacnim okne; helper jen zverejnuje obrazy
-    g_gpRefreshMs = shrink ? (cfg.liveRefreshMs ? cfg.liveRefreshMs : 1500)
-                    : g_state == PS_OFF && cfg.target != 1 ? cfg.liveRefreshMs : 0;
+    g_gpRefreshMs = g_state == PS_OFF && cfg.target != 1 ? cfg.liveRefreshMs : 0;
     g_gpRefreshAt = 0;
     g_gpRefreshStage = 0;
-    // OffWindow: swapchain presenteru jednou znovu, az okno DXVK uvolni flip (GpRefreshKick); LiveRefreshMs je pojistka
-    g_gpRefreshMode = shrink ? 1u : cfg.liveRefreshMode;
+    g_gpRefreshMode = cfg.liveRefreshMode;
     // bit 4: okno hry z iFlip DWM vyhodit hned (pred prvnim swapchainem presenteru) - jedno bliknuti pri prepnuti.
-    // S OffWindow netreba: DXVK do okna hry nikdy neprezentoval.
-    if (!shrink && g_state == PS_OFF && cfg.target != 1 && (cfg.liveRefreshMode & 4) && g_ctl && IsWindow(g_gameWnd))
+    if (g_state == PS_OFF && cfg.target != 1 && (cfg.liveRefreshMode & 4) && g_ctl && IsWindow(g_gameWnd))
         PostMessageW(g_ctl, WMP_UNSTICK, (WPARAM)g_gameWnd, 0);  // ne Send: vlakno oken saha na okno hry -> deadlock
-    InterlockedExchange(&g_gpRefreshKick, 0);
     g_gpActive = cfg.inMain && GpStart(g_presWnd);
     if (restart) {
         if (!RestartHelper()) return Fallback("hlavni helper nejde znovu zapnout"), false;
     } else {
-        if (!StartHelper(d)) return Fallback(cfg.inMain ? "hlavni helper nejde spustit / pripojit" : "helper nejde spustit"), false;
+        if (!StartHelper(d)) return Fallback("hlavni helper nejde spustit / pripojit"), false;
     }
     const bool live = g_state == PS_OFF;
     g_state = PS_STARTING;
@@ -1917,11 +1817,9 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &g_semReady;
-    const LONGLONG tlq0 = Qpc();
     g_idev->LockSubmissionQueue();
     const VkResult r = vk.vkQueueSubmit(g_queue, 1, &si, g_fence[k]);
     g_idev->ReleaseSubmissionQueue();
-    TlAdd('J', N, (uint64_t)tlq0, (uint64_t)Qpc());  // ladici casova osa
     if (r != VK_SUCCESS) {
         g_ref[k] = nullptr;
         bb->Release();
@@ -1949,25 +1847,17 @@ bool PostFrame(IDirect3DDevice9* d, IDirect3DSwapChain9* sc) {
         ++g_stHlMiss;  // FG generuje, ale snimek je bez HUD-less (bod pred HUD nenalezen / RT nejde)
     }
     g_N = N;
-    if (cfg.inMain) {
-        // FG: bridgeFrame (snimek mostu s MV, hloubkou a kamerou k tomuto snimku; 0 = zadny) musi helper precist
-        // spolu se spravnym N. Zverejneni je seqlock nad postQpc: 0 = zapis probiha -> bridgeFrame -> frameValue ->
-        // postQpc = cas (vzdy != 0, roste). Ctenar: q1 = postQpc (0 = znovu), N, bridgeFrame, q2 = postQpc, q1 == q2.
-        // postQpc se zapisuje atomicky (32bit proces: jinak dva zapisy po 32 bitech).
-        InterlockedExchange64((volatile LONG64*)&g_sh->postQpc, 0);
-        g_sh->bridgeFrame = g_curBridgeN;
-        g_sh->hudlessFrame = hlImg ? N : 0;
-        g_sh->frameValue = N;
-        const LONGLONG pq = Qpc();
-        InterlockedExchange64((volatile LONG64*)&g_sh->postQpc, pq);
-        LcSetPost(pq);
-    } else {
-        g_sh->frameValue = N;
-        const LONGLONG pq = Qpc();
-        g_sh->postQpc = (uint64_t)pq;
-        MemoryBarrier();
-        LcSetPost(pq);
-    }
+    // FG: bridgeFrame (snimek mostu s MV, hloubkou a kamerou k tomuto snimku; 0 = zadny) musi helper precist
+    // spolu se spravnym N. Zverejneni je seqlock nad postQpc: 0 = zapis probiha -> bridgeFrame -> frameValue ->
+    // postQpc = cas (vzdy != 0, roste). Ctenar: q1 = postQpc (0 = znovu), N, bridgeFrame, q2 = postQpc, q1 == q2.
+    // postQpc se zapisuje atomicky (32bit proces: jinak dva zapisy po 32 bitech).
+    InterlockedExchange64((volatile LONG64*)&g_sh->postQpc, 0);
+    g_sh->bridgeFrame = g_curBridgeN;
+    g_sh->hudlessFrame = hlImg ? N : 0;
+    g_sh->frameValue = N;
+    const LONGLONG pq = Qpc();
+    InterlockedExchange64((volatile LONG64*)&g_sh->postQpc, pq);
+    LcSetPost(pq);
     SetEvent(g_evFrame);
     g_stCopy.add(Ms(qrec, Qpc()));
     ++g_stPosted;
@@ -2003,7 +1893,7 @@ bool CheckHelper() {
         // Zobrazeni v procesu hry: navic swapchain proxy (gpState), jinak by se cekalo na obsazene okno do zalohy
         const int32_t gst = g_gpActive ? g_sh->gpState : BMSD_PST_PRESENTING;
         const bool gpOk = gst == BMSD_PST_PRESENTING || gst == BMSD_PST_NOWINDOW;
-        if ((st == BMSD_PST_PRESENTING || (cfg.inMain && st == BMSD_PST_NOWINDOW)) && gpOk) {
+        if ((st == BMSD_PST_PRESENTING || st == BMSD_PST_NOWINDOW) && gpOk) {
             g_state = PS_HELPER;
             Log("prezentace: helper prezentuje do okna hry (start %.2f s, z toho limit stal %.2f s, zobrazuje %s)",
                 (now - g_startTick) / 1000.0, g_startPaused / 1000.0, g_gpActive ? "proces hry" : "helper");
@@ -2012,7 +1902,7 @@ bool CheckHelper() {
             // hratelny snimek je kratsi) a kdyz helper hlasi dlouhou praci hlavniho vlakna (vytvoreni generatoru se
             // studenou cache, helperBusyTick obnovovany po dobu prace)
             const ULONGLONG gap = g_startChk ? now - g_startChk : 0;
-            if (gap > 200 || (cfg.inMain && Interop_HelperBusy())) g_startPaused += gap;
+            if (gap > 200 || Interop_HelperBusy()) g_startPaused += gap;
             g_startChk = now;
             if (now - g_startTick - g_startPaused > cfg.startTimeoutMs) {
                 const bool inUse = st == BMSD_PST_INUSE || gst == BMSD_PST_INUSE;
@@ -2035,7 +1925,7 @@ bool CheckHelper() {
     g_hangChk = now;
     if (hgap > 500) g_ackTick = g_ackTick + hgap < now ? g_ackTick + hgap : now;
     // Helper hlasi dlouhou praci hlavniho vlakna (helperBusyTick, obnovovany): hodiny "nereaguje" stoji
-    if (ack != g_lastAck || ack >= g_N || (cfg.inMain && Interop_HelperBusy())) {
+    if (ack != g_lastAck || ack >= g_N || Interop_HelperBusy()) {
         g_lastAck = ack;
         g_ackTick = now;
     } else if (now - g_ackTick > cfg.hangMs) {
@@ -2082,7 +1972,6 @@ enum ScId {
     SC_PREFFLAP,  // preference: prepinani generuje <-> jen skutecne > 6 / min mimo udalosti (fgpref.inl)
     SC_ALTTAB,    // hra minimalizovana, ale jeji obraz dal drzi vystup monitoru (alttab.inl)
     SC_UNDERLIM,  // hra pod stropem limiteru bez nestihu / limiter spi dele nez perioda (v103k41, D1)
-    SC_SSOFF,     // SampleSync vypnut do konce behu po SC_UNDERLIM / SC_OVERLIM se spici pumpou (v103k41, D8)
     SC_FSCOVER,   // hra chce celou obrazovku, okno hry nepokryva monitor, zobrazeni pres kompozici (v103k44m6, modeswitch.inl)
     SC_NOGENCAP,  // FG zapnuta, ale negeneruje (upscaler vypnuty, selhani), hra kresli svet a bezi nad stropem vystupu
     SC_NOGENRHY,  // totez: mnoho dlouhych intervalu zobrazeni (presenter ceka na GPU)
@@ -2100,10 +1989,8 @@ LONGLONG g_scPrevPresQ;
 unsigned g_scLimN;         // snimku intervalu, ve kterych limiter bezel
 double g_scLimRateMax;     // nejvyssi strop limiteru v intervalu (skutecnych FPS)
 double g_scLimOutMax;      // nejvyssi strop limiteru x nasobek v intervalu (FPS vystupu)
-// D1 (SC_UNDERLIM): soucet period a spanku limiteru za interval (QPC), nejkratsi / nejdelsi perioda, snimky se spanim
-// v pumpe (SampleSync)
+// D1 (SC_UNDERLIM): soucet period a spanku limiteru za interval (QPC), nejkratsi / nejdelsi perioda
 LONGLONG g_scLimPerSumQ, g_scLimSleepSumQ, g_scLimPerMinQ, g_scLimPerMaxQ;
-unsigned g_scLimSsN;
 LONGLONG g_scNoGenQ;       // od kdy (QPC) FG zapnuta negeneruje, ackoli hra plynule kresli svet (FgNoGen; 0 = ne)
 // Zamek na nizkem stupni (zapisuje FgAdaptLock): od kdy (QPC, 0 = ne) a posledni hodnoty pro hlaseni
 LONGLONG g_scLockLowQ, g_scLockRoomQ;  // stupen <= 1/3; a navic hra i GPU hotove do 60 % intervalu stupne
@@ -2300,8 +2187,6 @@ static double FgNoGenRate() {
     if (g_fgHz > 1) r = std::min(r, (double)g_fgHz - (double)g_fgHz * g_fgHz / 3600.0);
     return r >= 20.0 ? r : 0.0;
 }
-static bool SsIsOn();           // src/latchain.inl: SampleSync prave bezi
-static void SsAutoOff();        // src/latchain.inl: SampleSync do konce behu vypnout (D8)
 void SelfCheck(double el, bool statFresh) {
     if (!g_scOn || el <= 0.0) return;
     FgPrefSelfCheck();
@@ -2424,19 +2309,8 @@ void SelfCheck(double el, bool statFresh) {
         if (underLim)
             ScReport(SC_UNDERLIM, "hra bezi pod stropem limiteru nebo limiter spi dele nez perioda | hra %.1f FPS, prumerny strop "
                      "%.1f FPS (perioda %.2f ms), spanek limiteru %.2f ms na snimek, nestih %u + novy slot %u z %u snimku "
-                     "limiteru, spanek v pumpe %u x; SampleSync %s",
-                     fps, capAvg, perAvgMs, sleepAvgMs, g_stLimLate, g_stLimResync, g_scLimN, g_scLimSsN,
-                     SsIsOn() ? "zapnut" : "vypnut");
-        // D8 (v103k41): kdyz hra bezi mimo strop limiteru a limiter pri tom spi v pumpe zprav (SampleSync), SampleSync
-        // se do konce behu vypne (jednosmerne, bez opakovaneho zapinani: skok odezvy pod rukou hrace). Limiter dal spi
-        // po Present jako se SampleSync=0. Plati jen s [debug] SelfCheck=1 (vychozi).
-        if ((underLim || overLim) && SsIsOn() && g_scLimN > 0 && g_scLimSsN * 4u >= g_scLimN) {
-            SsAutoOff();
-            ScReport(SC_SSOFF, "SampleSync vypnut do konce behu - hra bezi %s stropem limiteru, zatimco limiter spi v pumpe "
-                     "zprav | hra %.1f FPS, spanek v pumpe %u z %u snimku limiteru; limiter dal spi po Present "
-                     "(jako [latency] SampleSync=0)",
-                     underLim ? "pod" : "nad", fps, g_scLimSsN, g_scLimN);
-        }
+                     "limiteru",
+                     fps, capAvg, perAvgMs, sleepAvgMs, g_stLimLate, g_stLimResync, g_scLimN);
         // FG zapnuta, ale negeneruje, a hra pritom kresli svet (vypnuty upscaler, selhani generatoru; ne menu hry, nacitani ani
         // pauza v menu modu). Kontroly helperu nize cekaji na klid ~15 s, chybu z 2026-12-10 (12 s s vypnutym upscalerem)
         // proto nehlasily: tady staci jeden cely interval v tomto stavu.
@@ -2588,7 +2462,6 @@ void SelfCheck(double el, bool statFresh) {
     g_scLimN = 0;
     g_scLimRateMax = g_scLimOutMax = 0.0;
     g_scLimPerSumQ = g_scLimSleepSumQ = g_scLimPerMinQ = g_scLimPerMaxQ = 0;
-    g_scLimSsN = 0;
 }
 
 static void FgEstLog(double el);  // src/fgest.inl (vlozeny pred FgLimiter)
@@ -2971,11 +2844,8 @@ static void FgAutoMult(double ratio, int am, LONGLONG now, LONGLONG q1s, double 
 //     vybere se stupen znovu podle dosazenych FPS.
 // Perioda se pocita ze stejnych cisel jako mrizka helperu (adaptTargetMilli, strop VRR z outCapMilli), takze faze
 // proti mrizce neujizdi; jemne ji dorovnava helper.
-// Snimek nestihl slot limiteru? Bez SampleSync: Present po konci slotu (minuly konec + interval). Se SampleSync spi
-// pumpa zprav a Present je o snimek dal od mrizky: nestih = pumpa se znackou minuleho snimku prisla po konci slotu.
-static bool g_ssLimLate, g_ssLimUsed, g_ssLimPrev;
+// Snimek nestihl slot limiteru? Present po konci slotu (minuly konec + interval)
 static bool LimLateChk(LONGLONG now, LONGLONG ivQ) {
-    if (g_ssLimPrev) return g_ssLimLate;
     return g_limNext && now >= g_limNext + ivQ;
 }
 
@@ -2994,8 +2864,6 @@ static bool FgLockMeasure(LONGLONG now, uint32_t lockWord, FgLockMeas* o);
 // s rucnim cilem nad stropem VRR (v103h): "GPU hotovo" je latence, vytizeni propustnost. Definice za fgest.inl.
 static double FgGpuUtil(LONGLONG now);
 
-#include "abplan.inl"  // ladici plan A/B ([debug] AbPlan)
-#include "blind.inl"  // slepy test plynulosti ([debug] BlindTest)
 
 // Ucene cilove vytizeni GPU (v103k, presenter REALTIME): od 92 % dolu po 3 bodech, kdyz rytmus obrazu (podil intervalu mimo
 // 0,75-1,33 x median za ~1 s, g_gpQualPct) drzi nad 2 %, a jen dokud to pomaha; po 20 s klidu o bod zpet.
@@ -3118,8 +2986,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
     }
     // tabulka stupnu sestupne podle q / p; nejvys AutoMaxMultiplier - 1 mezisnimku na par (vychozi 3), DLSS-G adaptivni p <= 6
     const bool dgTab = g_fgMode == BMSD_FG_DLSSGADAPT;
-    const int pin = g_adPin >= 2 && g_adPin <= cfg.fgAutoMax ? g_adPin : 0;
-    const int denKey = cfg.adaptLockDen + (dgTab ? 100 : 0) + 1000 * cfg.fgAutoMax + 100000 * pin;
+    const int denKey = cfg.adaptLockDen + (dgTab ? 100 : 0) + 1000 * cfg.fgAutoMax;
     if (s_den != denKey) {
         s_den = denKey;
         s_n = 0;
@@ -3134,7 +3001,6 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
                     b = t;
                 }
                 if (a != 1 || (q == 1 ? p - 1 : (p + q - 1) / q) > maxGen) continue;
-                if (pin && (q != 1 || p != pin)) continue;
                 s_st[s_n].q = q;
                 s_st[s_n].p = p;
                 ++s_n;
@@ -3159,7 +3025,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
     auto rateOf = [&](int i) { return F * (double)s_st[i].q / (double)s_st[i].p; };
     // AdaptMinFps (v102l): stupne pod spodni hranici skutecnych FPS (nejvys cil / 2) se nepouziji - hra pod ni = volne
     // (helper pak generuje nejvys AdaptLowMult x, FgAdaptLowBase)
-    const double minEff = cfg.adaptMinFps > 0 && !pin ? std::min((double)cfg.adaptMinFps, F / 2.0) : 0.0;
+    const double minEff = cfg.adaptMinFps > 0 ? std::min((double)cfg.adaptMinFps, F / 2.0) : 0.0;
     int nOk = s_n;
     while (nOk > 0 && rateOf(nOk - 1) < minEff - 0.01) --nOk;
     // rucni cil nad stropem VRR a hra pod AdaptMinFps (cil = AdaptLowMult x skutecne): stupen 1/3 by byl presne na hranici
@@ -3211,7 +3077,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
     static LONG s_mSeq;
     static uint32_t s_regMode;
     double retR = 0.0;
-    const int mulTop = pin ? pin : std::min(cfg.fgAutoMax, cfg.adaptLockDen);  // nejvyssi nasobek automatiky (vychozi 4x)
+    const int mulTop = std::min(cfg.fgAutoMax, cfg.adaptLockDen);  // nejvyssi nasobek automatiky (vychozi 4x)
     const bool rtPath = GpPathOn() && g_gpRt;  // v103k: s presenterem REALTIME az 95 % (rytmus uci dolu jako driv)
     static bool s_rtWas;
     if (rtPath != s_rtWas) {
@@ -3225,16 +3091,12 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
         arl.T = arl.Tprev = 0.92;
     }
     if (rtPath) s_uMax = arl.T;
-    if (g_abT > 0.0) s_uMax = g_abT;
     const double tgtFull = FgTgtEff();
-    static int s_regPin;
-    if (fabs(tgtFull - s_regT) > 1e-6 || s_regMode != (uint32_t)g_fgMode || s_regPin != pin) {
-        if (s_regPin != pin) s_uMax = rtPath ? 0.93 : 0.89;
-        s_regPin = pin;
+    if (fabs(tgtFull - s_regT) > 1e-6 || s_regMode != (uint32_t)g_fgMode) {
         s_regT = tgtFull;
         s_regMode = (uint32_t)g_fgMode;
         g_adOutReg = 0.0;
-        s_regM = pin ? pin : std::min(3, mulTop);
+        s_regM = std::min(3, mulTop);
         for (int i = 0; i < 7; ++i) s_mBlock[i] = 0, s_mHold[i] = 60.0;
         FgPublishAdapt();
     }
@@ -3373,7 +3235,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
                 if (rateOf(i) <= capRate + 0.01 && rateOf(i) <= lim) pick = i;
             if (g_adOutReg > 0.0) pick = low;  // efektivni cil: vzdy stupen 1/m
             if (pick < 0 && lowMax && fps > 10.0 && fps < rateOf(low) && now - s_freeSince >= q1s)
-                regSet((double)s_regM * (g_abT > 0.0 && FgGpuUtil(now) > 0.0 ? std::min(1.0, g_abT / FgGpuUtil(now)) : FgGpuUtil(now) > 0.9 || FgGpuUtil(now) < 0.0 ? 0.94 : 0.985) * fps, "GPU / hra na zadany cil nestaci ani s nejvyssim nasobkem");
+                regSet((double)s_regM * (FgGpuUtil(now) > 0.9 || FgGpuUtil(now) < 0.0 ? 0.94 : 0.985) * fps, "GPU / hra na zadany cil nestaci ani s nejvyssim nasobkem");
             if (pick >= 0) {
                 if (s_lastUp && now - s_lastUp < 10 * q1s) {  // zkouska "volne" nevysla (hra cil skoro stiha): az 30 s
                     s_upHold = std::min(30.0, s_upHold * 2.0);
@@ -3413,7 +3275,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
                 s_capFps = fps > 0.0 ? std::min(fpsW, fps) : fpsW;  // okno tesne po zvyseni jeste plni fronta GPU
                 s_capUntil = now + 60 * q1s;
             }
-            if (s_lateWins >= 2 && regDown && (now - s_regQ < q1s || regSet(g_abT > 0.0 ? std::min(0.995 * F, (double)s_st[low].p * 0.995 * fpsW) : std::min(0.97 * F, (double)s_st[low].p * 0.95 * fpsW), "hra nestiha slot"))) {
+            if (s_lateWins >= 2 && regDown && (now - s_regQ < q1s || regSet(std::min(0.97 * F, (double)s_st[low].p * 0.95 * fpsW), "hra nestiha slot"))) {
                 s_lateWins = 0;  // (do 1 s po zmene se fronta teprve vyprazdnuje)
                 if (s_lastUp && now - s_lastUp < 10 * q1s) {
                     s_upHold = std::min(30.0, s_upHold * 2.0);
@@ -3506,7 +3368,7 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
                     s_mSeq = sq;
                     const double bad1 = g_gpQualPct;
                     const bool ev = now - s_regQ < 2 * q1s || now - s_mQ < 2 * q1s || (rtPath && g_qualEvQ && now - g_qualEvQ < 4 * q1s);
-                    if (rtPath && g_abT <= 0.0) {
+                    if (rtPath) {
                         const double u0 = arl.T, pu = FgGpuUtil(now);
                         arl.step(now, q1s, ev, pu);
                         if (arl.T < u0 - 0.005 || arl.T > u0 + 0.015)
@@ -3537,14 +3399,14 @@ static LONGLONG FgAdaptLock(LONGLONG now, double capRate, bool running, LONGLONG
                         for (int i = 0; i < nOk; ++i)
                             if (s_st[i].q == 1 && s_st[i].p == m) s_cur = i;
                     };
-                    if (!rtPath && g_abT <= 0.0 && s_mOk >= 8 && now - s_uQ > 60 * q1s && s_uMax < 0.92) s_uMax += 0.01, s_uQ = now;
-                    if (!rtPath && g_abT <= 0.0 && s_mBad >= 3 && predNow > 0.84) {  // nejdriv vic rezervy GPU (skutecne FPS o 2 % dolu), nasobek az potom
+                    if (!rtPath && s_mOk >= 8 && now - s_uQ > 60 * q1s && s_uMax < 0.92) s_uMax += 0.01, s_uQ = now;
+                    if (!rtPath && s_mBad >= 3 && predNow > 0.84) {  // nejdriv vic rezervy GPU (skutecne FPS o 2 % dolu), nasobek az potom
                         s_uMax = std::max(0.84, std::min(s_uMax, predNow) - 0.02);
                         s_uQ = now;
                         s_mBad = s_mOk = 0;
                         s_lastDown = now;
                         regSet(0.98 * F, "rytmus obrazu nedrzi - vetsi rezerva GPU");
-                    } else if (g_abT <= 0.0 && s_mBad >= (rtPath ? 10 : 3) && s_regM > 2 && !pin) {
+                    } else if (s_mBad >= (rtPath ? 10 : 3) && s_regM > 2) {
                         s_mBlock[s_regM] = now + (LONGLONG)(s_mHold[s_regM] * (double)q1s);
                         s_mHold[s_regM] = std::min(480.0, 2.0 * s_mHold[s_regM]);
                         setM(s_regM - 1, Rn, "rytmus obrazu nedrzi - nizsi nasobek");
@@ -3679,8 +3541,7 @@ static LONGLONG g_limSleptQ;  // jak dlouho limiter v minulem volani spal (QPC)
 
 // Mereni pro predpoved zamku (deklarace u FgAdaptLock): posledni ~1 s snimku hry, vsechny generuje na stupni lockWord,
 // okno hry v popredi, bez pauzy (> 100 ms). Engine GPU hra + helper na snimek (citace jadra grafiky) aspon v 80 %
-// snimku, cas vlaken aspon v 80 %. Hlavni vlakno: interval - cekani na render; se SampleSync spi limiter v pumpe
-// zprav hlavniho vlakna, proto tam bez spanku limiteru (busy).
+// snimku, cas vlaken aspon v 80 %. Hlavni vlakno: interval - cekani na render.
 static bool FgLockMeasure(LONGLONG now, uint32_t lockWord, FgLockMeas* o) {
     const LONGLONG from = now - g_qpf.QuadPart;
     unsigned n = 0, nT = 0, nG = 0;
@@ -3695,7 +3556,7 @@ static bool FgLockMeasure(LONGLONG now, uint32_t lockWord, FgLockMeas* o) {
             ++nG;
         }
         if (f.tok && f.rc <= 2.0f * f.dt && f.mc <= 2.0f * f.dt) {  // CPU cas obcas nesmyslny (zmena vlakna)
-            const double m = (g_ssOn ? (double)f.busy : (double)f.dt) - (double)f.wr;
+            const double m = (double)f.dt - (double)f.wr;
             sM += std::max(m, (double)f.mc);
             sR += f.rc;
             ++nT;
@@ -3727,20 +3588,17 @@ static double FgGpuUtil(LONGLONG now) {
     return n >= 10 && nG * 10 >= n * 8 && sDt > 0.0 ? sGb / sDt : -1.0;
 }
 
-// [present] NoFgCap (v103k44): strop FPS bez Frame Generation podle monitoru (-1: Hz - Hz^2/3600 minus LimiterMargin, jako
-// strop DLSS-G / Reflexu s V-Sync a VRR) nebo presne N. Spi v pumpe zprav pred odberem vstupu (jako SampleSync, meze podle
-// periody, zaloha spanek po Present), jinak by vstup cekal cely interval ve fronte mezi vlakny. Spanek nastavi bit
-// limiteru (g_limBits), takze se regulator latence Impulse pri drzenem stropu vypne ("strop drzi limiter"). Bez FG volano
-// ze FgLimiter (bit uz posunul), on = FG vypnuta a strop zapnuty.
+// Strop FPS, kdyz FG negeneruje. Spanek nastavi bit limiteru (g_limBits), takze se regulator latence Impulse pri drzenem
+// stropu vypne ("strop drzi limiter"). Bez FG volano ze FgLimiter (bit uz posunul).
 // ovl = Steam overlay otevreny se zapnutou FG ([fg] OverlayFallback): strop = strop vystupu FG (g_fgTargetD, nejvys strop
-// VRR monitoru), nezavisle na NoFgCap - hra pod overlayem nebezi rychleji nez s FG.
-// solo = FG zapnuta, ale negeneruje (FgNoGen, hlavne vypnuty upscaler): strop FgNoGenRate, taky nezavisle na NoFgCap.
+// VRR monitoru) - hra pod overlayem nebezi rychleji nez s FG.
+// solo = FG zapnuta, ale negeneruje (FgNoGen, hlavne vypnuty upscaler): strop FgNoGenRate.
 static LONGLONG g_nfNext;
-static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false, bool solo = false) {
+static void NoFgLimiter(LONGLONG now, bool ovl, bool solo) {
     static LONGLONG s_logQ;
-    static unsigned s_n, s_pump, s_after, s_late, s_resync, s_ahead, s_noHz;
+    static unsigned s_n, s_after, s_late, s_resync, s_ahead;
     static double s_sleepMs;
-    if (!on || (!cfg.noFgCap && !ovl && !solo)) {
+    if (!ovl && !solo) {
         g_nfNext = 0;
         return;
     }
@@ -3751,7 +3609,7 @@ static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false, bool solo = fal
             g_nfNext = 0;
             return;
         }
-    } else if (ovl) {
+    } else {
         rate = g_fgTargetD;
         if (g_fgHz > 1) {
             const double hz = (double)g_fgHz, vrr = hz - hz * hz / 3600.0;
@@ -3761,36 +3619,19 @@ static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false, bool solo = fal
             g_nfNext = 0;
             return;
         }
-    } else if (cfg.noFgCap > 0) {
-        rate = (double)cfg.noFgCap;
-    } else {
-        static LONGLONG s_hzTry;
-        if (g_fgHz <= 1 && (!s_hzTry || Ms(s_hzTry, now) >= 5000.0)) {  // jeste nezjistena, nebo ji Windows nevratily
-            s_hzTry = now;
-            UpdateFgTarget();
-        }
-        if (g_fgHz <= 1) {  // frekvence monitoru neznama: bez stropu (jednou do logu)
-            if (!s_noHz++) Log("prezentace: strop bez FG ([present] NoFgCap=-1) - frekvence monitoru neznama, strop vypnut");
-            g_nfNext = 0;
-            return;
-        }
-        const double hz = (double)g_fgHz;
-        rate = (hz - hz * hz / 3600.0) / (1.0 + cfg.fgMarginPct / 100.0);
     }
     const LONGLONG per = (LONGLONG)((double)g_qpf.QuadPart / rate);
     ++s_n;
     if (!s_logQ) s_logQ = now;
     if (Ms(s_logQ, now) >= 5000.0) {
         const double el = Ms(s_logQ, now);
-        Log("prezentace: strop %s %.1f FPS (perioda %.2f ms): hra %.1f FPS | spanek v pumpe zprav %u x, po Present %u x "
+        Log("prezentace: strop %s %.1f FPS (perioda %.2f ms): hra %.1f FPS | spanek po Present %u x "
             "(prum %.2f ms), nestih %u, novy slot %u, z pojistky naskoku %u",
-            solo ? "FG, ktera negeneruje (= strop vystupu FG)" : ovl ? "pod Steam overlayem (= strop vystupu FG)" : "bez FG", rate, Ms(0, per), (double)s_n * 1000.0 / el,
-            s_pump, s_after, s_after ? s_sleepMs / s_after : 0.0, s_late, s_resync, s_ahead);
+            solo ? "FG, ktera negeneruje (= strop vystupu FG)" : "pod Steam overlayem (= strop vystupu FG)", rate, Ms(0, per),
+            (double)s_n * 1000.0 / el, s_after, s_after ? s_sleepMs / s_after : 0.0, s_late, s_resync, s_ahead);
         s_logQ = now;
-        s_n = s_pump = s_after = s_late = s_resync = s_ahead = 0;
+        s_n = s_after = s_late = s_resync = s_ahead = 0;
         s_sleepMs = 0.0;
-        // S vypnutou FG frekvenci monitoru jinak nikdo neobnovuje (LogStats ji cte jen s FG)
-        if (cfg.noFgCap < 0 && !ovl && !solo) UpdateFgTarget();
     }
     if (!g_nfNext) {
         g_nfNext = now;
@@ -3805,11 +3646,6 @@ static void NoFgLimiter(LONGLONG now, bool on, bool ovl = false, bool solo = fal
     if (g_nfNext > now + 3 * per) {  // pojistka naskoku jako P1 ve FgLimiter
         g_nfNext = now + per;
         ++s_ahead;
-    }
-    if (SsReady(per)) {
-        SsSetAbs(g_nfNext, per);
-        ++s_pump;
-        return;
     }
     if (now >= g_nfNext) {
         ++s_late;
@@ -3871,20 +3707,6 @@ static bool FgNoGen(LONGLONG now) {
 
 void FgLimiter() {
     MemoryBarrier();
-    // SampleSync (latchain.inl): limiter spal v pumpe zprav hlavniho vlakna -> spanek, bit a nestih z hlaseni hacku
-    LONGLONG ssSlept = 0;
-    bool ssLate = false;
-    const bool ssSlp = g_ssPumpOn && SsLimReport(&ssSlept, &ssLate);
-    // spanek hlavniho vlakna v pumpe od minuleho volani, vcetne prave probihajiciho: pumpa spi, zatimco render kresli,
-    // takze dokonceny spanek patri k snimku jen nekdy (cas snimku bez spanku pro zamek a odhad FG pak skakal mezi
-    // M a celym intervalem a zlomkovy zamek kmital 1/2 <-> 2/5, m_dgas v103b5)
-    const LONGLONG ssDelta = g_ssPumpOn ? SsSleptDelta() : 0;
-    if (ssSlp) g_stLimSleep.add(Ms(0, ssSlept));
-    if (ssLate) ++g_stLimLate;
-    g_ssLimLate = ssLate;
-    g_ssLimPrev = g_ssLimUsed;  // minuly snimek spal v pumpe (LimLateChk v tomto volani)
-    g_ssLimUsed = false;
-    if (g_ssLimPrev) g_limSleptQ = ssDelta;
     const LONGLONG sleptQ = g_limSleptQ;
     g_limSleptQ = 0;
     FgEstFrame(Qpc(), sleptQ);
@@ -3906,7 +3728,6 @@ void FgLimiter() {
     const bool active = want && !solo && (g_sh->fgState == BMSD_FGS_ACTIVE || (adapt && g_sh->fgState == BMSD_FGS_PAUSED) || brief);
     if (want && g_sh->fgState == BMSD_FGS_ACTIVE) s_lastActive = nowA;
     g_limBits <<= 1;
-    if (ssSlp) g_limBits |= 1;
     static LONGLONG s_anyQ;  // FPS hry i bez FG (zacatek regulatoru)
     static double s_anyDt;
     if (s_anyQ && s_anyDt > 0.0 && Ms(s_anyQ, nowA) > 2.5 * s_anyDt) g_qualEvQ = nowA;
@@ -3919,11 +3740,11 @@ void FgLimiter() {
         if (g_adLockWord) FgAdaptLock(nowA, 0.0, false, 0);  // zamek pustit (helper zpet na volny rozvrh)
         // Steam overlay otevreny ([fg] OverlayFallback): strop vystupu FG, ne nastaveni bez FG
         const bool ovl = g_ovlHold && g_fgMode != BMSD_FG_OFF;
-        NoFgLimiter(nowA, g_fgMode == BMSD_FG_OFF || ovl || solo, ovl, solo && !ovl);
+        NoFgLimiter(nowA, ovl, solo && !ovl);
         return;
     }
-    NoFgLimiter(nowA, false);
-    if (g_abFlags < 0 && g_sh->abFlags != FgPathFlags()) g_sh->abFlags = FgPathFlags();
+    g_nfNext = 0;
+    if (g_sh->abFlags != FgPathFlags()) g_sh->abFlags = FgPathFlags();
     FgResumeGuard(nowA);
     FgAdaptLowBase(nowA, adapt);
     double rate;  // skutecnych snimku za sekundu (pred rezervou)
@@ -3937,9 +3758,6 @@ void FgLimiter() {
     if (adapt) {
         rate = g_fgTargetD;
         if (cfg.adaptCap > 0 && cfg.adaptCap < rate) rate = (double)cfg.adaptCap;
-        // v103e: stav "jen skutecne" s preferenci a GPU na hrane - strop pod moznostmi GPU (fgpref.inl, PfRealCap)
-        if (g_pf.capFps > 0.0 && g_pf.capFps < rate && g_sh->fgState == BMSD_FGS_ACTIVE && !g_sh->adaptEngaged)
-            rate = g_pf.capFps;
         // bez generovani nejvys strop zobrazeni (rucni cil nad nim by tu hru nebrzdil vubec)
         if (noGen && cfg.fgTargetFps > 0 && FgNoGenRate() > 0.0) rate = std::min(rate, FgNoGenRate());
     } else {
@@ -3947,9 +3765,7 @@ void FgLimiter() {
         rate = g_fgTargetD / (am >= 2 && am <= 6 ? (double)am : 2.0);
     }
     // Rezerva GPU ([fg] LimiterAdapt): hra, ktera strop N / TargetFps nestiha (GPU na hranici, napr. 4K a 3x), chodi
-    // nepravidelne, vlakno presentu helperu je pozadu a generovane snimky zahazuje (trhani, "FG se vypina"). Kdyz za
-    // ~1 s nestihne slot vic nez 25 % snimku, strop klesne na 93 % skutecne dosazenych FPS; bez nestihu (< 5 %) se
-    // kazde ~2 s vraci o 1 % zpet. Jen pevne nasobky (adaptivni FSR si mezery doplnuje sam).
+    // nepravidelne, vlakno presentu helperu je pozadu a generovane snimky zahazuje (trhani, "FG se vypina").
     const LONGLONG now = Qpc();
     // Zlomkovy zamek adaptivniho FSR: perioda limiteru = perioda mrizky helperu * p / q (0 = bez zamku)
     if (!adapt && g_adLockWord) FgAdaptLock(now, 0.0, false, 0);  // jiny rezim FG: zamek pustit
@@ -3959,8 +3775,8 @@ void FgLimiter() {
     if (cfg.fgLimAdapt == 3 && (!adapt || (cfg.fgLimAdaptFsr && !FgLockOn()))) {
         // Rezim 3 (v24u): regulator podle casu GPU (obdoba Reflexu). Helper meri skutecny cas od Present hry do
         // dokonceni sve prace pro snimek na GPU (BmsdShared::fgGpuDone). Delsi nez interval skutecnych snimku = GPU
-        // nestiha a fronta pred ni roste: strop hned dolu (median 5 mereni, ne az po 0,5 s jako rezim 2). Trvale pod
-        // 85 % intervalu: strop pomalu nahoru (0,5 % za 1 s, po doznani drzeni). Pojistka jako rezim 2: hra slot
+        // nestiha a fronta pred ni roste: strop hned dolu (median 5 mereni). Trvale pod
+        // 85 % intervalu: strop pomalu nahoru (0,5 % za 1 s, po doznani drzeni). Pojistka: hra slot
         // nestiha (> 25 % snimku za 0,25 s).
         static LONGLONG s_winQ, s_probeAt, s_lastHit, s_lastCut, s_prevQ, s_startQ;
         static unsigned s_n, s_late, s_logs;
@@ -4150,11 +3966,11 @@ void FgLimiter() {
                     before * 100.0, rl.T * 100.0, amKey, rl.T > before ? ", nizsi nepomohlo" : "");
         }
         const double lt = rl.T;
-        const double tgtT = g_abT > 0.0 ? g_abT : path ? lt : -1.0;
-        const bool ab = tgtT > 0.0 && util >= 0.0;  // rezerva z mereni (nebo z planu [debug] AbPlan)
+        const double tgtT = path ? lt : -1.0;
+        const bool ab = tgtT > 0.0 && util >= 0.0;  // rezerva z mereni
         if (ab && tgtT >= 0.999) g_limScale = 1.0;
-        const bool gpuHit = !hold && s_dn >= 5 && (ab ? (util > tgtT + (g_abT > 0.0 ? 0.015 : 0.02) || (g_abT <= 0.0 && ratio > 1.0)) && tgtT < 0.999 : util >= 0.0 ? util > 0.88 : ratio > 1.0) && g_limScale > minScale && !draining && !settling;
-        const bool lateHit = g_abT <= 0.0 && !hold && winMs >= 250.0 && lateF > 0.25 && fps > 10.0;
+        const bool gpuHit = !hold && s_dn >= 5 && (ab ? (util > tgtT + 0.02 || ratio > 1.0) && tgtT < 0.999 : util >= 0.0 ? util > 0.88 : ratio > 1.0) && g_limScale > minScale && !draining && !settling;
+        const bool lateHit = !hold && winMs >= 250.0 && lateF > 0.25 && fps > 10.0;
         // hra nestiha slot, ale GPU ma rezervu (hotovo < 75 % skutecneho intervalu hry, vytizeni < 80 %): zpomaleni hry
         const bool gameSlow = lateHit && !gpuHit && medAll > 0.0 && s_dtEma > 0.0 && medAll < 0.75 * s_dtEma &&
                               (util < 0.0 || util < 0.80);
@@ -4175,8 +3991,8 @@ void FgLimiter() {
             double ns = g_limScale * (gpuHit && ratio < 1.3 ? 0.97 : std::max(0.85, std::min(0.97, 0.95 / ratio)));
             if (util >= 0.0) ns = g_limScale * std::max(0.85, std::min(ab ? 0.995 : 0.98, (ab ? tgtT : 0.84) / std::max(0.5, util)));
             // fronta GPU narostla (scena zdrazela): hned pod dosazene FPS, prumer vytizeni za 1 s to ukaze az pozde
-            if (ab && g_abT <= 0.0 && ratio > 1.0 && fps > 10.0) ns = std::min(ns, std::min(0.97 * g_limScale, 0.97 * fps / rate));
-            if (ab && g_abT <= 0.0) ns = std::max(ns, 0.94 * g_limScale);  // najednou nejvys -6 %, dalsi rozhodnuti za 0,25 s
+            if (ab && ratio > 1.0 && fps > 10.0) ns = std::min(ns, std::min(0.97 * g_limScale, 0.97 * fps / rate));
+            if (ab) ns = std::max(ns, 0.94 * g_limScale);  // najednou nejvys -6 %, dalsi rozhodnuti za 0,25 s
             if ((lateHit || ratio >= 1.3) && fps > 10.0) ns = std::min(ns, (util > 0.9 && !ab ? 0.95 : 0.99) * fps / rate);
             // v102l (audit: 1.0.0 / 1.0.1 strop 13 % = 10 FPS po Alt+F9): dolni mez i pro nestih slotu - strop nad
             // moznostmi hry jen nic neomezi, strop pod nimi hru drzi dole
@@ -4207,7 +4023,7 @@ void FgLimiter() {
             }
             if (g_limScale >= s_evSave - 0.004) s_evSave = 0.0;
             s_dn = 0;
-        } else if (g_limScale < 1.0 && s_dn >= 5 && now >= s_noUp && (ab ? util < tgtT - (g_abT > 0.0 ? 0.02 : 0.025) : util >= 0.0 ? util < 0.80 : ratio < 0.85) && lateF < 0.05 && !(rg && hold)) {
+        } else if (g_limScale < 1.0 && s_dn >= 5 && now >= s_noUp && (ab ? util < tgtT - 0.025 : util >= 0.0 ? util < 0.80 : ratio < 0.85) && lateF < 0.05 && !(rg && hold)) {
             if (g_limScale < s_bound - 0.025 && cool && now - s_lastCut > q1s / 2) {
                 // pod znamou hranici (po vetsim srazeni): rychle zpet na 2 % pod ni; s velkou rezervou GPU (< 60 %
                 // intervalu, napr. po jednorazovem zaseknuti) rovnou (v25x, driv +1 % po 0,5 s = 50 -> 95 % za ~25 s)
@@ -4242,93 +4058,6 @@ void FgLimiter() {
         }
         if (!adapt) FgAutoMult(s_dn >= 5 ? ratio : -1.0, (int)amEff, now, q1s, fps, rate);
         rate *= g_limScale;
-    } else if (cfg.fgLimAdapt == 2 && !adapt) {
-        // Rezim 2 (v24s): hranici GPU si pamatuje. Kdyz hra v okne ~0,5 s nestihne slot u > 15 % snimku (GPU na
-        // hranici), strop = 97 % prave dosazenych FPS a drzi se; vys se zkousi az po dobe drzeni (8 s, po kazdem
-        // dalsim narazu do 60 s nejdriv 2x delsi), a to jen o 0,5 % za 2 s. Bez narazu 60 s se doba drzeni vraci.
-        static LONGLONG s_winQ, s_probeAt, s_lastHit;
-        static unsigned s_n, s_late;
-        static uint32_t s_am;
-        static double s_holdS = 8.0;
-        const uint32_t amKey = amEff;
-        const LONGLONG q1s = g_qpf.QuadPart;
-        if (!s_winQ || s_am != amKey) {
-            s_am = amKey;
-            s_winQ = now;
-            s_n = s_late = 0;
-            s_probeAt = s_lastHit = 0;
-            s_holdS = 8.0;
-            g_limScale = g_limScaleLogged = 1.0;
-        }
-        ++s_n;
-        if (LimLateChk(now, (LONGLONG)((double)q1s / (rate * g_limScale)))) ++s_late;
-        const double winMs = Ms(s_winQ, now);
-        if (winMs >= 500.0) {
-            const double fps = (double)s_n * 1000.0 / winMs, lateF = (double)s_late / (double)s_n;
-            const char* why = nullptr;
-            if (lateF > 0.15 && fps > 10.0) {
-                const double ns = std::max(0.1, std::min(g_limScale, 0.97 * fps / rate));
-                if (ns < g_limScale - 1e-6 || g_limScale >= 1.0) {
-                    // naraz do 60 s po minulem: hranice je blizko, zkouset vys jeste mene casto
-                    if (s_lastHit && now - s_lastHit < 60 * q1s) s_holdS = std::min(120.0, s_holdS * 2.0);
-                    s_lastHit = now;
-                    g_limScale = ns;
-                    why = "naraz";
-                }
-                s_probeAt = now + (LONGLONG)(s_holdS * (double)q1s);
-            } else if (g_limScale < 1.0 && lateF < 0.03 && s_probeAt && now >= s_probeAt) {
-                g_limScale = std::min(1.0, g_limScale + 0.005);
-                s_probeAt = now + 2 * q1s;
-                why = "zkouska vys";
-            }
-            if (s_lastHit && now - s_lastHit > 60 * q1s && s_holdS > 8.0) {
-                s_holdS = std::max(8.0, s_holdS * 0.5);
-                s_lastHit = now - 30 * q1s;
-            }
-            if (why && (fabs(g_limScale - g_limScaleLogged) >= 0.02 || why[0] == 'n' ||
-                        (g_limScale == 1.0 && g_limScaleLogged != 1.0))) {
-                Log("prezentace: FG rezerva GPU (%s) - strop skutecnych snimku %.1f FPS (%.1f %% z %.1f; hra %.1f "
-                    "FPS, nestihla %.0f %%, drzeni %.0f s)",
-                    why, rate * g_limScale, g_limScale * 100.0, rate, fps, lateF * 100.0, s_holdS);
-                g_limScaleLogged = g_limScale;
-            }
-            s_winQ = now;
-            s_n = s_late = 0;
-        }
-        rate *= g_limScale;
-    } else if (cfg.fgLimAdapt == 1 && !adapt) {
-        static LONGLONG s_winQ;
-        static unsigned s_n, s_late, s_okWins;
-        static uint32_t s_am;
-        const uint32_t amKey = adapt ? 100u : amEff;
-        if (!s_winQ || s_am != amKey) {  // jiny nasobek / rezim: rezerva od nuly
-            s_am = amKey;
-            s_winQ = now;
-            s_n = s_late = s_okWins = 0;
-            g_limScale = g_limScaleLogged = 1.0;
-        }
-        ++s_n;
-        if (LimLateChk(now, (LONGLONG)((double)g_qpf.QuadPart / (rate * g_limScale)))) ++s_late;
-        const double winMs = Ms(s_winQ, now);
-        if (winMs >= 1000.0) {
-            const double fps = (double)s_n * 1000.0 / winMs, lateF = (double)s_late / (double)s_n;
-            if (lateF > 0.25 && fps > 10.0) {
-                g_limScale = std::max(0.1, std::min(g_limScale, 0.93 * fps / rate));
-                s_okWins = 0;
-            } else if (lateF < 0.05 && ++s_okWins >= 2) {
-                g_limScale = std::min(1.0, g_limScale + 0.01);
-                s_okWins = 0;
-            }
-            if (fabs(g_limScale - g_limScaleLogged) >= 0.03 || (g_limScale == 1.0 && g_limScaleLogged != 1.0)) {
-                Log("prezentace: FG rezerva GPU - strop skutecnych snimku %.1f FPS (%.0f %% z %.1f; hra %.1f FPS, "
-                    "nestihla %.0f %%)",
-                    rate * g_limScale, g_limScale * 100.0, rate, fps, lateF * 100.0);
-                g_limScaleLogged = g_limScale;
-            }
-            s_winQ = now;
-            s_n = s_late = 0;
-        }
-        rate *= g_limScale;
     }
     const LONGLONG period = lockPeriod ? lockPeriod
                                        : (LONGLONG)((double)g_qpf.QuadPart / rate * (cfg.fgTargetFps > 0 ? 1.0 : 1.0 + cfg.fgMarginPct / 100.0));
@@ -4339,13 +4068,10 @@ void FgLimiter() {
         const double outSc = g_limRateLast * (double)(amSc >= 2u && amSc <= 6u ? amSc : adapt ? 1u : 2u);
         if (g_limRateLast > g_scLimRateMax) g_scLimRateMax = g_limRateLast;
         if (outSc > g_scLimOutMax) g_scLimOutMax = outSc;
-        // D1: prumerny strop = snimky / soucet period; spanek v pumpe od minuleho volani patri limiteru (regulator pri
-        // bezicim limiteru nespi); spanek po Present pricita konec funkce
+        // D1: prumerny strop = snimky / soucet period; spanek po Present pricita konec funkce
         g_scLimPerSumQ += period;
         if (!g_scLimPerMinQ || period < g_scLimPerMinQ) g_scLimPerMinQ = period;
         if (period > g_scLimPerMaxQ) g_scLimPerMaxQ = period;
-        g_scLimSleepSumQ += ssDelta;
-        if (ssSlp || ssDelta > 0) ++g_scLimSsN;  // i pozdni pumpa, ktera spala (pres konec slotu)
     }
     if (!g_limNext) {  // prvni snimek po zapnuti: jen zacatek slotu
         g_limNext = now;
@@ -4357,22 +4083,13 @@ void FgLimiter() {
         ++g_stLimResync;
         return;
     }
-    // P1 pojistka naskoku (v103k41): konec slotu nejvys 3 periody dopredu. Se SampleSync je ustaleny naskok ~2 x perioda
-    // - prace hry (zverejneni po Present prospi az dalsi pumpa), takze v beznem behu nezasahne. Kdyz pumpa zbytek slotu
-    // nedospi (strop spanku, zaloha), hra bezi nad stropem a mrizka utika dopredu; prvni spanek po Present by pak uspal
-    // render na cely naskok (zamrznuti misto zaskubu). Novy slot od ted, faze se ztrati jen v teto vyjimce.
+    // P1 pojistka naskoku (v103k41): konec slotu nejvys 3 periody dopredu, jinak by spanek uspal render na cely naskok
+    // (zamrznuti misto zaskubu). Novy slot od ted, faze se ztrati jen v teto vyjimce.
     if (g_limNext > now + 3 * period) {
         if (++g_limAheadN <= 10 || g_limAheadN % 100 == 0)
             Log("prezentace: limiter FG - konec slotu %.1f ms dopredu (perioda %.2f ms, nad 3 periody), novy slot z pojistky "
                 "naskoku (%u x)", Ms(now, g_limNext), Ms(0, period), g_limAheadN);
         g_limNext = now + period;
-    }
-    // SampleSync: spat az v pumpe zprav pred odberem vstupu (konec slotu snimku f prospi pumpa se znackou f); nestih
-    // a spanek hlasi hacek (zacatek funkce). Faze mrizky zustava tady.
-    if (g_ssOn && SsReady(period)) {
-        SsSetAbs(g_limNext, period);
-        g_ssLimUsed = true;
-        return;
     }
     if (now >= g_limNext) {  // snimek slot nestihl: nespat, fazi drzet
         ++g_stLimLate;
@@ -4420,46 +4137,13 @@ void Present_LoadConfig(const wchar_t* ini) {
     g_gtOn = GetPrivateProfileIntW(L"debug", L"GameThreads", 1, ini) != 0;
     g_lcOn = GetPrivateProfileIntW(L"debug", L"LatChain", 1, ini) != 0;
     g_lcCsv = GetPrivateProfileIntW(L"debug", L"LatChainCsv", 0, ini) != 0;
-    {
-        const int ss = (int)GetPrivateProfileIntW(L"latency", L"SampleSync", 0, ini);
-        g_ssOn = ss == 1 || ss == 2;
-        g_ssReg = ss == 2;
-    }
-    cfg.noFgCap = num(L"NoFgCap", 0);
-    if (cfg.noFgCap > 0) cfg.noFgCap = std::max(20, std::min(9999, cfg.noFgCap));
-    else if (cfg.noFgCap < 0) cfg.noFgCap = -1;
-    g_ssPumpOn = g_ssOn || cfg.noFgCap != 0;
     g_minNoAct = num(L"MinimizeNoActivate", 1) != 0;  // gamethreads.inl Md_ShowWindow (hacek IAT modulu hry)
     if (g_minNoAct && !g_gtOn) g_gtOn = true;
     g_ciActRepair = num(L"ActivateRepair", 1) != 0;  // menu.inl CiActRepair
     g_testFakeAct = GetPrivateProfileIntW(L"debug", L"TestFakeActivate", 0, ini) != 0;
     if (!g_minNoAct)
         Log("config [present]: MinimizeNoActivate=0 - hra minimalizuje okno s aktivaci dalsiho okna (chovani do 1.2.6)");
-    if (cfg.noFgCap)
-        Log("config [present]: NoFgCap=%d - strop FPS bez Frame Generation %s, spanek v pumpe zprav pred odberem vstupu "
-            "(zaloha spanek po Present)", cfg.noFgCap, cfg.noFgCap < 0 ? "podle monitoru (Hz - Hz^2/3600 minus LimiterMargin)" : "presne");
-    if (g_ssPumpOn && !g_ssOn) {
-        if (!g_lcOn) g_lcOn = true;
-        if (!g_gtOn) g_gtOn = true;
-    }
-    if (g_ssOn) {
-        if (!g_lcOn) g_lcOn = true;  // znacka pumpy zprav je soucast mereni latence vstupu
-        if (!g_gtOn) g_gtOn = true;  // hacek pumpy vstupu (PeekMessageA v inputsystem.dll) je v gamethreads.inl
-        Log("config [latency]: SampleSync=%d - spanek limiteru FG%s v pumpe zprav hlavniho vlakna (pred odberem vstupu), "
-            "zaloha spanek po Present", g_ssReg ? 2 : 1, g_ssReg ? " a regulatoru latence (pokus)" : "");
-    }
     g_feCsvInit = GetPrivateProfileIntW(L"debug", L"FgEstCsv", 0, ini) != 0;
-    {
-        wchar_t wb[1024];
-        GetPrivateProfileStringW(L"debug", L"AbPlan", L"", wb, 1024, ini);
-        for (int i = 0; i < 1023; ++i) {
-            g_abPlan[i] = (char)wb[i];
-            if (!wb[i]) break;
-        }
-        g_abSec = std::max(5, (int)GetPrivateProfileIntW(L"debug", L"AbSec", 40, ini));
-        if (g_abPlan[0]) Log("config [debug]: AbPlan=%s AbSec=%d", g_abPlan, g_abSec);
-        BlindLoad(ini);
-    }
     g_scTest = (int)GetPrivateProfileIntW(L"debug", L"SelfCheckTest", 0, ini);
     g_gpuFailTest = (int)GetPrivateProfileIntW(L"debug", L"GpuFailTest", 0, ini) & 3;
     GetPrivateProfileStringW(L"fg", L"TargetFps", L"0", fgBuf, 64, ini);
@@ -4581,20 +4265,16 @@ void Present_LoadConfig(const wchar_t* ini) {
     // zapnutim FG). LiveSwitch=0 = jako drive (bez FG pri startu proxy nic nepresmerovava, FG az po restartu).
     GetPrivateProfileStringW(L"fg", L"LiveSwitch", L"1", fgBuf, 64, ini);
     cfg.live = wcstol(fgBuf, nullptr, 0) != 0;
-    GetPrivateProfileStringW(L"fg", L"OffTarget", L"0", fgBuf, 64, ini);
-    cfg.offChild = wcstol(fgBuf, nullptr, 0) == 1;
-    cfg.offOwn = GetPrivateProfileIntW(L"fg", L"OffWindow", 0, ini) == 1;
     cfg.healComposed = GetPrivateProfileIntW(L"fg", L"HealComposed", 1, ini) == 1;
     cfg.ovlFallback = GetPrivateProfileIntW(L"fg", L"OverlayFallback", 1, ini) != 0;
     cfg.ovlReopen = GetPrivateProfileIntW(L"fg", L"OverlayReopen", 1, ini) != 0;
     cfg.keepPresWnd = GetPrivateProfileIntW(L"debug", L"KeepPresentWindow", 0, ini) == 1;
-    if (cfg.offOwn) cfg.offChild = true;
     // FG zapnuta za behu: swapchain presenteru jednou znovu vytvorit tolik ms po prvnim (proti zamrzlemu obrazu,
     // kdyz DWM swapchain po DXVK v okne hry nezobrazi). 0 = vypnuto.
     GetPrivateProfileStringW(L"fg", L"LiveRefreshMs", L"800", fgBuf, 64, ini);
     cfg.liveRefreshMs = (DWORD)wcstoul(fgBuf, nullptr, 0);
     GetPrivateProfileStringW(L"fg", L"LimiterAdapt", L"3", fgBuf, 64, ini);  // vychozi 3 (v24w: overeno 4K 2x-4x)
-    cfg.fgLimAdapt = (int)wcstol(fgBuf, nullptr, 0);
+    cfg.fgLimAdapt = wcstol(fgBuf, nullptr, 0) ? 3 : 0;
     GetPrivateProfileStringW(L"fg", L"LimiterAdaptFsr", L"0", fgBuf, 64, ini);
     cfg.fgLimAdaptFsr = (int)wcstol(fgBuf, nullptr, 0);
     cfg.fgResumeGuard = GetPrivateProfileIntW(L"fg", L"ResumeGuard", 8, ini);
@@ -4616,23 +4296,19 @@ void Present_LoadConfig(const wchar_t* ini) {
     cfg.gpPrio = (int)GetPrivateProfileIntW(L"fg", L"GamePresentPriority", 2, ini);
     if (cfg.gpPrio < 0 || cfg.gpPrio > 2) cfg.gpPrio = 0;
     if (cfg.gpPrio) g_gpDebug |= cfg.gpPrio == 2 ? 8192 : 4096;  // gamepresent.inl: VK_*_global_priority pri vytvoreni zarizeni
-    cfg.prefCap = GetPrivateProfileIntW(L"debug", L"PrefCap", 1, ini) != 0;
     cfg.prefBp = GetPrivateProfileIntW(L"debug", L"PrefBackpressure", 1, ini) != 0;
     cfg.noGenCap = GetPrivateProfileIntW(L"debug", L"NoGenCap", 1, ini) != 0;
     if (!cfg.noGenCap) Log("config [debug]: NoGenCap=0 - FG, ktera negeneruje (vypnuty upscaler), bez stropu (chovani do 1.2.8)");
     if (!cfg.prefBp) Log("config [debug]: PrefBackpressure=0 - stav jen skutecne bez zpetneho tlaku (presenter muze preskakovat)");
-    if (!cfg.prefCap) Log("config [debug]: PrefCap=0 - stav jen skutecne s preferenci bez stropu (test)");
-    const bool s2 = num(L"HelperPresent", 0) != 0;
     cfg.presAtStart = fgMode != BMSD_FG_OFF || fgForce;
-    cfg.inMain = cfg.presAtStart || (cfg.live && !s2);
+    cfg.on = cfg.inMain = cfg.presAtStart || cfg.live;
     if (fgIni != BMSD_FG_OFF && !FgModeImplemented(fgIni))  // (ne kvuli bezpecnemu startu - ten ma vlastni radek)
         Log("config [fg]: Mode=%s zatim neni implementovano - Frame Generation vypnuto", FgModeName(fgIni));
-    cfg.on = s2 || cfg.inMain;
     if (!cfg.on) return;  // vypnuto: nic, ani log
-    cfg.startTimeoutMs = (DWORD)num(L"StartTimeoutMs", cfg.inMain ? 30000 : 10000);
-    // Hlavni helper obcas stovky ms nepotvrzuje (vytvoreni DLSS / DLSS-G feature, reimport): delsi limit nez u S2.
+    cfg.startTimeoutMs = (DWORD)num(L"StartTimeoutMs", 30000);
+    // Hlavni helper obcas stovky ms nepotvrzuje (vytvoreni DLSS / DLSS-G feature, reimport).
     // Skutecne zaseknuty helper ukonci po 5 s strazce mostu (interop.cpp) a zaloha nabehne pres konec procesu.
-    cfg.hangMs = (DWORD)num(L"HangMs", cfg.inMain ? 6000 : 2000);
+    cfg.hangMs = (DWORD)num(L"HangMs", 6000);
     cfg.probeMs = (DWORD)num(L"ProbeMs", 1000);
     cfg.probeMaxSec = (DWORD)num(L"ProbeMaxSec", 300);
     cfg.dxvkWindow = num(L"DxvkWindow", 0);
@@ -4653,19 +4329,17 @@ void Present_LoadConfig(const wchar_t* ini) {
         g_scOn ? "samokontroly zapnute: poruseni se zapise do logu, kazda kontrola nejvys jednou za 60 s"
                : "samokontroly vypnute");
     if (g_scTest)
-        Log("config [debug]: SelfCheckTest=%d - TEST, zamerne chyby pro overeni samokontrol:%s%s%s%s", g_scTest,
+        Log("config [debug]: SelfCheckTest=%d - TEST, zamerne chyby pro overeni samokontrol:%s%s%s%s%s", g_scTest,
             g_scTest & 1 ? " TargetFps bez omezeni stropem zobrazeni;" : "",
             g_scTest & 2 ? " helper nevypina zbytecne generovani;" : "",
-            g_scTest & 4 ? " zamek na nejnizsim stupni;" : "",
-            g_scTest & 8 ? " SampleSync spi v pumpe aspon 1,25 periody;" : "");
+            g_scTest & 4 ? " zamek na nejnizsim stupni;" : "", g_scTest & 8 ? " preference nevypina generovani;" : "",
+            g_scTest & 32 ? " preference prepina bez prodlevy;" : "");
     if (g_gpuFailTest)
         Log("config [debug]: GpuFailTest=%d - TEST zalozni cesty adaptivniho FG:%s%s", g_gpuFailTest,
             g_gpuFailTest & 1 ? " citac GPU procesu hry selhava;" : "", g_gpuFailTest & 2 ? " casove znacky GPU chybi;" : "");
-    Log("config [present]: %s StartTimeoutMs=%lu HangMs=%lu ProbeMs=%lu ProbeMaxSec=%lu DxvkWindow=%d ChildFallback=%d "
+    Log("config [present]: prezentace v hlavnim helperu (Frame Generation: DXVK do skryteho okna, helper prezentuje do okna "
+        "hry) StartTimeoutMs=%lu HangMs=%lu ProbeMs=%lu ProbeMaxSec=%lu DxvkWindow=%d ChildFallback=%d "
         "MeasureDisplay=%d TestStopSec=%lu Target=%d (%s)",
-        cfg.inMain ? "prezentace v hlavnim helperu (Frame Generation: DXVK do skryteho okna, helper prezentuje do "
-                     "okna hry)"
-                   : "HelperPresent=1 (spike S2: DXVK do skryteho okna, helper prezentuje do okna hry)",
         cfg.startTimeoutMs, cfg.hangMs, cfg.probeMs, cfg.probeMaxSec, cfg.dxvkWindow, (int)cfg.child, (int)cfg.measure,
         cfg.testStopSec, cfg.target, cfg.target ? "HWND hry" : "dcerine okno proxy");
     Log("config [present]: FgModeSwitch=%d (%s)", (int)g_msOn,
@@ -4681,9 +4355,7 @@ void Present_LoadConfig(const wchar_t* ini) {
             g_fgMultAuto ? "auto, start " : "", g_fgMult, cfg.fgAutoMin, cfg.fgAutoMax, cfg.fgAutoUpBelow, cfg.fgAutoUpHold, cfg.fgAutoDownHold, cfg.fgTargetFps,
             cfg.fgTargetFps ? " (presne)" : " (auto: f - f^2/3600)",
             (int)cfg.fgPauseInMenu, cfg.fgMarginPct, (int)cfg.live,
-            cfg.presAtStart ? "" : cfg.offChild ? (cfg.offOwn ? " (FG vypnuta: DXVK do dcerineho okna proxy, OffWindow=1)"
-                                                            : " (FG vypnuta: DXVK do dcerineho okna proxy, OffTarget=1)")
-                                                : " (FG vypnuta: DXVK primo do okna hry, FG jde zapnout za behu)",
+            cfg.presAtStart ? "" : " (FG vypnuta: DXVK primo do okna hry, FG jde zapnout za behu)",
             (int)cfg.gamePresent, cfg.gamePresent ? "snimky FG zobrazuje proces hry - VRR" : "zobrazuje helper - bez VRR",
             (int)cfg.gamePresentEarly);
         Log("config [fg] adaptivni (FSR / DLSS-G): RealCap=%d%s FillBelow=%d%s (rozvrh A) AdaptLock=%d%s (zlomkovy zamek, "
@@ -4733,7 +4405,6 @@ void Present_SetSafeStart(const char* why) { strncpy(g_safeStartWhy, why ? why :
 void Present_SetReShadeChain(bool on) { g_reshadeChain = on; }
 bool Present_SafeStartHit() { return g_safeStartHit; }
 int Present_TakeFallbackNote() { return (int)InterlockedExchange(&g_fbNote, 0); }
-const wchar_t* Present_BlindText() { return g_blText; }
 int Present_TakeFgSubstNote() { return (int)InterlockedExchange(&g_fgSubstNote, 0); }
 bool Present_FgPresenterActive() { return cfg.inMain && !g_broken && !g_liveBlock && g_state != PS_FALLBACK; }
 // Zaloha jen z casoveho limitu startu: FG jde v menu / Alt+F9 vypnout a zapnout = novy pokus (FallbackToOff)
@@ -5334,7 +5005,7 @@ static bool FallbackToOff() {
         g_fbRetry = false;
         return false;
     }
-    if (!g_direct && !g_fbOffWin) return false;  // okno hry zatim obsazene (sonda zalohy bezi) - zkusit pri dalsim snimku
+    if (!g_direct) return false;  // okno hry zatim obsazene (sonda zalohy bezi) - zkusit pri dalsim snimku
     g_fbRetry = false;
     if (g_vkReady && FinishAll()) {
         DestroyImages();
@@ -5344,7 +5015,7 @@ static bool FallbackToOff() {
     }
     g_state = PS_OFF;
     g_limNext = 0;
-    EnterOffTarget();
+    g_direct = true;
     Log("prezentace: Frame Generation turned off after a start timeout - turning it on again starts a new attempt");
     return true;
 }
@@ -5598,12 +5269,12 @@ static HWND OnPresentTarget(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h
     if (!want) g_dxRel = 0;
     if (g_state == PS_IDLE || g_state == PS_OFF) {
         if (!want) {  // FG vypnuta: DXVK primo do okna hry (prvni snimek bez FG pri startu = rovnou PS_OFF)
-            // OffWindow, start bez FG: prvni 2 snimky do skryteho okna zarizeni (swapchain DXVK na nem vznikne hned
+            // Start bez FG: prvni 2 snimky do skryteho okna zarizeni (swapchain DXVK na nem vznikne hned
             // jako pri startu s FG) a hned i VkDevice presenteru FG. Vytvorene az pri zapnuti FG za behu (DXVK uz
-            // flipuje do sveho okna) = presenter po celou dobu FG jen pres kompozici (PresentMon "Composed: Copy with
+            // flipuje do okna hry) = presenter po celou dobu FG jen pres kompozici (PresentMon "Composed: Copy with
             // GPU GDI", ~167 zobrazenych/s misto 156 flipu, bez VRR) - bylo tak uz pred v102v.
             static int s_warm;
-            if (g_state == PS_IDLE && (cfg.offOwn || DxSwapOn()) && s_warm < 2) {
+            if (g_state == PS_IDLE && DxSwapOn() && s_warm < 2) {
                 if (++s_warm == 2 && cfg.inMain && cfg.gamePresent && !g_gpDevTried && (g_vkReady || InitVk(d))) {
                     g_gpDevTried = true;
                     g_gpDevOk = GpInitDevice();
@@ -5613,9 +5284,8 @@ static HWND OnPresentTarget(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h
             }
             if (g_state == PS_IDLE) {
                 g_state = PS_OFF;
-                EnterOffTarget();
-                Log("prezentace: FG vypnuta - DXVK prezentuje %s; FG jde zapnout za behu",
-                    g_direct ? "primo do okna hry" : "do dcerineho okna proxy");
+                g_direct = true;
+                Log("prezentace: FG vypnuta - DXVK prezentuje primo do okna hry; FG jde zapnout za behu");
             }
             return OffTarget();
         }
@@ -5655,70 +5325,23 @@ static HWND OnPresentTarget(IDirect3DDevice9* d, IDirect3DSwapChain9* sc, HWND h
     g_oPresentQpc = Qpc();
     // FG zapnuta za behu: dokud helper neprezentuje, DXVK dal i do okna hry (prezentacni okno helperu je nad nim)
     if (g_state == PS_STARTING && g_switches) return OffTarget();
-    // [fg] OffWindow: presenter uz zobrazuje (jeho okno je nad oknem DXVK) - okno DXVK zmensit na 1x1 a DXVK do nej
-    // posle jeste 2 snimky: swapchain si znovu vytvori 1x1 a ten celoobrazovkovy uvolni (jinak presenter jen "Legacy
-    // Copy to front buffer"). Pak skryt; pri dalsim vypnuti FG ho SyncChild vrati na celou plochu.
-    if (g_offShrink && g_state == PS_HELPER) {
-        if (!g_child || !g_ctl) {
-            g_offShrink = 0;
-        } else if (g_offShrink <= 2) {
-            DWORD_PTR res = 0;
-            if (g_offShrink == 1)
-                SendMessageTimeoutW(g_ctl, WMP_SHOW, (WPARAM)g_child, (LPARAM)-1, SMTO_NORMAL, 500, &res);
-            ++g_offShrink;
-            return g_child;
-        } else {
-            DWORD_PTR res = 0;
-            SendMessageTimeoutW(g_ctl, WMP_SHOW, (WPARAM)g_child, SW_HIDE, SMTO_NORMAL, 500, &res);
-            g_offShrink = 0;
-            InterlockedExchange(&g_gpRefreshKick, 1);  // presenter: swapchain hned znovu (uz s flipem)
-            Log("prezentace: dcerine okno DXVK %p zmenseno na 1x1 a skryto (swapchain DXVK bez celoobrazovkoveho flipu)",
-                (void*)g_child);
-        }
-    }
     return nullptr;  // DXVK do skryteho okna (hDeviceWindow)
 }
 
 void Present_AfterPresent(IDirect3DDevice9*, bool isMain) {
     if (!cfg.on || !isMain) return;
     if (g_oPresentQpc) {
-        TlAdd('O', 0, (uint64_t)g_oPresentQpc, (uint64_t)Qpc());
         g_stOPresent.add(Ms(g_oPresentQpc, Qpc()));
         g_oPresentQpc = 0;
     }
-    AbTick();
-    BlindTick();
-    if (g_abCap > 0.0 && g_fgMode == BMSD_FG_OFF) {  // [debug] AbPlan cN: strop bez FG (mereni)
-        static LONGLONG s_next;
-        const LONGLONG n = Qpc(), per = (LONGLONG)((double)g_qpf.QuadPart / g_abCap);
-        s_next += per;
-        if (!s_next || n > s_next + per || s_next > n + 2 * per) s_next = n;
-        else if (n < s_next) LimiterSleepUntil(s_next);
-    }
-    if (cfg.inMain) FgLimiter();  // strop skutecnych snimku pri generovani (spi az po Present = vstup co nejpozdeji)
-    else if (cfg.noFgCap) {  // bez hlavniho helperu (HelperPresent / LiveSwitch=0): jen strop bez FG
-        MemoryBarrier();
-        LONGLONG ssSlept = 0;
-        bool ssLate = false;
-        g_limBits <<= 1;
-        if (g_ssPumpOn && SsLimReport(&ssSlept, &ssLate)) g_limBits |= 1;
-        NoFgLimiter(Qpc(), g_fgMode == BMSD_FG_OFF);
-    }
+    FgLimiter();  // strop skutecnych snimku pri generovani (spi az po Present = vstup co nejpozdeji)
 }
 
-void Tl_Add(char t, uint64_t id, uint64_t a, uint64_t b) { TlAdd(t, id, a, b); }  // ladici casova osa GPU (abplan.inl)
 // Mereni latence (src/latchain.inl) pro proxy.cpp a menu.inl
 bool Lc_OnPumpMsg(MSG* m, bool mouse) { return LcOnPumpMsg(m, mouse); }
 void Lc_First() { LcFirst(); }
 void Lc_PresentEnter(LONGLONG tSubmit, float camDeg) { LcPresentEnter(tSubmit, camDeg); }
 void Lc_GpuFrame(LONGLONG tSubmit, double gpuTsMs, LONGLONG tDone) { LcGpuFrame(tSubmit, gpuTsMs, tDone); }
-// SampleSync (latency.inl): regulator latence spi v pumpe zprav misto po Present (false = spat po Present jako driv)
-bool Ss_Delay(double ms) {
-    if (!g_ssReg || !SsReady(0)) return false;
-    SsSetDelayMs(ms);
-    return true;
-}
-
 void Present_FrameReleased() {
     GtRelease();
     LcRelease();
@@ -5733,8 +5356,7 @@ void Present_FrameReleased() {
 // latence navic. Presenter FG (gamepresent.inl) strukturu nema, a proto flipuje. Proxy proto v DXVK vymeni import
 // GetProcAddress (jen pro vkGetInstanceProcAddr z vulkan-1.dll) a ve vkCreateSwapchainKHR zmeni DISALLOWED na
 // DEFAULT (rozhodne ovladac, jako u presenteru). [present] DxvkFse: 1 = DEFAULT (vychozi od v103j, DXVK primo do okna
-// hry: ovladac flip po Alt+Tabu uvolni), 0 = beze zmeny. S dcerinym oknem proxy ([fg] OffWindow=1) by flip po Alt+Tabu
-// drzel vystup monitoru (zmereno 12 z 12), proto je tam vychozi 0.
+// hry: ovladac flip po Alt+Tabu uvolni), 0 = beze zmeny.
 namespace {
 #include "alttab.inl"
 
@@ -5817,33 +5439,13 @@ VKAPI_ATTR VkResult VKAPI_CALL DxCreateSwapchain(VkDevice dev, const VkSwapchain
     const bool game = wnd && wnd == g_gameWnd && DxSwapOn();
     const bool flip = !game || g_dxWantFlip != 0;  // s FG swapchain DXVK na okne hry bez flipu (DISALLOWED)
     const bool change = fse && g_dxFse == 1 && was == VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT && !hidden && flip;
-    // Dcerine okno proxy: ovladac by flip po Alt+Tabu neuvolnil -> ridi proxy (alttab.inl); bez funkci rozsireni
-    // beze zmeny (DISALLOWED)
-    const bool child = change && g_atRelease && AtChildWnd(wnd);
-    bool app = child && ad->acquireFse && ad->releaseFse && ad->destroy;
-    if (change)
-        fse->fullScreenExclusive = app ? VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT
-                                   : child ? was : VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT;
-    VkSwapchainCreateInfoKHR c2 = *ci;
-    VkSurfaceFullScreenExclusiveWin32InfoEXT fw = {VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT};
-    if (app) {
-        fw.pNext = (void*)c2.pNext;
-        fw.hmonitor = MonitorFromWindow(wnd ? wnd : g_gameWnd, MONITOR_DEFAULTTOPRIMARY);
-        c2.pNext = &fw;
-    }
-    if (ci->oldSwapchain) AtForget(ci->oldSwapchain, false);
-    VkResult r = ad->create(dev, &c2, al, sc);
+    if (change) fse->fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT;
+    const VkResult r = ad->create(dev, ci, al, sc);
     if (change) fse->fullScreenExclusive = was;
-    if (app && r != VK_SUCCESS) {  // ovladac rizeny rezim odmitl: jako bez zmeny
-        Log("prezentace: swapchain DXVK s APPLICATION_CONTROLLED -> %d, zkousim DISALLOWED", (int)r);
-        app = false;
-        r = ad->create(dev, ci, al, sc);
-    }
-    if (app && r == VK_SUCCESS && sc) AtScAdd(ad, *sc, wnd);
     if (game && r == VK_SUCCESS && sc) {
         g_dxGameSc = *sc;
         InterlockedExchange(&g_dxGamePres, 0);
-        InterlockedExchange(&g_dxGameFlip, change && !child ? 1 : 0);
+        InterlockedExchange(&g_dxGameFlip, change ? 1 : 0);
     }
     if (InterlockedIncrement(&g_dxScLogged) <= 24)
         Log("prezentace: swapchain DXVK %ux%u%s, VkFormat %d, %u obrazku, present mode %d, usage 0x%X, celoobrazovkovy "
@@ -5855,8 +5457,7 @@ VKAPI_ATTR VkResult VKAPI_CALL DxCreateSwapchain(VkDevice dev, const VkSwapchain
                                    : was == VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT  ? "ALLOWED"
                                    : was == VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT  ? "DEFAULT"
                                                                                   : "APPLICATION_CONTROLLED",
-            app ? " -> APPLICATION_CONTROLLED ([present] AltTabRelease=1)"
-                : change && !child ? " -> DEFAULT ([present] DxvkFse=1)" : "", (int)r);
+            change ? " -> DEFAULT ([present] DxvkFse=1)" : "", (int)r);
     return r;
 }
 
@@ -5868,18 +5469,10 @@ PFN_vkVoidFunction DxWrap(VkDevice dev, const char* name, PFN_vkVoidFunction r) 
         ad->create = (PFN_vkCreateSwapchainKHR)r;
         return (PFN_vkVoidFunction)DxCreateSwapchain;
     }
-    if (!strcmp(name, "vkDestroySwapchainKHR")) {
-        ad->destroy = (PFN_vkDestroySwapchainKHR)r;
-        return (PFN_vkVoidFunction)AtDestroySwapchain;
-    }
     if (!strcmp(name, "vkQueuePresentKHR")) {
         g_dxPresent = (PFN_vkQueuePresentKHR)r;
         return (PFN_vkVoidFunction)DxQueuePresent;
     }
-    if (!strcmp(name, "vkAcquireFullScreenExclusiveModeEXT"))
-        ad->acquireFse = (PFN_vkAcquireFullScreenExclusiveModeEXT)r;
-    if (!strcmp(name, "vkReleaseFullScreenExclusiveModeEXT"))
-        ad->releaseFse = (PFN_vkReleaseFullScreenExclusiveModeEXT)r;
     return r;
 }
 
@@ -5919,11 +5512,7 @@ FARPROC WINAPI DxGetProcAddress(HMODULE m, LPCSTR name) {
 }  // namespace
 
 void Present_HookDxvkVulkan(HMODULE dxvk, const wchar_t* ini) {
-    // Dcerine okno proxy ([fg] OffWindow=1 / OffTarget=1): flip po Alt+Tabu drzi obraz hry -> vychozi bez flipu
-    const bool offChild = GetPrivateProfileIntW(L"fg", L"OffWindow", 0, ini) == 1 ||
-                          GetPrivateProfileIntW(L"fg", L"OffTarget", 0, ini) == 1;
-    g_dxFse = (int)GetPrivateProfileIntW(L"present", L"DxvkFse", offChild ? 0 : 1, ini);
-    g_atRelease = (int)GetPrivateProfileIntW(L"present", L"AltTabRelease", 0, ini);
+    g_dxFse = (int)GetPrivateProfileIntW(L"present", L"DxvkFse", 1, ini);
     if (!dxvk) return;
     if (g_dxFse != 1) {
         Log("prezentace: swapchain DXVK beze zmeny celoobrazovkoveho rezimu ([present] DxvkFse=0)");
