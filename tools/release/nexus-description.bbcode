@@ -49,16 +49,21 @@ After a game update or "Verify integrity of game files", run install.bat again. 
 
 Most settings are in the menu. The settings file is [i]bin\thirdparty\dxvk-windows-x86\bms_dlss.ini[/i]; the one in the bms-dlss folder is only a template. If you edit it by hand, remove the ; in front of the setting if there is one, and restart the game.
 
-[size=4][b]Troubleshooting[/b][/size]
+[size=4][b]Known limitations[/b][/size]
+The ones you are most likely to notice. At a low frame rate some of them can stand out more.
 [list]
-[*]The mod does nothing and Alt+N opens no menu: start the game with the launch option "DXVK". After a game update, run install.bat again. Also run it after installing or reinstalling ReShade (6.7.1 or newer, set up for Direct3D 9).
-[*]The game image, menus and mouse are in the top-left part of the screen at a resolution above the desktop (DLDSR / DSR chosen in the game video options): this was fixed in 1.2.8 with the menu item Advanced → Image → "Correct scaling with DLDSR" ([i][present] DpiAware=1[/i], on by default). If the image or menus look wrong with it, turn it off and restart the game.
-[*]Blotchy trail behind the flashlight with DLSS preset L or M: this was a bug in 1.2.9, fixed in 1.3.0. If you first installed the mod with 1.2.9 and still see it, update and run install.bat: since 1.4.6 it sets [i][dlaa] StabilizeMove[/i] back to [i]0[/i] for you.
-[*]The game image stays on the screen after Alt+Tab: set [i][present] DxvkFse=0[/i] in bms_dlss.ini and please report it with the logs.
-[*]Reporting a bug: describe what you did, name your GPU and attach [i]bms_dlss.log[/i] and [i]bms_dlss_helper.log[/i] from bin\thirdparty\dxvk-windows-x86. "Save a bug report" in the menu (Common → Performance) copies everything into one folder next to the logs. The logs include the path to the game folder, which may contain your Windows user name.
+[*]Animated surfaces often look slower or softer than without the mod: flowing water, the light patterns that water throws on walls, the fleshy walls on Xen. DLSS preset K shows it most.
+[*]With DLSS preset K (the default), smoke and fog look blotchy while you move. L and M draw them better.
+[*]Bits of debris floating in the air are blurred while you move, both with FSR and with DLSS preset K. L and M keep them much sharper.
+[*]Grass, thin wires and fences still shimmer or ripple while you move, with DLSS and with FSR. Fences ripple more with presets L and M than with FSR.
+[*]Small glowing dots (sparks, flies) fade or disappear with DLSS and with FSR.
+[*]With preset K, the flashlight can leave a faint trail, and in daylight some surfaces look blotchy from certain angles while it is on. The fix for the trail costs some frame rate while the flashlight is on.
+[*]With frame generation, there is a faint halo around the weapon when you turn fast, and overlays such as RivaTuner or OBS game capture are not visible (the Steam overlay works).
+[*]HDR output is not supported yet.
 [/list]
-
-[size=4][b]Known limitations: image[/b][/size]
+The full list with details:
+[spoiler]
+[b]Image[/b]
 [list]
 [*]I tune and test the mod mostly at maximum graphics settings. At a lower frame rate or with other graphics settings some of the problems below can be easier to see: at a low frame rate more changes between two frames, and the upscaler has fewer recent frames to work with.
 [*]Fences and wire mesh with DLSS: when you stand still they no longer ripple or flicker (every preset since 1.3.0, L and M since 1.2.9, FSR since 1.4.4). While you move they ripple more with presets L and M than with FSR (about 1.5 to 2 times as much in an older measurement), mostly when moving sideways and most visibly with frame generation, and after you stop they take a moment to settle. The fix for standing still ([i][dlaa] Stabilize=-1[/i], automatic) uses about 300 MB of video memory at 3840×2160 (about 130 MB at 2560×1440) and about 0.25 ms of GPU time per frame at 3840×2160 while you stand still; [i]Stabilize=0[/i] turns it off. The part for moving ([i][dlaa] StabilizeMove[/i]) is off by default since 1.3.0, because it also smears the flashlight light.
@@ -81,11 +86,13 @@ Most settings are in the menu. The settings file is [i]bin\thirdparty\dxvk-windo
 [*]Animated water surfaces (other than the flowing water above) are much less smeared since 1.2.6. With DLSS they shimmer more than without the mod in some places, and with FSR they are a little softer while you walk (the water animation has no motion vectors). Things seen through the water surface (the bottom, submerged parts of plants) get little anti-aliasing and can look pixelated, because the upscaler uses few or no earlier frames on the surface (except, with DLSS, water with foam or scum on it in Blue Shift). Checked in a few places only. With DLSS, [i][upscale] WaterDlss=2[/i] (since 1.2.8) keeps the surface from looking grainy when you look at it from under water.
 [*]FSR softens fast, weak flicker of lights, for example the candle-like red lamps in Interloper: on the wall next to one it kept about 40 % of the flicker, DLSS about 90 %. FSR averages several frames, and [i][upscale] FsrShadingChange[/i] does not change this.
 [*]Visible steps in dark grey gradients (e.g. in dark tunnels) come from the game. They look the same with the mod switched off (Alt+F8).
-[*][b]HDR output is not supported yet.[/b] With DXVK HDR-mod, DLSS / FSR keep the precision of the upgraded format since 1.2.6 ([i][bridge] HighPrecision=1[/i], no banding in dark areas). Frame generation still works with 8-bit SDR frames, so with it on the shown image is 8-bit again: dark areas can band and values above SDR white are clipped. NVIDIA DLSS frame generation cannot produce frames in HDR-mod's scRGB format at all; I'm working on HDR output for FSR frame generation. With the back buffer upgrade on and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
+[*][b]HDR output is not supported yet[/b] and was not tested. With DXVK HDR-mod, DLSS / FSR keep the precision of the upgraded format since 1.2.6 ([i][bridge] HighPrecision=1[/i], no banding in dark areas). Frame generation still works with 8-bit SDR frames, so with it on the shown image is 8-bit again: dark areas can band and values above SDR white are clipped. NVIDIA DLSS frame generation cannot produce frames in HDR-mod's scRGB format at all; I'm working on HDR output for FSR frame generation. With the back buffer upgrade on and Windows HDR off the picture is darker, also without the mod; the experimental [i][debug] HdrSdrEncode=1[/i] brings it close to normal without frame generation.
 [*]ReShade for Direct3D 9 is supported (install.bat connects it in front of the mod), and since 1.2.6 the HUD and crosshair also stay sharp with FSR frame generation. Effects that change the colour of the HUD differently from the scene (e.g. Daltonize, DisplayDepth with blending, depth of field) can leave a faint coloured fringe next to the crosshair, and UIMask a faint halo around the HUD. In 1.2.3 and 1.2.4 the image in motion was worse with it (crosshair ghosting, smeared FSR), because DLSS / FSR got no depth. That was fixed in 1.2.5.
+[*]Thin shiny edges (e.g. on the weapon) can shimmer slightly with DLSS / FSR; without them they show aliasing instead.
+[*]Security-camera monitors: ghost trails behind objects moving in the camera image were reported but could not be reproduced; the grain and image changes are fixed in 1.2.5. If you still see trails, please report the place.
+[*]A game that does not respond (long loading) is minimized late after Alt+Tab; its last image stays until then.
 [/list]
-
-[size=4][b]Known limitations: frame generation[/b][/size]
+[b]Frame generation[/b]
 [list]
 [*]There is a faint halo around the weapon and hands during fast turns. The thin line that DLSS-G drew next to the weapon is much fainter since 1.2.9.
 [*]DLSS-G uses the driver's own frame generation preset. Preset overrides in NVIDIA App / Profile Inspector may not apply.
@@ -95,28 +102,19 @@ Most settings are in the menu. The settings file is [i]bin\thirdparty\dxvk-windo
 [*]The steadier frame pacing needs an NVIDIA GPU and administrator rights ([i][fg] GamePresentPriority[/i]). Without them frames are shown much as in earlier versions (measured only with a target above the refresh rate).
 [*]At a game resolution other than the desktop, frame generation works only if it is on when the game starts. If you turn it on while playing, it starts after a game restart. The screen may go black for up to about a second when the monitor mode switches (Alt+Tab, exit).
 [/list]
+[/spoiler]
 
-[size=4][b]What I haven't tested[/b][/size]
-I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs were only emulated. Not verified:
+[size=4][b]What's new in 1.4.6[/b][/size]
 [list]
-[*]AMD, Intel and other NVIDIA cards
-[*]monitors without VRR
-[*]4K with the adaptive modes
-[*]adaptive modes when the game alone runs just below the target (about 75 to 85 % of it)
-[*]the monitor mode switch with other resolutions or more monitors
-[*]Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen)
-[*]a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap)
+[*]With FSR, grates, railings and footbridges in front of flowing water flicker much less. In exchange, most flowing water and waterfalls are softer than in 1.4.5 and in places look slower.
+[*]The fleshy walls on Xen in Blue Shift flicker much less, mostly while you stand still.
+[*]With DLSS, the river in Gonarch's arena no longer shimmers in the distance, and neither do the algae and foam on the water in Blue Shift while you stand still. The water is softer in exchange and looks slower, most of all with preset K.
+[*]See-through fences hold together better while you move, and the static on TV sets is much sharper with FSR.
+[*]The mod now avoids a rare crash in Blue Shift right after a map loads. I can't trigger it on demand, so I don't know for sure that it's gone.
+[*][i]install.bat[/i] sets the image fixes back to their defaults every time it runs. Your menu settings and hotkeys stay.
 [/list]
-
-[size=4][b]Antivirus and checksums[/b][/size]
-[list]
-[*]SHA256 of bms-dlss-1.4.6.zip: cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984
-[*]VirusTotal scan of bms-dlss-1.4.6.zip: 0 / 68, [url=https://www.virustotal.com/gui/file/cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984]report[/url].
-[*]d3d9.dll and bms_dlss_helper.exe are not code-signed, so some antivirus programs may still warn. SHA256 checksums are included.
-[*]The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod's own code does not connect to the internet. The DLSS and FSR libraries in the zip come from NVIDIA and AMD.
-[/list]
-
-[size=4][b]Changelog[/b][/size]
+All changes in 1.4.6 and in older versions back to 1.3.0:
+[spoiler]
 [b]1.4.6[/b]
 [list]
 [*]Every time [i]install.bat[/i] runs, it sets the image fixes in [i]bms_dlss.ini[/i] back to their defaults, so everyone has the same ones. Your menu settings and hotkeys stay. The installer lists what it changed and keeps your old file as [i]bms_dlss.ini.before-1.4.6[/i].
@@ -136,8 +134,6 @@ I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs wer
 [*]Update with [i]install.bat[/i], not by copying single files.
 [/list]
 
-[b]Older versions, 1.4.5 to 1.3.0[/b] (click to open)
-[spoiler]
 [b]1.4.5[/b]
 [list]
 [*]DLSS and FSR take a little less GPU time, because the mod did some work on every frame that didn't change the image. With preset L at 3840×2160 the game went from 90 to 92 FPS, with FSR from 147 to 152 (RTX 5080, standing still, frame generation off).
@@ -161,7 +157,7 @@ I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs wer
 [*]Waterfalls, spray and other fast particles no longer tear into ragged streaks with FSR (GitHub #3). FSR gets no motion for them from the game, so it dragged the drops along. Now the mod marks them and FSR relies more on the current frame there. I compared a waterfall in Blue Shift and one on Xen: the drops look much closer to the game without the mod. Smoke, sparks and fire are marked too (smoke and fog no longer since 1.4.5). When a scene has more than 64 smoke or spray particles at once (the clouds in one menu background have 200), the mod leaves those alone, because marking them costs GPU time. [i][upscale] ParticleFix=1[/i] (default); [i]2[/i] = always mark all of them, [i]0[/i] = as before.
 [*]Electric arcs made of particles (loose cables and electrified water in Blue Shift) stay whole with FSR. In 1.4.3 only torn dots were left of them. DLSS preset K dimmed them and lost thin branches; now it keeps about as much of them as FSR does.
 [*]Fine patterns in the distance stay calm with FSR while you stand still, for example the striped screens in the main menu and wire mesh. DLSS already had this ([i][dlaa] Stabilize=-1[/i]), now it runs with FSR too. It uses about 130 MB of video memory at 2560×1440 and about 300 MB at 3840×2160.
-[*]Flowing water with DLSS preset K no longer looks slowed down while you stand still (checked in the canal in Blue Shift). The same averaging took the moving water for flicker.
+[*]Flowing water with DLSS preset K no longer looks slowed down while you stand still (checked in the canal in Blue Shift). The same averaging took the moving water for flicker. (1.4.6 changed flowing water again, see Known limitations.)
 [*]Frame generation no longer drops frames when the NVIDIA driver routes the mod's output through DXGI. On my PC that cost 31 to 101 of about 780 frames every 5 seconds, which you could see as stutter. Now it is 0 to 4.
 [*]Fixed another case of the mouse not turning the camera after Alt+Tab while the keyboard still worked. Windows sometimes tells the minimized game that it is active again, and the game then ignored the real return. The mod now catches this.
 [*]The Steam overlay stays open with frame generation (GitHub #3). Steam sometimes closed it about 2.5 seconds after Shift+Tab, or it kept flashing on and off. If it closes by itself, the mod opens it again, so you may see it blink once ([i][fg] OverlayReopen=1[/i], default; [i]0[/i] = off).
@@ -209,6 +205,41 @@ I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs wer
 [/spoiler]
 Even older changes are in the README on [url=https://github.com/Crashdown90/bms-dlss#changelog]GitHub[/url].
 
+[size=4][b]Troubleshooting[/b][/size]
+[spoiler]
+[list]
+[*]The mod does nothing and Alt+N opens no menu: start the game with the launch option "DXVK". After a game update, run install.bat again. Also run it after installing or reinstalling ReShade (6.7.1 or newer, set up for Direct3D 9).
+[*]The game image, menus and mouse are in the top-left part of the screen at a resolution above the desktop (DLDSR / DSR chosen in the game video options): this was fixed in 1.2.8 with the menu item Advanced → Image → "Correct scaling with DLDSR" ([i][present] DpiAware=1[/i], on by default). If the image or menus look wrong with it, turn it off and restart the game.
+[*]Blotchy trail behind the flashlight with DLSS preset L or M: this was a bug in 1.2.9, fixed in 1.3.0. If you first installed the mod with 1.2.9 and still see it, update and run install.bat: since 1.4.6 it sets [i][dlaa] StabilizeMove[/i] back to [i]0[/i] for you.
+[*]The game image stays on the screen after Alt+Tab: set [i][present] DxvkFse=0[/i] in bms_dlss.ini and please report it with the logs.
+[*]Reporting a bug: describe what you did, name your GPU and attach [i]bms_dlss.log[/i] and [i]bms_dlss_helper.log[/i] from bin\thirdparty\dxvk-windows-x86. "Save a bug report" in the menu (Common → Performance) copies everything into one folder next to the logs. The logs include the path to the game folder, which may contain your Windows user name.
+[/list]
+[/spoiler]
+
+[size=4][b]What I haven't tested[/b][/size]
+[spoiler]
+I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs were only emulated. Not verified:
+[list]
+[*]AMD, Intel and other NVIDIA cards
+[*]monitors without VRR
+[*]4K with the adaptive modes
+[*]adaptive modes when the game alone runs just below the target (about 75 to 85 % of it)
+[*]the monitor mode switch with other resolutions or more monitors
+[*]Alt+Tab with frame generation at a resolution other than the desktop (not checked on screen)
+[*]a Windows account without administrator rights (including the steadier pacing without administrator rights at the default cap)
+[/list]
+[/spoiler]
+
+[size=4][b]Antivirus and checksums[/b][/size]
+[spoiler]
+[list]
+[*]SHA256 of bms-dlss-1.4.6.zip: cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984
+[*]VirusTotal scan of bms-dlss-1.4.6.zip: 0 / 68, [url=https://www.virustotal.com/gui/file/cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984]report[/url].
+[*]d3d9.dll and bms_dlss_helper.exe are not code-signed, so some antivirus programs may still warn. SHA256 checksums are included.
+[*]The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod's own code does not connect to the internet. The DLSS and FSR libraries in the zip come from NVIDIA and AMD.
+[/list]
+[/spoiler]
+
 [size=4][b]Credits[/b][/size]
 Made by [b]Crashdown[/b]. Uses [b]NVIDIA DLSS[/b] (NVIDIA RTX SDK), [b]AMD FidelityFX FSR[/b] (AMD FidelityFX SDK) and the game's [b]DXVK[/b]. Mod code under the MIT License; third-party licenses in THIRD_PARTY_NOTICES.md.
 Source code and build steps: [url=https://github.com/Crashdown90/bms-dlss]github.com/Crashdown90/bms-dlss[/url]
@@ -239,11 +270,14 @@ Mod nahradí vyhlazování Black Mesa za [b]NVIDIA DLSS / DLAA[/b] nebo [b]AMD F
 [/list]
 Po aktualizaci hry nebo po „Ověřit integritu herních souborů“ spusť install.bat znovu. Co máš nastavené v menu, zůstane; opravy obrazu v bms_dlss.ini vrátí install.bat od verze 1.4.6 při každém spuštění na výchozí. Odinstaluješ přes [b]bms-dlss\uninstall.bat[/b].
 
+Většina nastavení je v menu. Soubor s nastavením je [i]bin\thirdparty\dxvk-windows-x86\bms_dlss.ini[/i]; ten ve složce bms-dlss je jen šablona. Když ho upravuješ ručně, smaž ; před položkou, pokud tam je, a restartuj hru.
+
 [b]Řešení potíží[/b]
 [list]
 [*]Mod nic nedělá a Alt+N neotevře menu: spouštěj hru volbou „DXVK“. Po aktualizaci hry a po instalaci ReShade (6.7.1 nebo novější, pro Direct3D 9) spusť install.bat znovu.
 [*]Obraz, menu a myš jsou v levé horní části obrazovky při rozlišení vyšším než plocha (DLDSR / DSR): od 1.2.8 to řeší položka menu Pokročilé → Obraz → „Správné měřítko při DLDSR“, výchozí je zapnutá. Kdyby se s ní obraz zobrazoval špatně, vypni ji a restartuj hru.
 [*]Po Alt+Tabu zůstane na obrazovce obraz hry: nastav v bms_dlss.ini [i][present] DxvkFse=0[/i] a nahlas to prosím i s logy.
+[*]Skvrnitá stopa za svítilnou s DLSS presetem L nebo M: chyba verze 1.2.9, opravená v 1.3.0. Pokud jsi mod poprvé nainstaloval ve verzi 1.2.9 a stopu pořád vidíš, aktualizuj ho a spusť install.bat: od 1.4.6 vrátí [i][dlaa] StabilizeMove[/i] na [i]0[/i].
 [*]Nahlášení chyby: napiš, co jsi dělal a jakou máš kartu, a přilož [i]bms_dlss.log[/i] a [i]bms_dlss_helper.log[/i] ze složky bin\thirdparty\dxvk-windows-x86. Obojí ti sebere „Uložit hlášení chyby“ v menu (Běžné → Výkon). V lozích je cesta ke složce hry, může v ní být tvoje jméno ve Windows.
 [/list]
 [b]Známá omezení[/b]
@@ -270,31 +304,27 @@ Po aktualizaci hry nebo po „Ověřit integritu herních souborů“ spusť ins
 [*][b]S Frame Generation nefungují overlaye:[/b] OSD RivaTuneru / MSI Afterburneru (RTSS), HUD DXVK a OBS „game capture“. Se zapnutou Frame Generation snímky zobrazuje mod ([i]bms_dlss_helper.exe[/i]), ne hra, takže overlaye kreslené do obrazu hry nejsou vidět. Místo nich: FPS ukáže vlastní ukazatel modu (menu, nebo [i][menu] FpsCounter=1[/i]), v OBS použij záchyt okna nebo monitoru; limit snímků nastavený v RTSS dál omezuje skutečné snímky hry. S vypnutou Frame Generation tyto overlaye fungují normálně. Steam overlay od 1.2.6 funguje (viz níže).
 [*]Rovnoměrnější snímky potřebují kartu NVIDIA a práva správce ([i][fg] GamePresentPriority[/i]). Bez nich se snímky zobrazují zhruba jako v dřívějších verzích (měřeno jen s cílem nad obnovovací frekvencí).
 [*]V jiném rozlišení hry než plocha jde Frame Generation jen tehdy, když je zapnutá při startu hry (zapnutá za hry naběhne až po restartu). Při přepnutí režimu monitoru (Alt+Tab, konec) může být obrazovka až asi sekundu černá.
-[*]Když po Alt+Tabu zůstane na obrazovce obraz hry, nastav v [i]bms_dlss.ini[/i] [i][present] DxvkFse=0[/i] a nahlas to prosím i s logy.
 [*][i]d3d9.dll[/i] a [i]bms_dlss_helper.exe[/i] nejsou podepsané. Klávesy menu používají háček klávesnice jen pro okno hry a jen za jejího běhu (ne pro celý systém). Vlastní kód modu se nepřipojuje k internetu. Knihovny DLSS a FSR v balíku jsou od NVIDIE a AMD. Některé antiviry přesto mohou varovat; kontrolní součty SHA256 všech souborů jsou v [i]SHA256SUMS.txt[/i].
-[*]Testováno jen na jednom PC (RTX 5080, 2560×1440, 165 Hz VRR). Neověřeno: AMD, Intel a jiné karty NVIDIA, monitory bez VRR, 4K s adaptivními režimy, adaptivní režimy, když hra sama běží těsně pod cílem (asi 75–85 % cíle), přepnutí režimu monitoru s jinými rozlišeními nebo s více monitory, Alt+Tab s Frame Generation v jiném rozlišení než plocha (nekontrolováno na obrazovce), účet Windows bez práv správce (i rovnoměrnější snímky bez práv správce s výchozím stropem). Pomalá PC byla jen napodobena (méně jader CPU, pozastavený helper).
 [*]Hra, která zrovna neodpovídá (dlouhé načítání), se po Alt+Tabu minimalizuje pozdě; do té doby je vidět její obraz.
 [*][b]HDR výstup zatím není podporovaný.[/b] DXVK HDR-mod: od 1.2.6 si DLSS / FSR zachovají přesnost povýšeného formátu ([i][bridge] HighPrecision=1[/i]), takže tmavé plochy už nejsou pruhované. Frame Generation dál pracuje s 8bitovými snímky SDR: když je zapnutá, zobrazený obraz je zase 8bitový (tmavé plochy mohou být pruhované, hodnoty nad bílou SDR se oříznou). DLSS Frame Generation od NVIDIA snímky ve formátu scRGB z HDR-modu vůbec neumí; HDR výstup pro FSR Frame Generation se připravuje. S upgradem backbufferu a vypnutým HDR ve Windows je obraz tmavší, i bez modu; pokusné [i][debug] HdrSdrEncode=1[/i] ho bez Frame Generation vrátí skoro na normální jas. HDR výstup nebyl testován.
 [*]Tenké lesklé hrany (např. na zbrani) se s DLSS / FSR mohou mírně mihotat; bez nich je tam místo toho aliasing.
 [*]Animovaná vodní hladina (kromě tekoucí vody z dalšího bodu) je od 1.2.6 výrazně méně rozmazaná. S DLSS se ale na některých místech chvěje víc než bez modu a s FSR je za chůze o něco měkčí (animace vody nemá pohybové vektory). Co je vidět skrz hladinu (dno, ponořené části rostlin), je málo vyhlazené a může vypadat rozpixelovaně, protože upscaler na hladině používá jen málo starších snímků nebo žádné (kromě vody s pěnou nebo povlakem v Blue Shiftu s DLSS). Ověřeno jen na několika místech. S DLSS pomůže při pohledu zpod vody [i][upscale] WaterDlss=2[/i] (od 1.2.8), hladina pak není zrnitá.
 [*]Tekoucí voda (řeky, kanály, vodopády) je s modem měkčí než bez něj a místy se hýbe znatelně méně. Nejvíc je to znát s DLSS presetem K. V aréně Gonarchy na Xenu je při 60 FPS změna vody mezi snímky zblízka s FSR asi čtvrtinová a s K asi osminová proti hře bez modu, takže voda vypadá pomalejší. Pod jedním roštem v Blue Shiftu je s K jen asi desetinová. V kanálu v Blue Shiftu jsem rozdíl v rychlosti neviděl. Verze 1.4.5 značila vodu silněji. Držela si tak víc pohybu, ale rošty a zábradlí před ní kmitaly a s DLSS se v dálce mihotala. Staré chování vrátí [i][upscale] ScrollReactive=1[/i] (FSR) a [i]ScrollWaterDlss=0[/i] (DLSS); [i]install.bat[/i] obě volby zase nastaví na výchozí.
 [*]Svítilna s DLSS presetem K: oprava z 1.2.8 ([i][dlaa] LightHistoryFix[/i], s K automaticky) stopu za kuželem výrazně zeslabí, ale ne vždy úplně odstraní (ve 3413×1920 asi jako preset L, ve 2560×1440 zhruba dvakrát silnější). Od 1.4.6 běží jen při rozsvícené svítilně ([i][dlaa] LightFlashOnly=1[/i]). V pohybu pak stojí asi 6–14 % FPS ve 2560×1440 a 14–20 % ve 3413×1920 (ve stoji asi 1–2,5 %). Čísla jsou starší, 1.4.5 je za pohybu asi o 3 % rychlejší než 1.4.4. Ploty se za pohybu mohou mihotat o pár procent víc. S [i]OutputScale[/i] nad 1 běží jen část opravy. Měřeno jen na jednom PC; [i]LightHistoryFix=0[/i] opravu vypne. S rozsvícenou svítilnou za denního světla vypadají některé plochy z určitého úhlu jako po kompresi. Ve tmě ale stopa bez opravy vadí víc, proto zůstává zapnutá.
-[*]Správné měřítko při DLDSR ([i][present] DpiAware=1[/i], od 1.2.8 výchozí): kdyby se obraz nebo menu zobrazovaly špatně, vypni ho v menu (Pokročilé → Obraz) a restartuj hru.
-[*]S ReShade pro Direct3D 9 a FSR Frame Generation mohou některé efekty (např. Daltonize, DisplayDepth s prolnutím, hloubka ostrosti) nechat vedle zaměřovače slabý barevný lem a UIMask slabou svatozář kolem HUD (viz „ReShade“).
+[*]S ReShade pro Direct3D 9 a FSR Frame Generation mohou některé efekty (např. Daltonize, DisplayDepth s prolnutím, hloubka ostrosti) nechat vedle zaměřovače slabý barevný lem a UIMask slabou svatozář kolem HUD (podrobnosti v README).
 [*][b]Steam overlay s Frame Generation[/b] (Shift+Tab, od 1.2.6): dokud je overlay otevřený, hra se zobrazuje bez Frame Generation se stropem podle výstupu Frame Generation; Frame Generation se vrátí asi sekundu po zavření ([i][fg] OverlayFallback=1[/i]). Oznámení Steamu a počítadlo FPS Steamu se zapnutou Frame Generation pořád vidět nejsou. Overlay se objeví asi 2 sekundy po Shift+Tab (bez Frame Generation asi za 0,2 s): Steamu tak dlouho trvá, než začne do okna hry znovu kreslit. Druhý Shift+Tab během čekání Steam ignoruje a stisk hned po objevení overlay zase zavře. Steam ho někdy asi půl sekundy po objevení sám zavře; od 1.4.4 ho mod otevře znovu, takže může jednou bliknout. S otevřeným menu modu se ke Steamu dostane jen Shift+Tab: když máš pro overlay jinou zkratku, menu nejdřív zavři.
 [*]Monitory bezpečnostních kamer: hlášené stopy za pohybujícími se objekty v obraze kamery se nepodařilo vyvolat; zrnění a změny obrazu jsou opravené v 1.2.5. Pokud stopy pořád vidíš, napiš prosím, na kterém místě.
 [*]DLSS preset K: laserové paprsky se za pohybu vlní a za nimi mohou být vidět slabé obrysy stěn. Dělá to samotný preset K (stejné je to i s [i][upscale] LaserFix=0[/i]); presety L, M a FSR jsou na stejném místě v pořádku.
 [*]Viditelné stupně v tmavých šedých přechodech (např. v tmavých tunelech) jsou ze hry. Stejně vypadají i s vypnutým modem (Alt+F8).
-[*]Mod nepoužívej v multiplayeru.
 [/list]
-Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR).
+Testováno jen na jednom PC (RTX 5080, 1440p, 165 Hz VRR). Nevyzkoušené jsou karty AMD a Intel, jiné karty NVIDIA, monitory bez VRR, HDR výstup a víc monitorů.
 
 [b]Změny 1.4.6:[/b] [i]install.bat[/i] při každém spuštění vrátí opravy obrazu v [i]bms_dlss.ini[/i] na výchozí, takže je mají všichni stejné. Nastavení z menu a klávesy zůstanou. Instalátor vypíše, co změnil, a starý soubor nechá jako [i]bms_dlss.ini.before-1.4.6[/i]. Rošty, zábradlí a lávky před tekoucí vodou s FSR kmitají mnohem méně (GitHub #3). Trochu zrnění a za pohybu zubaté hrany zůstávají. Tekoucí voda a vodopády jsou s FSR většinou měkčí než v 1.4.5 a místy vypadají pomalejší, i tam, kde před nimi nic nestojí. [i][upscale] ScrollReactive=1[/i] vrátí stav z 1.4.5. Řeka v aréně Gonarchy se s DLSS v dálce už nemihotá. Změna platí i pro další řeky a jezírka a zklidnila také rošt nad vodou v Blue Shiftu. Voda je za to měkčí a s presetem K vypadá pomalejší. [i][upscale] ScrollWaterDlss=0[/i] vrátí stav z 1.4.5. Řasa plovoucí na hladině v bažině v Blue Shiftu se s DLSS ve stoje už nechvěje. S presetem K ale pluje pomaleji než bez modu a je o něco měkčí. S FSR je taky klidnější, ale pomalejší a měkčí než v 1.4.5. Voda s pěnou nebo povlakem v Blue Shiftu, třeba jezero v čedičové jeskyni, se s DLSS ve stoje v dálce už nechvěje. Je za to měkčí a teče pomaleji, nejvíc s presetem K. Masité stěny na Xenu v Blue Shiftu blikají mnohem méně, hlavně ve stoje (GitHub #3). S L a M je to ve stoje pořád až asi dvakrát tolik co bez modu. S FSR a K se jejich povrch hýbe pomaleji než bez modu a s FSR je za pohybu o něco měkčí. Průhledné ploty a mříže, které dřív za pohybu bledly nebo mizely po kusech, drží lépe pohromadě. Dráty a ostatní ploty vypadají zhruba stejně jako dřív. Některé rostliny ve větru se chvějí méně, nejvíc v Blue Shiftu (GitHub #3). S FSR a s presetem K jsou tam o něco měkčí. Zrnění na televizorech je s FSR mnohem ostřejší. Okem vypadá prakticky stejně jako bez modu. Ostatní obrazovky se nezměnily. Lesklé podlahy se ve stoje chvějí mnohem méně. S presetem K jsou za pohybu o něco měkčí. S presetem K a zhasnutou svítilnou jsou stěny pod sirénou a v tramvaji za pohybu méně zrnité. Způsobovala to oprava stopy za svítilnou. Teď běží a stojí výkon jen s rozsvícenou svítilnou ([i][dlaa] LightFlashOnly=0[/i] = pořád jako v 1.4.5). Cenou je místy o něco méně jemné kresby na zemi a rostlinách za pohybu. Blue Shift mi ve 3 z asi 155 startů spadl hned po načtení mapy. Mod teď vynechává úklid paměti, při kterém hra padala. Pád neumím vyvolat schválně, takže nevím jistě, že je pryč. Menu už nedoporučuje DLSS preset K. Píše, co který preset umí a co kazí. Výchozí zůstává K. Z menu i z [i]bms_dlss.ini[/i] zmizely [i][latency] SampleSync[/i], „Hloubka pro DLSS“ ([i][dlaa] DepthMode[/i], Alt+F5) a několik dalších voleb pro pokusy. Když je ve svém souboru máš, mod je ignoruje. Aktualizuj přes [i]install.bat[/i], ne kopírováním jednotlivých souborů.
 
 [b]Starší verze, 1.4.5 až 1.3.0[/b]
 [b]Změny 1.4.5:[/b] DLSS i FSR stojí o něco méně výkonu grafiky, protože mod dělal na každém snímku práci, která obraz neměnila. S presetem L ve 3840×2160 stoupla hra z 90 na 92 FPS, s FSR z 147 na 152 (RTX 5080, ve stoje, bez Frame Generation). S FSR se v aréně Gonarchy už ve stoje nemihotají vzdálené krystaly a tráva. Způsobovala to oprava částic z 1.4.4, protože označovala i svítící mlhu před nimi. Mlhu a kouř teď mod nechává být. Kapky, tříšť, jiskry a oheň označuje dál. Energetické paprsky s FSR už neblednou (GitHub #3), nejvíc to bylo vidět na modrých výbojích v kapitole Office Complex. Jednomu z těch výbojů zbylo s FSR asi 35 % jasu a s DLSS presetem K asi polovina. Teď si s obojím drží asi 90 % a víc. DLSS preset M už nerozmazává kresbu uvnitř energetických paprsků. Ověřeno na paprsku teleportu ve vesnici Vortigauntů v kapitole Interloper. S DLSS presetem K se dráty, klece a další tenké detaily za pohybu chvějí méně a hned po zastavení už skoro vůbec. Oprava stopy za svítilnou je považovala za měnící se světlo a pořád dokola jim brala vyhlazení. Stopa se dál odstraňuje a K běží za pohybu asi o 3 % rychleji. Když DLSS za hry selže, mod přejde na FSR a DLSS zkusí znovu po 15 sekundách, potom po 1 a po 5 minutách. Pak zůstane u FSR, dokud nezměníš upscaler, preset nebo rozlišení. Dřív zůstalo DLSS vypnuté až do restartu hry. DLSS Frame Generation se už nevypne až do restartu, když se spouští déle než minutu, třeba na pomalém PC. Mod to po 10 sekundách zkusí znovu a vzdá to až po pěti neúspěších za sebou. Při změně rozlišení mod počká na rozpracovaný snímek až 30 sekund. Dřív čekal 2 sekundy a pak DLSS / FSR i Frame Generation vypnul až do restartu. S pevným násobkem Frame Generation mohla hra zůstat 2 % pod svým stropem. Při 2× a cíli 157 FPS to bylo 76,9 skutečných FPS místo 78,5. Opraveno: na kartách AMD a Intel bez podpory priority fronty vynechávala Frame Generation rozšíření Vulkanu, které potřebuje, a nemusela se spustit. Našel jsem to v kódu, takovou kartu na vyzkoušení nemám. Enter i Del u číselné položky v menu teď vrátí výchozí hodnotu vždy. Dřív se nestalo nic, když byla nastavená hodnota od výchozí daleko. „Vše na výchozí“ v menu vrátí i [i][fg] PreferencePct[/i] a vstup DLSS presetů K a L. Už také nezapne mod, který jsi vypnul přes Alt+F8. Odstraněno pár nepoužívaných zkušebních voleb. Když je máš ve svém [i]bms_dlss.ini[/i], mod je ignoruje. Při aktualizaci spusť jako obvykle znovu [i]install.bat[/i]. Jednotlivé soubory ručně nekopíruj.
 
-[b]Změny 1.4.4:[/b] Vodopády, tříšť a jiné rychlé částice se s FSR už netrhají na zubaté cáry (GitHub #3). Hra k nim nedává žádný údaj o pohybu, takže FSR kapky táhlo za sebou. Mod je teď označí a FSR se tam víc řídí aktuálním snímkem. Porovnal jsem vodopád v Blue Shift a jeden na Xenu: kapky vypadají mnohem víc jako ve hře bez modu. Označuje se i kouř, jiskry a oheň (kouř a mlha od 1.4.5 už ne). Když je ve scéně najednou víc než 64 částic kouře nebo tříště (mraky na jednom pozadí menu jich mají 200), mod je nechá být, protože jejich označení stojí výkon grafiky. [i][upscale] ParticleFix=1[/i] (výchozí); [i]2[/i] = označit vždy všechny, [i]0[/i] = jako dřív. Elektrické výboje složené z částic (utržené kabely a voda pod proudem v Blue Shift) zůstávají s FSR celé. V 1.4.3 z nich zbyly jen roztrhané tečky. DLSS s presetem K je ztlumovalo a ztrácely se tenké větve; teď z nich zachová zhruba stejně jako FSR. Jemné vzory v dálce jsou s FSR ve stoje klidné, třeba pruhované obrazovky v hlavním menu nebo pletivo. DLSS to už umělo ([i][dlaa] Stabilize=-1[/i]), teď to platí i s FSR. Zabere to asi 130 MB paměti grafické karty ve 2560×1440 a asi 300 MB ve 3840×2160. Tekoucí voda s DLSS presetem K už ve stoje nevypadá zpomaleně (ověřeno v kanálu v Blue Shift). Stejné průměrování ji totiž bralo jako blikání. Frame Generation už nezahazuje snímky, když ovladač NVIDIA vede výstup modu přes DXGI. Na mém PC se tak ztrácelo 31 až 101 z asi 780 snímků každých 5 sekund, takže obraz škubal. Teď jsou to 0 až 4. Opraven další případ, kdy po Alt+Tabu myš neotáčela kamerou a klávesnice fungovala. Windows někdy minimalizované hře oznámí, že je zase aktivní, a hra pak skutečný návrat přehlédla. Mod to teď pozná. Steam overlay zůstává s Frame Generation otevřený (GitHub #3). Steam ho někdy asi 2,5 sekundy po Shift+Tab sám zavřel, nebo se overlay pořád dokola objevoval a mizel. Když se zavře sám, mod ho otevře znovu, takže může jednou bliknout ([i][fg] OverlayReopen=1[/i], výchozí; [i]0[/i] = vypnuto). Shift+Tab otevře Steam overlay i s otevřeným menu modu a menu už nereaguje na klávesy, které mačkáš v overlayi.
+[b]Změny 1.4.4:[/b] Vodopády, tříšť a jiné rychlé částice se s FSR už netrhají na zubaté cáry (GitHub #3). Hra k nim nedává žádný údaj o pohybu, takže FSR kapky táhlo za sebou. Mod je teď označí a FSR se tam víc řídí aktuálním snímkem. Porovnal jsem vodopád v Blue Shift a jeden na Xenu: kapky vypadají mnohem víc jako ve hře bez modu. Označuje se i kouř, jiskry a oheň (kouř a mlha od 1.4.5 už ne). Když je ve scéně najednou víc než 64 částic kouře nebo tříště (mraky na jednom pozadí menu jich mají 200), mod je nechá být, protože jejich označení stojí výkon grafiky. [i][upscale] ParticleFix=1[/i] (výchozí); [i]2[/i] = označit vždy všechny, [i]0[/i] = jako dřív. Elektrické výboje složené z částic (utržené kabely a voda pod proudem v Blue Shift) zůstávají s FSR celé. V 1.4.3 z nich zbyly jen roztrhané tečky. DLSS s presetem K je ztlumovalo a ztrácely se tenké větve; teď z nich zachová zhruba stejně jako FSR. Jemné vzory v dálce jsou s FSR ve stoje klidné, třeba pruhované obrazovky v hlavním menu nebo pletivo. DLSS to už umělo ([i][dlaa] Stabilize=-1[/i]), teď to platí i s FSR. Zabere to asi 130 MB paměti grafické karty ve 2560×1440 a asi 300 MB ve 3840×2160. Tekoucí voda s DLSS presetem K už ve stoje nevypadá zpomaleně (ověřeno v kanálu v Blue Shift). Stejné průměrování ji totiž bralo jako blikání. (1.4.6 tekoucí vodu změnila znovu, viz Známá omezení.) Frame Generation už nezahazuje snímky, když ovladač NVIDIA vede výstup modu přes DXGI. Na mém PC se tak ztrácelo 31 až 101 z asi 780 snímků každých 5 sekund, takže obraz škubal. Teď jsou to 0 až 4. Opraven další případ, kdy po Alt+Tabu myš neotáčela kamerou a klávesnice fungovala. Windows někdy minimalizované hře oznámí, že je zase aktivní, a hra pak skutečný návrat přehlédla. Mod to teď pozná. Steam overlay zůstává s Frame Generation otevřený (GitHub #3). Steam ho někdy asi 2,5 sekundy po Shift+Tab sám zavřel, nebo se overlay pořád dokola objevoval a mizel. Když se zavře sám, mod ho otevře znovu, takže může jednou bliknout ([i][fg] OverlayReopen=1[/i], výchozí; [i]0[/i] = vypnuto). Shift+Tab otevře Steam overlay i s otevřeným menu modu a menu už nereaguje na klávesy, které mačkáš v overlayi.
 
 [b]Změny 1.4.3:[/b] Opraveno: desetinná čárka v bms_dlss.ini ([i]0,75[/i] místo [i]0.75[/i]) se u několika nastavení nečetla správně. U [i][upscale] WaterReactive[/i] platila jako 0 a vypnula úpravu vody s FSR. Teď tam čárka i tečka fungují, a také u [i][fg] AutoUpHold[/i], [i]AutoDownHold[/i], [i]AdaptMarginMs[/i] a [i][dlaa] Stabilize...[/i]. Když je [i]WaterReactive[/i] prázdné nebo to není číslo, platí výchozí [i]0.75[/i]. S FSR a generováním snímků mod počítal pohybové vektory dvakrát, kdykoli hra kreslila vodu, laser, monitor s živým obrazem kamery nebo posouvanou texturu. Teď to dělá jen tehdy, když kreslí elektrický výboj nebo jiný paprsek se stejnou texturou. Obraz zůstává stejný. Ušetří to trochu výkonu grafiky, kolik přesně, jsem neměřil. Při aktualizaci spusť jako obvykle znovu install.bat. Soubory z 1.4.3 nefungují dohromady se soubory ze starších verzí.
 
