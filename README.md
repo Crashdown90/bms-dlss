@@ -4,23 +4,7 @@ Unofficial mod for **Black Mesa** (Steam, Windows). Replaces the game's anti-ali
 **AMD FSR** and adds **frame generation** (NVIDIA DLSS Frame Generation or FSR) – a much cleaner image on fences,
 wires and grates, and smooth high frame rates. Made by **Crashdown**. Česky níže.
 
-## Known issues in short
-I can't fix everything from outside the game, and a few things look worse with the mod than without it. These are the
-issues you are most likely to notice. At a low frame rate they can stand out more. The full list is under [Known
-limitations](#known-limitations).
-
-- Animated surfaces look slower or softer than without the mod: flowing water, the light patterns that water throws on
-  walls, the fleshy walls on Xen. DLSS preset K shows it most.
-- With DLSS preset K, smoke and fog look blotchy while you move. L and M draw them better.
-- Bits of debris floating in the air are blurred while you move with FSR and preset K.
-- Grass, thin wires and fences still shimmer or ripple while you move, with DLSS and with FSR. Fences ripple most with presets L
-  and M.
-- Small glowing dots (sparks, flies) fade or disappear with DLSS and with FSR.
-- With preset K, the flashlight can leave a faint trail, and in daylight some surfaces look blotchy from certain angles
-  while it is on.
-- With frame generation, there is a faint halo around the weapon when you turn fast, and overlays such as RivaTuner or OBS
-  game capture are not visible.
-- HDR output is not supported yet.
+Some things look worse with the mod than without it. They are listed under [Known limitations](#known-limitations).
 
 ## Features
 - **DLAA** (DLSS at native resolution) with DLSS presets K, L and M.
@@ -361,6 +345,9 @@ does not work (see ReShade below).
   along with several other test options. If your file still has them, the mod ignores them.
 - Update with `install.bat`, not by copying single files.
 
+<details>
+<summary>Older versions (1.4.5 to 1.0.0)</summary>
+
 **1.4.5**
 - DLSS and FSR take a little less GPU time, because the mod did some work on every frame that didn't change the image.
   With preset L at 3840×2160 the game went from 90 to 92 FPS, with FSR from 147 to 152 (RTX 5080, standing still, frame
@@ -622,6 +609,8 @@ does not work (see ReShade below).
 
 **1.0.0** – first release.
 
+</details>
+
 ## Source code and credits
 - Source code and build instructions: https://github.com/Crashdown90/bms-dlss (`BUILDING.md`).
 - Mod code: MIT License (`LICENSE`), © 2026 Crashdown.
@@ -637,21 +626,7 @@ Neoficiální mod pro **Black Mesa** (Steam, Windows). Nahradí vyhlazování hr
 **AMD FSR** a přidá **generování snímků** (NVIDIA DLSS Frame Generation nebo FSR) – výrazně čistší ploty, dráty
 a mříže a plynulé vysoké FPS. Autor: **Crashdown**.
 
-## Známá omezení ve zkratce
-Zvenku hry neumím opravit všechno a pár věcí vypadá s modem hůř než bez něj. Tady je to, čeho si nejspíš všimneš. Při
-nízkém FPS to může být vidět víc. Celý seznam je v oddílu [Známá omezení](#známá-omezení).
-
-- Animované plochy vypadají pomalejší nebo měkčí než bez modu: tekoucí voda, světelné vzory od vody na stěnách, masité
-  stěny na Xenu. Nejvíc je to vidět s DLSS presetem K.
-- S DLSS presetem K vypadají kouř a mlha za pohybu jako po kompresi. L a M je kreslí lépe.
-- Smetí poletující ve vzduchu je za pohybu s FSR a s presetem K rozmazané.
-- Tráva, tenké dráty a ploty se za pohybu pořád chvějí nebo vlní, s DLSS i s FSR. Ploty nejvíc s presety L a M.
-- Malé svítivé body (jiskry, mouchy) s DLSS i s FSR slábnou nebo mizí.
-- S presetem K může svítilna nechávat slabou stopu a za denního světla s ní některé plochy vypadají z určitého úhlu jako
-  po kompresi.
-- S Frame Generation je při rychlém otáčení kolem zbraně slabé halo a overlaye jako RivaTuner nebo OBS „game capture“
-  nejsou vidět.
-- HDR výstup zatím není podporovaný.
+Některé věci vypadají s modem hůř než bez něj. Najdeš je v oddílu [Známá omezení](#známá-omezení).
 
 ## Co umí
 - **DLAA** (DLSS v nativním rozlišení) s presety DLSS K, L a M.
@@ -966,6 +941,9 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
   voleb pro pokusy. Když je ve svém souboru máš, mod je ignoruje.
 - Aktualizuj přes `install.bat`, ne kopírováním jednotlivých souborů.
 
+<details>
+<summary>Starší verze (1.4.5 až 1.0.0)</summary>
+
 **1.4.5**
 - DLSS i FSR stojí o něco méně výkonu grafiky, protože mod dělal na každém snímku práci, která obraz neměnila. S
   presetem L ve 3840×2160 stoupla hra z 90 na 92 FPS, s FSR z 147 na 152 (RTX 5080, ve stoje, bez Frame Generation).
@@ -1209,6 +1187,8 @@ Nouzově jde mod odstranit i ověřením souborů ve Steamu – řádek modu v `
 - Helper načítá systémové knihovny (Vulkan, version, wintrust, crypt32) jen ze systémové složky Windows.
 
 **1.0.0** – první vydání.
+
+</details>
 
 ## Zdrojový kód a poděkování
 - Zdrojový kód a postup překladu: https://github.com/Crashdown90/bms-dlss (`BUILDING.md`).

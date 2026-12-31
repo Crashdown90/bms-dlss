@@ -43,23 +43,7 @@ back to their defaults every time it runs, so everyone plays with the same ones.
   along with several other test options. If your file still has them, the mod ignores them.
 - Update with `install.bat`, not by copying single files.
 
-## Known issues in short
-I can't fix everything from outside the game, and a few things look worse with the mod than without it. These are the
-issues you are most likely to notice. At a low frame rate they can stand out more. The full list is under [Known
-limitations](https://github.com/Crashdown90/bms-dlss#known-limitations).
-
-- Animated surfaces look slower or softer than without the mod: flowing water, the light patterns that water throws on
-  walls, the fleshy walls on Xen. DLSS preset K shows it most.
-- With DLSS preset K, smoke and fog look blotchy while you move. L and M draw them better.
-- Bits of debris floating in the air are blurred while you move with FSR and preset K.
-- Grass, thin wires and fences still shimmer or ripple while you move, with DLSS and with FSR. Fences ripple most with presets L
-  and M.
-- Small glowing dots (sparks, flies) fade or disappear with DLSS and with FSR.
-- With preset K, the flashlight can leave a faint trail, and in daylight some surfaces look blotchy from certain angles
-  while it is on.
-- With frame generation, there is a faint halo around the weapon when you turn fast, and overlays such as RivaTuner or OBS
-  game capture are not visible.
-- HDR output is not supported yet.
+Known issues are listed under [Known limitations](https://github.com/Crashdown90/bms-dlss#known-limitations) in the README.
 
 ## Tested
 - On one PC (RTX 5080, 165 Hz VRR), normal Steam branch.
