@@ -1,6 +1,6 @@
 [size=5][b]DLSS, DLAA, FSR and Frame Generation for Black Mesa (bms-dlss)[/b][/size]
 
-[b]Note: the file is in automatic quarantine on Nexus because of the .exe and .dll files (VirusTotal PENDING, see below) and is waiting for a manual review. Until it's released, download the latest version from GitHub: [url=https://github.com/Crashdown90/bms-dlss/releases]https://github.com/Crashdown90/bms-dlss/releases[/url][/b]
+[b]Note: the file is in automatic quarantine on Nexus because of the .exe and .dll files (VirusTotal 0/68, see below) and is waiting for a manual review. Until it's released, download the latest version from GitHub: [url=https://github.com/Crashdown90/bms-dlss/releases]https://github.com/Crashdown90/bms-dlss/releases[/url][/b]
 
 This mod replaces Black Mesa's anti-aliasing with [b]NVIDIA DLSS / DLAA[/b] or [b]AMD FSR[/b] and adds [b]frame generation[/b] (NVIDIA DLSS Frame Generation or FSR). Fences, wires and grates look much cleaner, and you get smooth high frame rates on high refresh rate monitors.
 
@@ -124,7 +124,7 @@ I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs wer
 [size=4][b]Antivirus and checksums[/b][/size]
 [list]
 [*]SHA256 of bms-dlss-1.4.6.zip: cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984
-[*]VirusTotal scan of bms-dlss-1.4.6.zip: PENDING.
+[*]VirusTotal scan of bms-dlss-1.4.6.zip: 0 / 68, [url=https://www.virustotal.com/gui/file/cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984]report[/url].
 [*]d3d9.dll and bms_dlss_helper.exe are not code-signed, so some antivirus programs may still warn. SHA256 checksums are included.
 [*]The menu hotkeys use a keyboard hook limited to the game window while the game runs (not system-wide). The mod's own code does not connect to the internet. The DLSS and FSR libraries in the zip come from NVIDIA and AMD.
 [/list]
@@ -337,14 +337,4 @@ Funguje i s [b]Black Mesa: Blue Shift[/b] z Workshopu (stačí mod nainstalovat 
 
 [b]Změny 1.2.7:[/b] Tráva a jiné tenké věci stojící ve vodě se už s DLSS / FSR netřesou (maska vody drží odstup, [i][upscale] WaterEdge=3[/i]). Oprava: po Alt+Tabu myš občas přestala otáčet kamerou (klávesnice fungovala) až do dalšího Alt+Tabu; okno hry se teď minimalizuje bez aktivace jiného okna ([i][present] MinimizeNoActivate=1[/i]). Dvě pokusné volby pro Steam overlay s Frame Generation ([i][debug] KeepPresentWindow[/i], [i][debug] HelperNoSteamOverlay[/i]), výchozí vypnuté. Steam overlay se s Frame Generation dál objevuje asi za 2 sekundy. Co je vidět skrz vodní hladinu (dno, ponořené rostliny), je bez vyhlazení a může vypadat rozpixelovaně (hladina se kreslí bez historie upscaleru).
 
-[b]Změny 1.2.6:[/b] Steam overlay (Shift+Tab) funguje i s Frame Generation: dokud je otevřený, hra se zobrazuje bez Frame Generation (se stropem podle výstupu Frame Generation), po zavření se Frame Generation asi za sekundu vrátí; oznámení Steamu a počítadlo FPS Steamu s Frame Generation vidět nejsou. Animovaná vodní hladina je výrazně méně rozmazaná s FSR i s DLSS (hlavně preset K); s FSR bez Frame Generation to stojí asi 3 % FPS. DXVK HDR-mod s DLSS / FSR: tmavé plochy už nejsou pruhované (scéna jde do upscaleru a zpět v 16 bitech místo 8; Frame Generation dál dostává 8bitové snímky). ReShade pro Direct3D 9 s FSR Frame Generation: HUD a zaměřovač už neduchují a efekty ReShade ve vygenerovaných snímcích zůstávají; některé efekty (Daltonize, DisplayDepth s prolnutím, hloubka ostrosti) mohou nechat vedle zaměřovače slabý barevný lem. S Frame Generation dál nefungují OSD RivaTuneru / MSI Afterburneru (RTSS), HUD DXVK a OBS „game capture“ (místo nich ukazatel FPS modu a v OBS záchyt okna nebo monitoru; limit snímků z RTSS dál omezuje skutečné snímky hry); bez Frame Generation fungují normálně.
-
-[b]Změny 1.2.5:[/b] S ReShade pro Direct3D 9 už obraz v pohybu není horší (duchy kříže, rozmazané FSR) – mod předává DLSS / FSR hloubku od ReShade. Vyhlazují se i malé záře, které hra měří jen jednou za několik snímků, takže už neblikají. Monitory s živým obrazem bezpečnostní kamery si s DLSS / FSR zachovají původní zrnění; opravuje to i rozmazané grafy relé v Blue Shift (Focal Point) s presetem M. Pod vodou u přehrady (Surface Tension) už nebliká pruh na obzoru. S ReShade a FSR Frame Generation (i FSR adaptivní, když generuje) může HUD a zaměřovač duchovat; DLSS Frame Generation se to netýká.
-
-[b]Změny 1.2.4:[/b] Lens flares, záře slunce, lamp a svítící krystaly už s DLSS / FSR neblikají, když je světlo zčásti zakryté. Experimentální úsporné režimy F4 (nižší rozlišení renderu) byly odstraněny – obraz byl proti DLAA rozmazaný a světla a efekty nesedí všude. S ReShade se klávesy menu modu už nedostanou do hry. Z 1.2.3: ReShade pro Direct3D 9 zapojí install.bat před mod; v 1.2.3 a 1.2.4 s ním byl obraz v pohybu horší (duchy kříže, rozmazané FSR) – opraveno v 1.2.5.
-
-[b]Změny 1.2.2:[/b] Blue Shift spuštěný z nabídky Add-ons: mod hru spustí znovu jako nový proces, takže DLSS / FSR a Frame Generation fungují v Blue Shift i po návratu do Black Mesa; v kapitole Endgame už pozadí při řeči G-Mana nezčerná.
-
-[b]Změny 1.2.1:[/b] přepnutí presetu DLSS za hry už hru nezasekne (nová DLSS feature se tvoří na pozadí), přijme se jakékoli DXVK 3.x (testováno 3.2), upscaling a Frame Generation fungují s upgrady render targetů / backbufferu z DXVK HDR-modu (výstup zatím SDR).
-
-[b]Změny 1.2.0:[/b] výrazně rovnoměrnější Frame Generation (2×–4× a adaptivní režimy, NVIDIA s právy správce), násobek Auto a adaptivní režimy nejvýš 4×, Frame Generation i v nižším rozlišení než monitor (mod přepne režim monitoru, [i][present] FgModeSwitch[/i]), opravy adaptivních režimů (uvíznutí v generování, zkouška jen se skutečnými snímky), uklizené menu (Běžné / Pokročilé, Enter = výchozí, přepsané nápovědy), snížení odezvy zapnuté a doporučené. Obsahuje i změny 1.1.0 (DLSS-G adaptivní, FSR až 6×, libovolný cíl výstupu, spolehlivý Alt+Tab).
+Starší změny jsou v README na [url=https://github.com/Crashdown90/bms-dlss]GitHubu[/url].

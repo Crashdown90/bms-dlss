@@ -84,4 +84,4 @@ code-signed, checksums are in `SHA256SUMS.txt`. Do not use the mod in multiplaye
 
 SHA256 of `bms-dlss-1.4.6.zip`: `cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984`
 
-VirusTotal: PENDING
+VirusTotal: [0 / 68](https://www.virustotal.com/gui/file/cef4c2afd3fc86b3f89bdf1c49ef8ea9796b2bc2080092f31d40bde612627984).
