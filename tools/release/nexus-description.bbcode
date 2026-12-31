@@ -239,67 +239,7 @@ I have tested the mod on one PC only (RTX 5080, 1440p, 165 Hz VRR). Slow PCs wer
 [*]Two test options for the Steam overlay with frame generation, both off by default: [i][debug] KeepPresentWindow[/i] and [i][debug] HelperNoSteamOverlay[/i]. Nothing changes unless you turn them on.
 [*]Each new setting can be set to 0 to get the 1.2.6 behaviour.
 [/list]
-[b]1.2.6[/b]
-[list]
-[*]The Steam overlay (Shift+Tab) now works with frame generation: while it is open the game is shown without frame generation (capped at the frame generation output target), frame generation comes back about a second after closing it ([i][fg] OverlayFallback=1[/i]). Steam notifications and the Steam FPS counter are still not visible with frame generation on.
-[*]Animated water surfaces are much less smeared with FSR ([i][upscale] WaterReactive=0.9[/i], [i]0.75[/i] since 1.4.2) and with DLSS, mostly preset K ([i][upscale] WaterDlss=1[/i]). With FSR without frame generation this costs about 3 % frame rate.
-[*]DXVK HDR-mod with DLSS / FSR: no more banding in dark areas; the scene goes to the upscaler and back in 16-bit float instead of 8-bit, for all upgraded formats including rgba16_unorm ([i][bridge] HighPrecision=1[/i]). Nothing changes with the game's own DXVK. Frame generation still gets 8-bit frames.
-[*]ReShade for Direct3D 9 with FSR frame generation (also FSR adaptive while it generates frames): the HUD and crosshair no longer leave ghost copies in generated frames, and the ReShade effects stay in them ([i][fg] HudLessReShade=2[/i], new default; the old value 1 is read as 2).
-[*]With ReShade effects on, the mod no longer mistakes ReShade's own drawing for the game's.
-[*]Each new setting can be set to 0 to get the 1.2.5 behaviour.
-[/list]
-[b]1.2.5[/b]
-[list]
-[*]ReShade for Direct3D 9: the image in motion is no longer worse (crosshair ghosting, smeared FSR); the mod now passes ReShade's depth buffer to DLSS / FSR.
-[*]Small glows that the game measures only every few frames are now also smoothed, so they no longer flicker with DLSS / FSR ([i][upscale] OcclusionSmooth=2[/i], new default).
-[*]In-game monitors with a live security-camera feed keep the original grain with DLSS / FSR ([i][upscale] LiveScreens=1[/i]); this also fixes the blurred relay graphs in Blue Shift (Focal Point) with DLSS preset M.
-[*]Underwater at the dam (Surface Tension) a strip on the horizon no longer flickers with DLSS / FSR ([i][upscale] ClipPlaneJitter=1[/i]).
-[/list]
-[b]1.2.4[/b]
-[list]
-[*]Lens flares, the sun glow, lamps and glowing crystals no longer flicker with DLSS / FSR while the light is partly hidden.
-[*]The experimental F4 power saving modes (lower render resolution) were removed: the image was much blurrier than DLAA and lights and effects did not match everywhere. Use DLAA (default) or supersampling (menu: Common → Image → Output (supersampling)).
-[*]With ReShade, keys used in the mod menu (arrows, Enter, Esc) no longer reach the game.
-[*]From 1.2.3 (GitHub pre-release): ReShade for Direct3D 9 is connected in front of the mod by install.bat (effects also in generated frames); ReShade itself costs about 10 % frame rate.
-[/list]
-[b]1.2.2[/b]
-[list]
-[*]Black Mesa: Blue Shift started from the Add-ons menu: the engine restarts inside the running game with a new window, and the mod stayed off there and after switching back. The mod now starts the game again as a new process with the same options, so DLSS / FSR and frame generation work in both games ([i][bridge] RelaunchOnGameSwitch[/i], default 1).
-[*]Endgame chapter: the background no longer turns black while G-Man speaks.
-[/list]
-[b]1.2.1[/b]
-[list]
-[*]Switching the DLSS preset (or output size / upscaler) while playing no longer freezes the game: the new DLSS feature is created in the background; while the NVIDIA library is busy the image is briefly stretched instead of upscaled.
-[*]Any DXVK 3.x is accepted (3.2 tested); 2.x only with [i][bridge] AllowUnknownDxvk=1[/i].
-[*]DXVK HDR-mod render target / back buffer upgrades (RGBA16F): upscaling and frame generation work, a crash of HDR-mod in the game's menu is avoided.
-[/list]
-[b]1.2.0[/b]
-[list]
-[*]Steadier frame generation (NVIDIA with administrator rights): much more even display intervals with 2× to 4× and the adaptive modes (about 0.5 to 2.5 ms more input latency); 5× and 6× trade some real frames for even pacing.
-[*]The automatic multiplier and the adaptive modes go up to 4× (5× and 6× stay as a fixed multiplier).
-[*]Frame cap with a fixed multiplier: after a short slowdown of the game itself it usually (not always after the game's Esc menu) comes back at once.
-[*]Frame generation at a resolution lower than the monitor (e.g. 1920×1080 on 2560×1440): the mod switches the monitor mode, so every frame is shown instead of a small window with skipped frames. Off: [i][present] FgModeSwitch=0[/i].
-[*]Adaptive modes: fixed getting stuck generating from a low frame rate, a short trial with real frames only when unsure, fewer lock step changes.
-[*]Menu cleanup: Common / Advanced pages, Enter = default, "(recommended)" marks, rewritten help texts. Latency reduction stays on and is recommended. [i][latency] SampleSync[/i] stays off by default and is not recommended (visible stutter with FSR); if you turned it on in 1.1.0, turn it off in Advanced > Latency or with [i]SampleSync=0[/i].
-[/list]
-[b]1.1.0[/b] (GitHub pre-release)
-[list]
-[*]DLSS-G adaptive (RTX 50), FSR frame generation up to 6×, any output target (also above the refresh rate).
-[*]When to generate: the adaptive modes show real frames only when the game alone is close enough to the target.
-[*]Direct flip without frame generation (FPS above the refresh rate); frame generation can be switched while playing without a frozen image; Alt+Tab shows the desktop in all tested states.
-[*]Optional ini setting [i][latency] SampleSync=1[/i] for lower latency with frame generation (off by default).
-[*]Diagnostic overlay (menu, off by default), self-checks in the log; slow PCs: temporary problems are retried.
-[/list]
-[b]1.0.1[/b]
-[list]
-[*]Fixed: after one GPU device loss (driver reset) frame generation was turned off at every following game start.
-[*]Fixed: the uninstaller could replace a newer DXVK (after a Steam update) with the old backup; running it twice is now safe.
-[*]Frame generation start: longer time limit that ignores loading pauses; if it still does not start in time, it can be retried from the menu instead of staying off until a restart.
-[*]Installer: works with accented characters in the Steam library path, clear error messages, a hint when install.bat is run from inside the zip, the previous F4 binding is restored on uninstall.
-[*]bms_dlss.ini template in English, menu text fixes, the debug section of the menu is hidden, the menu header shows the mod version.
-[*]The helper loads system libraries only from the Windows system folder.
-[/list]
-[b]1.0.0[/b]: first release.
+Older changes are in the README on [url=https://github.com/Crashdown90/bms-dlss#changelog]GitHub[/url].
 
 [size=4][b]Credits[/b][/size]
 Made by [b]Crashdown[/b]. Uses [b]NVIDIA DLSS[/b] (NVIDIA RTX SDK), [b]AMD FidelityFX FSR[/b] (AMD FidelityFX SDK) and the game's [b]DXVK[/b]. Mod code under the MIT License; third-party licenses in THIRD_PARTY_NOTICES.md.
